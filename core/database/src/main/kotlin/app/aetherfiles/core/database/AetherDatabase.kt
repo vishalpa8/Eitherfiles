@@ -28,7 +28,7 @@ import app.aetherfiles.core.database.entity.TrashItemEntity
         SafGrantEntity::class,
         FileIndexEntity::class,
     ],
-    version = 3,
+    version = AetherDatabase.VERSION,
     exportSchema = true,
 )
 abstract class AetherDatabase : RoomDatabase() {
@@ -40,6 +40,12 @@ abstract class AetherDatabase : RoomDatabase() {
     abstract fun fileIndexDao(): FileIndexDao
 
     companion object {
+        /**
+         * Bump on every entity change and add a migration to [ALL_MIGRATIONS]: an updated app that
+         * can't migrate the existing database crashes on launch. MigrationCoverageTest and CI check both.
+         */
+        const val VERSION = 3
+
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE operation_records ADD COLUMN priority TEXT NOT NULL DEFAULT 'NORMAL'")
@@ -106,5 +112,7 @@ abstract class AetherDatabase : RoomDatabase() {
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_file_index_category` ON `file_index` (`category`)")
             }
         }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
     }
 }

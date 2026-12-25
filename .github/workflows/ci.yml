@@ -31,3 +31,13 @@ jobs:
 
       - name: Unit tests, Lint, and Debug APK
         run: ./gradlew :core:model:test testDebugUnitTest lintDebug assembleDebug --no-daemon --stacktrace
+
+      # The build regenerates the Room schema. Any difference means an entity changed without a
+      # version bump, migration and committed schema, which would crash updated installs on launch.
+      - name: Database schema is committed
+        run: |
+          if [ -n "$(git status --porcelain core/database/schemas)" ]; then
+            git status --porcelain core/database/schemas
+            echo "::error::The database schema changed. Bump AetherDatabase.VERSION, add a migration, and commit the new schema file."
+            exit 1
+          fi

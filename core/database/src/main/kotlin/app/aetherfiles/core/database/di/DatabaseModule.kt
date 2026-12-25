@@ -32,7 +32,7 @@ object DatabaseModule {
             AetherDatabase::class.java,
             "aether_files.db",
         )
-            .addMigrations(AetherDatabase.MIGRATION_1_2, AetherDatabase.MIGRATION_2_3)
+            .addMigrations(*AetherDatabase.ALL_MIGRATIONS)
             .build()
 
     @Provides

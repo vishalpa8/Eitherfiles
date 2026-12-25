@@ -16,6 +16,11 @@ concurrency:
 permissions:
   contents: write
 
+env:
+  # SHA-256 of the release certificate (public, not a secret). Every APK must carry exactly
+  # this signature, or installed apps would refuse the update.
+  RELEASE_CERT_SHA256: 105556de37e4c90c65ec5e138dd8ee9d6e7d323a639d06e3638c544bd27f727e
+
 jobs:
   checks:
     uses: ./.github/workflows/ci.yml
@@ -90,19 +95,40 @@ jobs:
           VERSION: ${{ steps.version.outputs.name }}
           CODE: ${{ steps.version.outputs.code }}
           NOTES: ${{ steps.version.outputs.notes }}
-          EXPECTED_SHA256: ${{ vars.AETHER_RELEASE_CERT_SHA256 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           rm -f "$RUNNER_TEMP/aether.jks"
-          apksigner="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          tools="$ANDROID_HOME/build-tools/37.0.0"
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
           mkdir -p dist
           file="aether-files-$VERSION-universal.apk"
           cp "app/build/outputs/apk/release/app-release.apk" "dist/$file"
-          cert_info=$("$apksigner" verify --print-certs "dist/$file")
+
+          # Signed with the release key, or installed apps would reject it.
+          cert_info=$("$tools/apksigner" verify --print-certs "dist/$file")
           echo "$cert_info"
-          if [ -n "$EXPECTED_SHA256" ] && ! echo "$cert_info" | grep -qi "SHA-256 digest: $EXPECTED_SHA256"; then
-            echo "::error::$file is not signed with the expected release certificate."
+          if ! echo "$cert_info" | grep -qi "SHA-256 digest: $RELEASE_CERT_SHA256"; then
+            echo "::error::$file is not signed with the release certificate."
             exit 1
+          fi
+
+          # The APK must be this app with exactly the version update.json announces; the
+          # updater refuses anything else, so a mismatch here would strand every user.
+          badging=$("$tools/aapt2" dump badging "dist/$file" | head -1)
+          echo "$badging"
+          if ! echo "$badging" | grep -q "name='app.aetherfiles' versionCode='$CODE' versionName='$VERSION'"; then
+            echo "::error::$file is not app.aetherfiles $VERSION ($CODE)."
+            exit 1
+          fi
+
+          # Never publish a release that isn't newer than the last one (e.g. after a history rewrite).
+          if gh release download --repo "$GITHUB_REPOSITORY" --pattern update.json --output previous.json 2>/dev/null; then
+            previous=$(jq -r '.code' previous.json)
+            rm -f previous.json
+            if [ "$CODE" -le "$previous" ]; then
+              echo "::error::Version code $CODE is not newer than the published $previous."
+              exit 1
+            fi
           fi
           sha=$(sha256sum "dist/$file" | cut -d' ' -f1)
           jq -n \

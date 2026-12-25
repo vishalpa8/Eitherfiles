@@ -7,7 +7,9 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.edit
 import androidx.core.content.pm.PackageInfoCompat
@@ -16,6 +18,7 @@ import app.aetherfiles.core.model.AppUpdateInfo
 import app.aetherfiles.core.model.AppUpdateManager
 import app.aetherfiles.core.model.AppUpdateState
 import app.aetherfiles.core.operations.FileOperationEngine
+import app.aetherfiles.core.operations.RecycleBinManager
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -48,6 +51,7 @@ import javax.inject.Singleton
 class AppUpdater @Inject constructor(
     @ApplicationContext private val context: Context,
     private val operationEngine: FileOperationEngine,
+    private val recycleBin: RecycleBinManager,
 ) : AppUpdateManager {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -117,8 +121,8 @@ class AppUpdater @Inject constructor(
 
         scope.launch {
             try {
-                if (operationEngine.activeOperations.value.isNotEmpty()) {
-                    _state.value = AppUpdateState.Error("Wait for active file transfers to finish first.", info)
+                if (isBusy()) {
+                    _state.value = AppUpdateState.Error(BUSY_MESSAGE, info)
                     return@launch
                 }
                 if (!canRequestPackageInstalls()) {
@@ -128,10 +132,11 @@ class AppUpdater @Inject constructor(
 
                 _state.value = AppUpdateState.Downloading(info, 0f)
                 val apk = existingDownload(info) ?: download(info)
+                verifyApk(apk, info)
                 _state.value = AppUpdateState.Installing(info)
 
-                if (operationEngine.activeOperations.value.isNotEmpty()) {
-                    _state.value = AppUpdateState.Error("Wait for active file transfers to finish first.", info)
+                if (isBusy()) {
+                    _state.value = AppUpdateState.Error(BUSY_MESSAGE, info)
                     return@launch
                 }
 
@@ -173,6 +178,41 @@ class AppUpdater @Inject constructor(
             downloadUrl = apkObj.getString("url"),
             sha256 = apkObj.getString("sha256"),
         )
+    }
+
+    /** Installing restarts the app, which would cut a copy, restore or purge off halfway. */
+    private fun isBusy(): Boolean =
+        operationEngine.activeOperations.value.isNotEmpty() || recycleBin.progress.value.isNotEmpty()
+
+    /**
+     * Android already refuses a different signing key, but only after the session starts. Checking
+     * first means a wrong, older or foreign APK is deleted with a clear message and never reaches the
+     * installer, so the installed app is left exactly as it was.
+     */
+    private fun verifyApk(apk: File, info: AppUpdateInfo) {
+        fun reject(message: String): Nothing {
+            apk.delete()
+            throw UpdateException(message)
+        }
+        val pm = context.packageManager
+        val archive = pm.getPackageArchiveInfo(apk.path, SIGNING_FLAGS)
+            ?: reject("The download isn't a valid app. Try again.")
+        if (archive.packageName != context.packageName) {
+            reject("The download is a different app, so it wasn't installed.")
+        }
+        val code = PackageInfoCompat.getLongVersionCode(archive)
+        if (code != info.versionCode || code <= installedCode()) {
+            reject("The download doesn't match the announced version, so it wasn't installed.")
+        }
+        val minSdk = archive.applicationInfo?.minSdkVersion ?: 0
+        if (minSdk > Build.VERSION.SDK_INT) {
+            reject("This update needs a newer version of Android.")
+        }
+        val incoming = signerDigests(archive)
+        val installed = signerDigests(pm.getPackageInfo(context.packageName, SIGNING_FLAGS))
+        if (incoming.isNotEmpty() && installed.isNotEmpty() && incoming.intersect(installed).isEmpty()) {
+            reject("The update isn't signed with the same key as this app, so it wasn't installed.")
+        }
     }
 
     private fun existingDownload(info: AppUpdateInfo): File? {
@@ -359,6 +399,29 @@ class AppUpdater @Inject constructor(
         const val MANIFEST_URL = "https://github.com/$GITHUB_REPO/releases/latest/download/update.json"
         const val RELEASE_API = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
         private const val ANSWER_WAIT_MS = 5 * 60_000L
+        private const val BUSY_MESSAGE = "Wait for file transfers and Recycle Bin work to finish first."
+    }
+}
+
+@Suppress("DEPRECATION")
+internal val SIGNING_FLAGS = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+    PackageManager.GET_SIGNING_CERTIFICATES
+} else {
+    PackageManager.GET_SIGNATURES
+}
+
+/** SHA-256 of each certificate the package is signed with, including earlier keys it rotated from. */
+internal fun signerDigests(info: PackageInfo): Set<String> {
+    val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val signing = info.signingInfo ?: return emptySet()
+        if (signing.hasMultipleSigners()) signing.apkContentsSigners else signing.signingCertificateHistory
+    } else {
+        @Suppress("DEPRECATION")
+        info.signatures
+    } ?: return emptySet()
+    val sha = MessageDigest.getInstance("SHA-256")
+    return signatures.mapTo(mutableSetOf()) { signature ->
+        sha.digest(signature.toByteArray()).joinToString("") { "%02x".format(it) }
     }
 }
 

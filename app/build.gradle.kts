@@ -18,14 +18,20 @@ fun signingValue(property: String, variable: String): String? =
 
 val releaseKeystore = signingValue("storeFile", "AETHER_KEYSTORE")
 
+// Same numbering as release.yml (patch = commit count, code = 100 + count), so an APK built
+// here is never mistaken for a newer release and never blocks one as a "downgrade".
+val commitCount = providers.exec {
+    commandLine("git", "rev-list", "--count", "HEAD")
+    isIgnoreExitValue = true
+}.standardOutput.asText.map { it.trim().toIntOrNull() ?: 0 }.orElse(0).get()
 val versionBase = providers.gradleProperty("AETHER_VERSION_BASE").orElse("0.1").get()
-val versionPatch = providers.gradleProperty("AETHER_VERSION_PATCH").orElse("0").get()
+val versionPatch = providers.gradleProperty("AETHER_VERSION_PATCH").orElse(commitCount.toString()).get()
 val appVersionName = providers.gradleProperty("AETHER_VERSION_NAME")
     .orElse("$versionBase.$versionPatch")
     .get()
 val appVersionCode = providers.gradleProperty("AETHER_VERSION_CODE")
     .map { it.toInt() }
-    .orElse(100)
+    .orElse(100 + commitCount)
     .get()
 
 android {
