@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- "A newer version exists" notices change daily; dependency upgrades are done deliberately, not on lint's schedule. -->
+    <issue id="NewerVersionAvailable" severity="ignore" />
+    <issue id="GradleDependency" severity="ignore" />
+    <issue id="AndroidGradlePluginVersion" severity="ignore" />
+
+    <!-- Free space is shown to the user, not used to reserve room for a write. -->
+    <issue id="UsableSpace" severity="ignore" />
+
+    <!-- Inside BouncyCastle's PKIX jar (pulled in by PDFBox); the app makes no TLS connections through it. -->
+    <issue id="TrustAllX509TrustManager">
+        <ignore path="**/org.bouncycastle/**" />
+    </issue>
+</lint>

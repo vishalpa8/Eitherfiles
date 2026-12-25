@@ -15,8 +15,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldDecorator
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.History
@@ -59,21 +61,22 @@ fun AetherCompactSearchField(
         LaunchedEffect(Unit) { focusRequester.requestFocus() }
     }
 
+    val state = rememberSyncedTextFieldState(value, onValueChange)
+
     BasicTextField(
-        value = value,
-        onValueChange = onValueChange,
-        singleLine = true,
+        state = state,
+        lineLimits = TextFieldLineLimits.SingleLine,
         textStyle = MaterialTheme.typography.bodyMedium.copy(color = palette.inkPrimary),
         cursorBrush = SolidColor(palette.accent),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-        keyboardActions = KeyboardActions(onSearch = {
+        onKeyboardAction = {
             onSearch()
             keyboard?.hide()
-        }),
+        },
         modifier = modifier
             .height(40.dp)
             .focusRequester(focusRequester),
-        decorationBox = { inner ->
+        decorator = TextFieldDecorator { inner ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -91,7 +94,7 @@ fun AetherCompactSearchField(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                    if (value.isEmpty()) {
+                    if (state.text.isEmpty()) {
                         Text(
                             text = placeholder,
                             style = MaterialTheme.typography.bodyMedium,
@@ -102,9 +105,9 @@ fun AetherCompactSearchField(
                     }
                     inner()
                 }
-                if (value.isNotEmpty()) {
+                if (state.text.isNotEmpty()) {
                     Surface(
-                        onClick = { onValueChange("") },
+                        onClick = { state.clearText() },
                         shape = RoundedCornerShape(16.dp),
                         color = palette.surfaceSecondary,
                         modifier = Modifier.size(32.dp),

@@ -1,5 +1,6 @@
 package app.aetherfiles
 
+import app.aetherfiles.core.designsystem.components.AetherTextButton
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,6 +15,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import app.aetherfiles.core.designsystem.theme.AetherLayout
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -26,7 +29,7 @@ import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.SdStorage
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SwapHoriz
-import androidx.compose.material3.AlertDialog
+import app.aetherfiles.core.designsystem.components.AetherDialog
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -38,7 +41,6 @@ import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteDefaults
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
 import androidx.compose.material3.rememberDrawerState
@@ -72,6 +74,7 @@ import app.aetherfiles.feature.settings.ToolsAndSettingsScreen
 import app.aetherfiles.feature.storage.DuplicatesScreen
 import app.aetherfiles.feature.storage.StorageAnalyzerScreen
 import app.aetherfiles.feature.transfers.RecycleBinScreen
+import app.aetherfiles.feature.transfers.RecycleProgressOverlay
 import app.aetherfiles.feature.transfers.TransfersScreen
 import app.aetherfiles.feature.viewer.ArchiveViewerScreen
 import app.aetherfiles.feature.viewer.ImageViewerScreen
@@ -189,7 +192,7 @@ fun AetherAppRoot(
     ) { navViewModel.onAccessResult() }
 
     if (showAccessPrompt) {
-        AlertDialog(
+        AetherDialog(
             onDismissRequest = navViewModel::markAccessPrompted,
             containerColor = palette.surfaceElevated,
             icon = { Icon(Icons.Outlined.FolderOpen, contentDescription = null, tint = palette.accent) },
@@ -202,7 +205,7 @@ fun AetherAppRoot(
                 )
             },
             confirmButton = {
-                TextButton(
+                AetherTextButton(
                     onClick = {
                         navViewModel.markAccessPrompted()
                         val intent = navViewModel.buildAllFilesIntent()
@@ -215,7 +218,7 @@ fun AetherAppRoot(
                 ) { Text("Allow", color = palette.accent) }
             },
             dismissButton = {
-                TextButton(onClick = navViewModel::markAccessPrompted) {
+                AetherTextButton(onClick = navViewModel::markAccessPrompted) {
                     Text("Not now", color = palette.inkSecondary)
                 }
             },
@@ -244,306 +247,319 @@ fun AetherAppRoot(
         unselectedTextColor = palette.inkPrimary,
     )
 
-    ModalNavigationDrawer(
-        drawerState = drawerState,
-        gesturesEnabled = currentRoute !in fullScreenRoutes,
-        drawerContent = {
-            ModalDrawerSheet(
-                drawerContainerColor = palette.surfacePrimary,
-                drawerContentColor = palette.inkPrimary,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+    Box(modifier = Modifier.fillMaxSize()) {
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            gesturesEnabled = currentRoute !in fullScreenRoutes,
+            drawerContent = {
+                ModalDrawerSheet(
+                    drawerContainerColor = palette.surfacePrimary,
+                    drawerContentColor = palette.inkPrimary,
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        AetherBrandMark(size = 36.dp)
-                        Spacer(modifier = Modifier.width(AetherSpacing.sm))
-                        Column {
-                            Text(
-                                text = "Aether Files",
-                                style = MaterialTheme.typography.titleLarge,
-                                color = palette.inkPrimary,
-                            )
-                            Text(
-                                text = "v$appVersionName",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = palette.inkSecondary,
-                            )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            AetherBrandMark(size = 36.dp)
+                            Spacer(modifier = Modifier.width(AetherSpacing.sm))
+                            Column {
+                                Text(
+                                    text = "Aether Files",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = palette.inkPrimary,
+                                )
+                                Text(
+                                    text = "v$appVersionName",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
                         }
-                    }
 
-                    HorizontalDivider(
-                        color = palette.borderSubtle,
-                        modifier = Modifier.padding(vertical = 8.dp),
-                    )
-
-                    NavigationDrawerItem(
-                        label = { Text("Home") },
-                        selected = currentRoute == AppRoute.HOME,
-                        onClick = { closeDrawerAndRun { navigateTo(AppRoute.HOME) } },
-                        icon = { Icon(Icons.Outlined.Home, contentDescription = null) },
-                        colors = drawerItemColors,
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("Global Search") },
-                        selected = currentRoute == AppRoute.SEARCH,
-                        onClick = { closeDrawerAndRun { navigateTo(AppRoute.SEARCH) } },
-                        icon = { Icon(Icons.Outlined.Search, contentDescription = null) },
-                        colors = drawerItemColors,
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("Recycle Bin") },
-                        badge = if (drawerUiState.trashCount > 0) {
-                            { Text("${drawerUiState.trashCount}", color = palette.accent) }
-                        } else null,
-                        selected = currentRoute == AppRoute.RECYCLE_BIN,
-                        onClick = { closeDrawerAndRun { navigateTo(AppRoute.RECYCLE_BIN) } },
-                        icon = { Icon(Icons.Outlined.DeleteOutline, contentDescription = null) },
-                        colors = drawerItemColors,
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("Transfers") },
-                        badge = if (drawerUiState.activeTransferCount > 0) {
-                            { Text("${drawerUiState.activeTransferCount}", color = palette.accent) }
-                        } else null,
-                        selected = currentRoute == AppRoute.TRANSFERS,
-                        onClick = { closeDrawerAndRun { navigateTo(AppRoute.TRANSFERS) } },
-                        icon = { Icon(Icons.Outlined.SwapHoriz, contentDescription = null) },
-                        colors = drawerItemColors,
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("Tools & Settings") },
-                        selected = currentRoute == AppRoute.TOOLS,
-                        onClick = { closeDrawerAndRun { navigateTo(AppRoute.TOOLS) } },
-                        icon = { Icon(Icons.Outlined.Build, contentDescription = null) },
-                        colors = drawerItemColors,
-                    )
-
-                    if (drawerUiState.storageLocations.isNotEmpty()) {
                         HorizontalDivider(
                             color = palette.borderSubtle,
                             modifier = Modifier.padding(vertical = 8.dp),
                         )
-                        Text(
-                            text = "STORAGE LOCATIONS",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.inkMuted,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+
+                        NavigationDrawerItem(
+                            label = { Text("Home") },
+                            selected = currentRoute == AppRoute.HOME,
+                            onClick = { closeDrawerAndRun { navigateTo(AppRoute.HOME) } },
+                            icon = { Icon(Icons.Outlined.Home, contentDescription = null) },
+                            colors = drawerItemColors,
                         )
-                        drawerUiState.storageLocations.forEach { loc ->
-                            val icon = when (loc.providerType) {
-                                StorageProviderType.REMOVABLE -> Icons.Outlined.SdStorage
-                                else -> Icons.Outlined.PhoneAndroid
-                            }
-                            NavigationDrawerItem(
-                                label = {
-                                    Column {
-                                        Text(loc.label)
-                                        val free = loc.availableBytes?.let { "${FileFormatters.formatBytes(it)} free" }
-                                            ?: loc.subtitle
-                                        Text(
-                                            text = free,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = palette.inkSecondary,
-                                        )
-                                    }
-                                },
-                                selected = currentRoute == AppRoute.BROWSE &&
-                                    pendingBrowseTarget == loc.rootReference,
-                                onClick = {
-                                    closeDrawerAndRun { navigateToLocation(loc.rootReference) }
-                                },
-                                icon = { Icon(icon, contentDescription = null) },
-                                colors = drawerItemColors,
-                            )
-                        }
-                    }
+                        NavigationDrawerItem(
+                            label = { Text("Global Search") },
+                            selected = currentRoute == AppRoute.SEARCH,
+                            onClick = { closeDrawerAndRun { navigateTo(AppRoute.SEARCH) } },
+                            icon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                            colors = drawerItemColors,
+                        )
+                        NavigationDrawerItem(
+                            label = { Text("Recycle Bin") },
+                            badge = if (drawerUiState.trashCount > 0) {
+                                { Text("${drawerUiState.trashCount}", color = palette.accent) }
+                            } else null,
+                            selected = currentRoute == AppRoute.RECYCLE_BIN,
+                            onClick = { closeDrawerAndRun { navigateTo(AppRoute.RECYCLE_BIN) } },
+                            icon = { Icon(Icons.Outlined.DeleteOutline, contentDescription = null) },
+                            colors = drawerItemColors,
+                        )
+                        NavigationDrawerItem(
+                            label = { Text("Transfers") },
+                            badge = if (drawerUiState.activeTransferCount > 0) {
+                                { Text("${drawerUiState.activeTransferCount}", color = palette.accent) }
+                            } else null,
+                            selected = currentRoute == AppRoute.TRANSFERS,
+                            onClick = { closeDrawerAndRun { navigateTo(AppRoute.TRANSFERS) } },
+                            icon = { Icon(Icons.Outlined.SwapHoriz, contentDescription = null) },
+                            colors = drawerItemColors,
+                        )
+                        NavigationDrawerItem(
+                            label = { Text("Tools & Settings") },
+                            selected = currentRoute == AppRoute.TOOLS,
+                            onClick = { closeDrawerAndRun { navigateTo(AppRoute.TOOLS) } },
+                            icon = { Icon(Icons.Outlined.Build, contentDescription = null) },
+                            colors = drawerItemColors,
+                        )
 
-                    Spacer(modifier = Modifier.height(16.dp))
+                        if (drawerUiState.storageLocations.isNotEmpty()) {
+                            HorizontalDivider(
+                                color = palette.borderSubtle,
+                                modifier = Modifier.padding(vertical = 8.dp),
+                            )
+                            Text(
+                                text = "STORAGE LOCATIONS",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.inkMuted,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                            )
+                            drawerUiState.storageLocations.forEach { loc ->
+                                val icon = when (loc.providerType) {
+                                    StorageProviderType.REMOVABLE -> Icons.Outlined.SdStorage
+                                    else -> Icons.Outlined.PhoneAndroid
+                                }
+                                NavigationDrawerItem(
+                                    label = {
+                                        Column {
+                                            Text(loc.label)
+                                            val free = loc.availableBytes?.let { "${FileFormatters.formatBytes(it)} free" }
+                                                ?: loc.subtitle
+                                            Text(
+                                                text = free,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.inkSecondary,
+                                            )
+                                        }
+                                    },
+                                    selected = currentRoute == AppRoute.BROWSE &&
+                                        pendingBrowseTarget == loc.rootReference,
+                                    onClick = {
+                                        closeDrawerAndRun { navigateToLocation(loc.rootReference) }
+                                    },
+                                    icon = { Icon(icon, contentDescription = null) },
+                                    colors = drawerItemColors,
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(16.dp))
+                    }
                 }
-            }
-        },
-    ) {
-        when (currentRoute) {
-            AppRoute.SEARCH -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .safeDrawingPadding(),
-                ) {
-                    SearchScreen(
-                        onBack = ::navigateBack,
-                        onOpenDirectory = navigateToLocation,
-                        onOpenFile = openFile,
-                    )
-                }
-            }
-            AppRoute.RECYCLE_BIN -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .safeDrawingPadding(),
-                ) {
-                    RecycleBinScreen(
-                        onBack = ::navigateBack,
-                    )
-                }
-            }
-            AppRoute.STORAGE_ANALYZER -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .safeDrawingPadding(),
-                ) {
-                    StorageAnalyzerScreen(
-                        onBack = ::navigateBack,
-                        onOpenFile = openFile,
-                    )
-                }
-            }
-            AppRoute.DUPLICATES -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .safeDrawingPadding(),
-                ) {
-                    DuplicatesScreen(
-                        onBack = ::navigateBack,
-                        onOpenFile = openFile,
-                    )
-                }
-            }
-            AppRoute.VIEWER -> {
-                val entry = viewedEntry
-                if (entry == null) {
-                    navigateBack()
-                } else {
+            },
+        ) {
+            when (currentRoute) {
+                AppRoute.SEARCH -> {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .safeDrawingPadding(),
                     ) {
-                        when (ViewerRouter.classify(entry)) {
-                            ViewerKind.PDF -> PdfViewerScreen(
-                                entry = entry,
-                                onBack = ::navigateBack,
-                            )
-                            ViewerKind.ARCHIVE -> ArchiveViewerScreen(
-                                entry = entry,
-                                onBack = ::navigateBack,
-                                onOpenExtractedFolder = navigateToLocation,
-                            )
-                            ViewerKind.TEXT -> TextViewerScreen(
-                                entry = entry,
-                                onBack = ::navigateBack,
-                            )
-                            ViewerKind.IMAGE -> ImageViewerScreen(
-                                entry = entry,
-                                onBack = ::navigateBack,
-                            )
-                            ViewerKind.EXTERNAL -> {
-                                onOpenFileExternal(entry)
-                                navigateBack()
-                            }
-                        }
+                        SearchScreen(
+                            onBack = ::navigateBack,
+                            onOpenDirectory = navigateToLocation,
+                            onOpenFile = openFile,
+                        )
                     }
                 }
-            }
-            else -> {
-                val navItemColors = NavigationSuiteDefaults.itemColors(
-                    navigationBarItemColors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = palette.accent,
-                        selectedTextColor = palette.accent,
-                        indicatorColor = palette.accentSubtle,
-                        unselectedIconColor = palette.inkSecondary,
-                        unselectedTextColor = palette.inkSecondary,
-                    ),
-                    navigationRailItemColors = NavigationRailItemDefaults.colors(
-                        selectedIconColor = palette.accent,
-                        selectedTextColor = palette.accent,
-                        indicatorColor = palette.accentSubtle,
-                        unselectedIconColor = palette.inkSecondary,
-                        unselectedTextColor = palette.inkSecondary,
-                    ),
-                    navigationDrawerItemColors = drawerItemColors,
-                )
-
-                NavigationSuiteScaffold(
-                    containerColor = palette.canvas,
-                    contentColor = palette.inkPrimary,
-                    navigationSuiteColors = NavigationSuiteDefaults.colors(
-                        navigationBarContainerColor = palette.surfacePrimary,
-                        navigationBarContentColor = palette.inkPrimary,
-                        navigationRailContainerColor = palette.surfacePrimary,
-                        navigationRailContentColor = palette.inkPrimary,
-                        navigationDrawerContainerColor = palette.surfacePrimary,
-                        navigationDrawerContentColor = palette.inkPrimary,
-                    ),
-                    navigationSuiteItems = {
-                        TopBarTab.entries.forEach { tab ->
-                            item(
-                                selected = currentRoute == tab.route,
-                                onClick = {
-                                    if (tab == TopBarTab.BROWSE) {
-                                        pendingBrowseTarget = null
-                                        browseRequestId++
-                                    }
-                                    navigateTo(tab.route)
-                                },
-                                icon = { Icon(tab.icon, contentDescription = tab.label) },
-                                label = { Text(tab.label) },
-                                colors = navItemColors,
-                            )
-                        }
-                    },
-                ) {
+                AppRoute.RECYCLE_BIN -> {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .safeDrawingPadding(),
                     ) {
-                        when (currentRoute) {
-                            AppRoute.HOME -> HomeScreen(
-                                onOpenDrawer = openDrawer,
-                                onOpenLocation = navigateToLocation,
-                                onOpenTransfers = { navigateTo(AppRoute.TRANSFERS) },
-                                onOpenFile = openFile,
-                            )
-                            AppRoute.BROWSE -> BrowserScreen(
-                                isWideScreen = isWideScreen,
-                                isDrawerOpen = drawerState.isOpen,
-                                initialLocation = pendingBrowseTarget,
-                                browseRequestId = browseRequestId,
-                                onOpenDrawer = openDrawer,
-                                onOpenTransfers = { navigateTo(AppRoute.TRANSFERS) },
-                                onOpenFileExternal = openFile,
-                            )
-                            AppRoute.TRANSFERS -> TransfersScreen(
-                                onOpenDrawer = openDrawer,
-                            )
-                            AppRoute.TOOLS -> ToolsAndSettingsScreen(
-                                appVersionName = appVersionName,
-                                onOpenDrawer = openDrawer,
-                                onOpenSearch = { navigateTo(AppRoute.SEARCH) },
-                                onOpenRecycleBin = { navigateTo(AppRoute.RECYCLE_BIN) },
-                                onOpenAnalyzer = { navigateTo(AppRoute.STORAGE_ANALYZER) },
-                                onOpenDuplicates = { navigateTo(AppRoute.DUPLICATES) },
-                                onOpenLocation = navigateToLocation,
-                            )
-                            else -> Unit
+                        RecycleBinScreen(
+                            onBack = ::navigateBack,
+                        )
+                    }
+                }
+                AppRoute.STORAGE_ANALYZER -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .safeDrawingPadding(),
+                    ) {
+                        StorageAnalyzerScreen(
+                            onBack = ::navigateBack,
+                            onOpenFile = openFile,
+                        )
+                    }
+                }
+                AppRoute.DUPLICATES -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .safeDrawingPadding(),
+                    ) {
+                        DuplicatesScreen(
+                            onBack = ::navigateBack,
+                            onOpenFile = openFile,
+                        )
+                    }
+                }
+                AppRoute.VIEWER -> {
+                    val entry = viewedEntry
+                    if (entry == null) {
+                        navigateBack()
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .safeDrawingPadding(),
+                        ) {
+                            when (ViewerRouter.classify(entry)) {
+                                ViewerKind.PDF -> PdfViewerScreen(
+                                    entry = entry,
+                                    onBack = ::navigateBack,
+                                )
+                                ViewerKind.ARCHIVE -> ArchiveViewerScreen(
+                                    entry = entry,
+                                    onBack = ::navigateBack,
+                                    onOpenExtractedFolder = navigateToLocation,
+                                )
+                                ViewerKind.TEXT -> TextViewerScreen(
+                                    entry = entry,
+                                    onBack = ::navigateBack,
+                                )
+                                ViewerKind.IMAGE -> ImageViewerScreen(
+                                    entry = entry,
+                                    onBack = ::navigateBack,
+                                )
+                                ViewerKind.EXTERNAL -> {
+                                    onOpenFileExternal(entry)
+                                    navigateBack()
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    val navItemColors = NavigationSuiteDefaults.itemColors(
+                        navigationBarItemColors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = palette.accent,
+                            selectedTextColor = palette.accent,
+                            indicatorColor = palette.accentSubtle,
+                            unselectedIconColor = palette.inkSecondary,
+                            unselectedTextColor = palette.inkSecondary,
+                        ),
+                        navigationRailItemColors = NavigationRailItemDefaults.colors(
+                            selectedIconColor = palette.accent,
+                            selectedTextColor = palette.accent,
+                            indicatorColor = palette.accentSubtle,
+                            unselectedIconColor = palette.inkSecondary,
+                            unselectedTextColor = palette.inkSecondary,
+                        ),
+                        navigationDrawerItemColors = drawerItemColors,
+                    )
+
+                    NavigationSuiteScaffold(
+                        containerColor = palette.canvas,
+                        contentColor = palette.inkPrimary,
+                        navigationSuiteColors = NavigationSuiteDefaults.colors(
+                            navigationBarContainerColor = palette.surfacePrimary,
+                            navigationBarContentColor = palette.inkPrimary,
+                            navigationRailContainerColor = palette.surfacePrimary,
+                            navigationRailContentColor = palette.inkPrimary,
+                            navigationDrawerContainerColor = palette.surfacePrimary,
+                            navigationDrawerContentColor = palette.inkPrimary,
+                        ),
+                        navigationSuiteItems = {
+                            TopBarTab.entries.forEach { tab ->
+                                item(
+                                    selected = currentRoute == tab.route,
+                                    onClick = {
+                                        if (tab == TopBarTab.BROWSE) {
+                                            pendingBrowseTarget = null
+                                            browseRequestId++
+                                        }
+                                        navigateTo(tab.route)
+                                    },
+                                    icon = { Icon(tab.icon, contentDescription = tab.label) },
+                                    label = { Text(tab.label) },
+                                    colors = navItemColors,
+                                )
+                            }
+                        },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .safeDrawingPadding(),
+                        ) {
+                            when (currentRoute) {
+                                AppRoute.HOME -> HomeScreen(
+                                    onOpenDrawer = openDrawer,
+                                    onOpenLocation = navigateToLocation,
+                                    onOpenTransfers = { navigateTo(AppRoute.TRANSFERS) },
+                                    onOpenFile = openFile,
+                                )
+                                AppRoute.BROWSE -> BrowserScreen(
+                                    isWideScreen = isWideScreen,
+                                    isDrawerOpen = drawerState.isOpen,
+                                    initialLocation = pendingBrowseTarget,
+                                    browseRequestId = browseRequestId,
+                                    onOpenDrawer = openDrawer,
+                                    onOpenTransfers = { navigateTo(AppRoute.TRANSFERS) },
+                                    onOpenFileExternal = openFile,
+                                )
+                                AppRoute.TRANSFERS -> TransfersScreen(
+                                    onOpenDrawer = openDrawer,
+                                )
+                                AppRoute.TOOLS -> ToolsAndSettingsScreen(
+                                    appVersionName = appVersionName,
+                                    onOpenDrawer = openDrawer,
+                                    onOpenSearch = { navigateTo(AppRoute.SEARCH) },
+                                    onOpenRecycleBin = { navigateTo(AppRoute.RECYCLE_BIN) },
+                                    onOpenAnalyzer = { navigateTo(AppRoute.STORAGE_ANALYZER) },
+                                    onOpenDuplicates = { navigateTo(AppRoute.DUPLICATES) },
+                                    onOpenLocation = navigateToLocation,
+                                )
+                            }
                         }
                     }
                 }
             }
         }
+
+        RecycleProgressOverlay(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .safeDrawingPadding()
+                .padding(
+                    start = AetherSpacing.md,
+                    end = AetherSpacing.md,
+                    bottom = if (currentRoute in fullScreenRoutes || isWideScreen) AetherSpacing.md else 88.dp,
+                )
+                .widthIn(max = AetherLayout.MaxCardWidth),
+        )
     }
 }

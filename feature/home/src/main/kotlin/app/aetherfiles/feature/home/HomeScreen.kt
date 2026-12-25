@@ -1,5 +1,7 @@
 package app.aetherfiles.feature.home
 
+import app.aetherfiles.core.designsystem.components.AetherButton
+import app.aetherfiles.core.designsystem.components.AetherTextButton
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -38,7 +40,6 @@ import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.VideoFile
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -47,7 +48,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -105,7 +105,7 @@ fun HomeScreen(
             viewModel.installUpdate()
         } else {
             unknownSourcesLauncher.launch(
-                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")),
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.fromParts("package", context.packageName, null)),
             )
         }
     }
@@ -191,7 +191,7 @@ fun HomeScreen(
                             color = palette.inkPrimary,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = viewModel::dismissBanner) {
+                        AetherTextButton(onClick = viewModel::dismissBanner) {
                             Text("Dismiss", color = palette.accent)
                         }
                     }
@@ -524,10 +524,10 @@ private fun HomeUpdateBanner(
                             )
                         }
                     }
-                    TextButton(onClick = onLater) {
+                    AetherTextButton(onClick = onLater) {
                         Text("Later", color = palette.inkSecondary)
                     }
-                    Button(
+                    AetherButton(
                         onClick = onInstall,
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(
@@ -591,7 +591,7 @@ private fun HomeUpdateBanner(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
+                    AetherButton(
                         onClick = onInstall,
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(
@@ -601,7 +601,7 @@ private fun HomeUpdateBanner(
                     ) {
                         Text("Try again")
                     }
-                    TextButton(onClick = onLater) {
+                    AetherTextButton(onClick = onLater) {
                         Text("Later", color = palette.inkSecondary)
                     }
                 }

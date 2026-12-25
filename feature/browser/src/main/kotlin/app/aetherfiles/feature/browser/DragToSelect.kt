@@ -6,16 +6,19 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -35,28 +38,53 @@ internal fun rememberDragToSelect(
     onStart: (String) -> Unit,
     onExtend: (String) -> Unit,
     scrollBy: suspend (Float) -> Unit,
-): Modifier {
-    val currentKeyAt by rememberUpdatedState(keyAt)
-    val currentOnStart by rememberUpdatedState(onStart)
-    val currentOnExtend by rememberUpdatedState(onExtend)
-    val currentScrollBy by rememberUpdatedState(scrollBy)
+): DragToSelectState {
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
-    val edgePx = with(density) { 64.dp.toPx() }
-    val maxSpeedPx = with(density) { 20.dp.toPx() }
-    var autoScrollSpeed by remember { mutableFloatStateOf(0f) }
-    var lastPointer by remember { mutableStateOf<Offset?>(null) }
+    val state = remember(haptics, density) {
+        DragToSelectState(
+            haptics = haptics,
+            edgePx = with(density) { 64.dp.toPx() },
+            maxSpeedPx = with(density) { 20.dp.toPx() },
+        )
+    }
+    SideEffect {
+        state.keyAt = keyAt
+        state.onStart = onStart
+        state.onExtend = onExtend
+    }
+    val currentScrollBy by rememberUpdatedState(scrollBy)
 
-    LaunchedEffect(autoScrollSpeed) {
-        if (autoScrollSpeed == 0f) return@LaunchedEffect
+    LaunchedEffect(state, state.autoScrollSpeed) {
+        val speed = state.autoScrollSpeed
+        if (speed == 0f) return@LaunchedEffect
         while (isActive) {
-            currentScrollBy(autoScrollSpeed)
-            lastPointer?.let { pointer -> currentKeyAt(pointer)?.let(currentOnExtend) }
+            currentScrollBy(speed)
+            state.lastPointer?.let { pointer -> state.keyAt(pointer)?.let(state.onExtend) }
             delay(16)
         }
     }
+    return state
+}
 
-    return Modifier.pointerInput(Unit) {
+internal fun Modifier.dragToSelect(state: DragToSelectState): Modifier =
+    pointerInput(state) { with(state) { handleGestures() } }
+
+@Stable
+internal class DragToSelectState(
+    private val haptics: HapticFeedback,
+    private val edgePx: Float,
+    private val maxSpeedPx: Float,
+) {
+    var keyAt: (Offset) -> String? = { null }
+    var onStart: (String) -> Unit = {}
+    var onExtend: (String) -> Unit = {}
+    var autoScrollSpeed by mutableFloatStateOf(0f)
+        private set
+    var lastPointer: Offset? = null
+        private set
+
+    suspend fun PointerInputScope.handleGestures() {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             val slop = viewConfiguration.touchSlop
@@ -71,9 +99,9 @@ internal fun rememberDragToSelect(
             }
             if (endedEarly != null) return@awaitEachGesture
 
-            val startKey = currentKeyAt(down.position) ?: return@awaitEachGesture
+            val startKey = keyAt(down.position) ?: return@awaitEachGesture
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-            currentOnStart(startKey)
+            onStart(startKey)
             lastPointer = down.position
             try {
                 while (true) {
@@ -83,7 +111,7 @@ internal fun rememberDragToSelect(
                     if (!change.pressed) break
                     val y = change.position.y
                     lastPointer = change.position
-                    currentKeyAt(change.position)?.let(currentOnExtend)
+                    keyAt(change.position)?.let(onExtend)
                     val height = size.height.toFloat()
                     autoScrollSpeed = when {
                         y < edgePx -> -maxSpeedPx * ((edgePx - y) / edgePx).coerceIn(0f, 1f)

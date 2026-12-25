@@ -31,12 +31,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aetherfiles.core.designsystem.components.AetherCard
+import app.aetherfiles.core.designsystem.components.AetherConfirmTrashDialog
 import app.aetherfiles.core.designsystem.components.AetherEmptyState
 import app.aetherfiles.core.designsystem.components.AetherFileIconBadge
 import app.aetherfiles.core.designsystem.components.AetherStorageMeter
@@ -60,6 +63,7 @@ fun StorageAnalyzerScreen(
     val palette = AetherTheme.palette
     val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
+    var pendingTrash by remember { mutableStateOf<FileEntry?>(null) }
 
     BackHandler {
         if (!viewModel.back()) onBack()
@@ -156,25 +160,23 @@ fun StorageAnalyzerScreen(
                                         entry = sized.entry,
                                         detail = buildString {
                                             append(FileFormatters.formatBytes(sized.sizeBytes))
+                                            append(" · ${(sized.sizeBytes * 100 / total).toInt()}%")
                                             if (sized.entry.isDirectory) append(" · ${sized.itemCount} items")
                                         },
-                                        fraction = sized.sizeBytes.toFloat() / total,
                                         onClick = {
                                             if (sized.entry.isDirectory) viewModel.openFolder(sized.entry) else onOpenFile(sized.entry)
                                         },
-                                        onDelete = { viewModel.moveToTrash(sized.entry) },
+                                        onDelete = { pendingTrash = sized.entry },
                                     )
                                 }
                             }
                             AnalyzerTab.LARGEST -> {
-                                val max = state.largestFiles.firstOrNull()?.sizeBytes?.coerceAtLeast(1L) ?: 1L
                                 items(state.largestFiles, key = { "l" + it.entry.reference.id }) { sized ->
                                     SizedEntryRow(
                                         entry = sized.entry,
                                         detail = "${FileFormatters.formatBytes(sized.sizeBytes)} · ${FileFormatters.formatTimestamp(sized.entry.lastModifiedEpochMs)}",
-                                        fraction = sized.sizeBytes.toFloat() / max,
                                         onClick = { onOpenFile(sized.entry) },
-                                        onDelete = { viewModel.moveToTrash(sized.entry) },
+                                        onDelete = { pendingTrash = sized.entry },
                                     )
                                 }
                             }
@@ -190,14 +192,12 @@ fun StorageAnalyzerScreen(
                                         )
                                     }
                                 } else {
-                                    val max = state.categoryFiles.firstOrNull()?.sizeBytes?.coerceAtLeast(1L) ?: 1L
                                     items(state.categoryFiles.firstPage(shownCategoryFiles), key = { "f" + it.entry.reference.id }) { sized ->
                                         SizedEntryRow(
                                             entry = sized.entry,
                                             detail = "${FileFormatters.formatBytes(sized.sizeBytes)} · ${FileFormatters.formatTimestamp(sized.entry.lastModifiedEpochMs)}",
-                                            fraction = sized.sizeBytes.toFloat() / max,
                                             onClick = { onOpenFile(sized.entry) },
-                                            onDelete = { viewModel.moveToTrash(sized.entry) },
+                                            onDelete = { pendingTrash = sized.entry },
                                         )
                                     }
                                 }
@@ -207,6 +207,17 @@ fun StorageAnalyzerScreen(
                 }
             }
         }
+    }
+
+    pendingTrash?.let { entry ->
+        AetherConfirmTrashDialog(
+            names = listOf(entry.name),
+            onConfirm = {
+                pendingTrash = null
+                viewModel.moveToTrash(entry)
+            },
+            onDismiss = { pendingTrash = null },
+        )
     }
 }
 

@@ -18,6 +18,13 @@ object AetherSpacing {
     val xl = 32.dp
 }
 
+/** Width caps so actions, sheets and cards stay readable on tablets instead of stretching edge to edge. */
+object AetherLayout {
+    val MaxActionWidth = 480.dp
+    val MaxCardWidth = 560.dp
+    val MaxSheetWidth = 640.dp
+}
+
 val AetherShapes = Shapes(
     extraSmall = RoundedCornerShape(8.dp),
     small = RoundedCornerShape(12.dp),

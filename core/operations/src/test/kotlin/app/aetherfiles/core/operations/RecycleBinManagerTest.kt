@@ -57,7 +57,7 @@ class RecycleBinManagerTest {
     }
 
     @Test
-    fun moveToTrashAndRestore_recreatesMissingParentAndAvoidsOverwrite() = runTest {
+    fun moveToTrashAndRestore_recreatesMissingParentAndRefusesDuplicate() = runTest {
         val docs = File(workRoot, "Docs").apply { mkdirs() }
         val file = File(docs, "contract.txt").apply { writeText("v1-important") }
         val entry = localProvider.stat(
@@ -75,11 +75,33 @@ class RecycleBinManagerTest {
         File(docs, "contract.txt").writeText("v2-newer")
 
         val trashedItem = trashStore.getAll().first()
-        val restoredRef = manager.restore(trashedItem).getOrThrow()
+        val refused = manager.restore(trashedItem).exceptionOrNull()
+        assertTrue(refused is RestoreConflictException)
+        assertEquals(listOf("contract.txt"), docs.list()!!.toList())
         assertEquals("v2-newer", File(docs, "contract.txt").readText())
-        assertEquals("v1-important", File(restoredRef.id).readText())
-        assertTrue(File(restoredRef.id).name.contains("(1)"))
-        assertTrue(trashStore.getAll().isEmpty())
+        assertEquals(listOf(trashedItem.id), trashStore.getAll().map { it.id })
+        assertTrue(manager.progress.value.isEmpty())
+    }
+
+    @Test
+    fun restoreWithReplace_movesExistingToTrashAndRestoresUnderOriginalName() = runTest {
+        val file = File(workRoot, "notes.txt").apply { writeText("old-version") }
+        val entry = localProvider.stat(
+            StorageReference(LocalStorageProvider.PROVIDER_ID, file.absolutePath, file.absolutePath),
+        ).getOrThrow().entry
+        manager.moveToTrash(listOf(entry))
+        val trashed = trashStore.getAll().single()
+        File(workRoot, "notes.txt").writeText("new-version")
+
+        val restored = manager.restore(trashed, replaceExisting = true).getOrThrow()
+
+        assertEquals(File(workRoot, "notes.txt").absolutePath, restored.id)
+        assertEquals("old-version", File(workRoot, "notes.txt").readText())
+        assertEquals(listOf("notes.txt"), workRoot.list()!!.toList())
+        val binNow = trashStore.getAll().single()
+        assertEquals("notes.txt", binNow.originalName)
+        assertEquals("new-version", File(binNow.trashedLocalPath).readText())
+        assertTrue(manager.progress.value.isEmpty())
     }
 
     @Test
@@ -122,6 +144,28 @@ class RecycleBinManagerTest {
         val emptied = manager.emptyTrash()
         assertEquals(1, emptied)
         assertTrue(trashStore.getAll().isEmpty())
+    }
+
+    @Test
+    fun permanentlyDelete_removesEntryAndWholeTreeAndLeavesNothingInBin() = runTest {
+        val folder = File(workRoot, "Heavy").apply { mkdirs() }
+        repeat(3) { d ->
+            val sub = File(folder, "d$d").apply { mkdirs() }
+            repeat(150) { f -> File(sub, "f$f.bin").writeBytes(ByteArray(1_000)) }
+        }
+        val entry = localProvider.stat(
+            StorageReference(LocalStorageProvider.PROVIDER_ID, folder.absolutePath, folder.absolutePath),
+        ).getOrThrow().entry
+        manager.moveToTrash(listOf(entry))
+        val binned = trashStore.getAll().single()
+        assertEquals(450_000L, binned.sizeBytes)
+
+        manager.permanentlyDelete(binned).getOrThrow()
+
+        assertTrue(trashStore.getAll().isEmpty())
+        assertTrue(trashRoot.listFiles().orEmpty().isEmpty())
+        assertFalse(folder.exists())
+        assertTrue(manager.progress.value.isEmpty())
     }
 
     private class InMemoryTrashStore : TrashStore {

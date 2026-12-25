@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
+import androidx.core.content.edit
 import androidx.core.content.pm.PackageInfoCompat
 import app.aetherfiles.MainActivity
 import app.aetherfiles.core.model.AppUpdateInfo
@@ -161,7 +162,7 @@ class AppUpdater @Inject constructor(
         val apks = manifest.optJSONObject("apks")
             ?: throw UpdateException("The update information is incomplete.")
         val chosenKey = Build.SUPPORTED_ABIS.firstOrNull(apks::has)
-            ?: if (apks.has("universal")) "universal" else null
+            ?: "universal".takeIf(apks::has)
             ?: throw UpdateException("A newer version exists, but isn't available for this phone yet.")
 
         val apkObj = apks.getJSONObject(chosenKey)
@@ -443,15 +444,13 @@ class UpdatedReceiver : BroadcastReceiver() {
         private const val EXPECT_FOR_MS = 15 * 60_000L
 
         fun expectUpdate(context: Context) {
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putLong(KEY_UPDATING, System.currentTimeMillis())
-                .apply()
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit {
+                putLong(KEY_UPDATING, System.currentTimeMillis())
+            }
         }
 
         fun forgetUpdate(context: Context) {
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .remove(KEY_UPDATING)
-                .apply()
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { remove(KEY_UPDATING) }
         }
 
         fun dismiss(context: Context) {

@@ -1,5 +1,6 @@
 package app.aetherfiles.feature.storage
 
+import app.aetherfiles.core.designsystem.components.AetherButton
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -13,13 +14,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
+import app.aetherfiles.core.designsystem.theme.AetherLayout
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
@@ -34,7 +37,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
@@ -42,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aetherfiles.core.designsystem.components.AetherCard
+import app.aetherfiles.core.designsystem.components.AetherConfirmTrashDialog
 import app.aetherfiles.core.designsystem.components.AetherEmptyState
 import app.aetherfiles.core.designsystem.components.AetherFileThumbnail
 import app.aetherfiles.core.designsystem.components.firstPage
@@ -63,6 +69,7 @@ fun DuplicatesScreen(
     val palette = AetherTheme.palette
     val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
+    var confirmTrash by remember { mutableStateOf(false) }
 
     BackHandler { onBack() }
 
@@ -98,13 +105,15 @@ fun DuplicatesScreen(
         },
         bottomBar = {
             if (state.selectedPaths.isNotEmpty()) {
-                Surface(color = palette.surfacePrimary) {
-                    Button(
-                        onClick = viewModel::moveSelectedToTrash,
+                Surface(color = palette.surfacePrimary, modifier = Modifier.fillMaxWidth()) {
+                    AetherButton(
+                        onClick = { confirmTrash = true },
                         colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(AetherSpacing.md),
+                            .wrapContentWidth(Alignment.CenterHorizontally)
+                            .padding(horizontal = AetherSpacing.md, vertical = AetherSpacing.sm)
+                            .widthIn(max = AetherLayout.MaxActionWidth)
+                            .fillMaxWidth(),
                     ) {
                         Text("Move ${state.selectedPaths.size} to Recycle Bin · ${FileFormatters.formatBytes(state.selectedBytes)}")
                     }
@@ -171,6 +180,18 @@ fun DuplicatesScreen(
                 }
             }
         }
+    }
+
+    if (confirmTrash) {
+        val selected = state.groups.flatMap { it.files }.filter { it.reference.id in state.selectedPaths }
+        AetherConfirmTrashDialog(
+            names = selected.map { it.name },
+            onConfirm = {
+                confirmTrash = false
+                viewModel.moveSelectedToTrash()
+            },
+            onDismiss = { confirmTrash = false },
+        )
     }
 }
 

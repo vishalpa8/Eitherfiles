@@ -49,6 +49,7 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aetherfiles.core.designsystem.components.AetherCompactSearchField
 import app.aetherfiles.core.designsystem.components.AetherErrorState
+import app.aetherfiles.core.designsystem.components.rememberSyncedTextFieldState
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.FileEntry
@@ -182,8 +183,7 @@ fun TextViewerScreen(
                 state.error != null -> AetherErrorState(title = "Couldn't read file", message = state.error.orEmpty())
                 state.isEditing -> {
                     BasicTextField(
-                        value = state.content,
-                        onValueChange = viewModel::updateContent,
+                        state = rememberSyncedTextFieldState(state.content, viewModel::updateContent),
                         textStyle = MaterialTheme.typography.bodyMedium.copy(
                             color = palette.inkPrimary,
                             fontFamily = if (state.isCodeOrStructured) FontFamily.Monospace else FontFamily.Default,
@@ -192,7 +192,6 @@ fun TextViewerScreen(
                         cursorBrush = SolidColor(palette.accent),
                         modifier = Modifier
                             .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
                             .padding(AetherSpacing.md),
                     )
                 }

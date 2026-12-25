@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import androidx.core.net.toUri
 import app.aetherfiles.core.model.BreadcrumbSegment
 import app.aetherfiles.core.model.FileCapabilities
 import app.aetherfiles.core.model.FileEntry
@@ -78,7 +79,7 @@ class MediaStoreStorageProvider @Inject constructor(
 
     override suspend fun stat(reference: StorageReference): Result<FileMetadata> = withContext(Dispatchers.IO) {
         runCatching {
-            val uri = Uri.parse(reference.id)
+            val uri = reference.id.toUri()
             val projection = arrayOf(
                 MediaStore.MediaColumns.DISPLAY_NAME,
                 MediaStore.MediaColumns.SIZE,
@@ -118,7 +119,7 @@ class MediaStoreStorageProvider @Inject constructor(
         if (MediaCategoryRoot.entries.any { it.id == reference.id }) return@withContext true
         runCatching {
             context.contentResolver.query(
-                Uri.parse(reference.id),
+                reference.id.toUri(),
                 arrayOf(MediaStore.MediaColumns._ID),
                 null,
                 null,
@@ -144,7 +145,7 @@ class MediaStoreStorageProvider @Inject constructor(
 
     override suspend fun delete(reference: StorageReference): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val rows = context.contentResolver.delete(Uri.parse(reference.id), null, null)
+            val rows = context.contentResolver.delete(reference.id.toUri(), null, null)
             if (rows <= 0) {
                 throw SecurityException("Android requires user confirmation or storage access to delete this media item.")
             }
@@ -154,7 +155,7 @@ class MediaStoreStorageProvider @Inject constructor(
     override suspend fun openInputStream(reference: StorageReference): Result<InputStream> =
         withContext(Dispatchers.IO) {
             runCatching {
-                context.contentResolver.openInputStream(Uri.parse(reference.id))
+                context.contentResolver.openInputStream(reference.id.toUri())
                     ?: throw IOException("Cannot open media stream for ${reference.id}")
             }
         }

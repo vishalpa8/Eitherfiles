@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import androidx.core.graphics.createBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.aetherfiles.core.indexing.FileIndexer
@@ -176,7 +177,7 @@ class PdfViewerViewModel @Inject constructor(
                     val width = targetWidthPx.coerceIn(480, 1800)
                     val height = ((page.height.toFloat() / page.width.toFloat().coerceAtLeast(1f)) * width)
                         .toInt().coerceIn(200, 3200)
-                    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                    val bitmap = createBitmap(width, height)
                     bitmap.eraseColor(Color.WHITE)
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                     bitmap
@@ -268,6 +269,5 @@ class PdfViewerViewModel @Inject constructor(
         runCatching { renderer?.close() }
         runCatching { pfd?.close() }
         tempUnlockedFile?.delete()
-        super.onCleared()
     }
 }

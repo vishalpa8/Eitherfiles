@@ -2,8 +2,11 @@ package app.aetherfiles.core.indexing
 
 import app.aetherfiles.core.database.dao.FileIndexDao
 import app.aetherfiles.core.database.entity.FileIndexEntity
+import app.aetherfiles.core.model.FileChangeNotifier
 import app.aetherfiles.core.model.FileFormatters
+import app.aetherfiles.core.model.RECYCLE_BIN_FOLDER_NAME
 import app.aetherfiles.core.storage.local.LocalRootDiscoverer
+import app.aetherfiles.core.storage.local.LocalStorageProvider
 import app.aetherfiles.core.storage.permissions.PermissionCoordinator
 import android.util.Log
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -31,6 +34,8 @@ data class IndexState(
     val scannedCount: Int = 0,
     val indexedCount: Int = 0,
     val lastIndexedEpochMs: Long = 0L,
+    /** Bumps whenever an incremental sync changes the index, so index-backed views can reload. */
+    val revision: Long = 0L,
 )
 
 /**
@@ -42,6 +47,7 @@ class FileIndexer @Inject constructor(
     private val dao: FileIndexDao,
     private val rootDiscoverer: LocalRootDiscoverer,
     private val permissionCoordinator: PermissionCoordinator,
+    changeNotifier: FileChangeNotifier,
 ) {
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, err ->
@@ -56,6 +62,16 @@ class FileIndexer @Inject constructor(
     private var fullScanJob: Job? = null
     private var restored = false
     private var scannedSinceStart = 0
+
+    init {
+        scope.launch {
+            changeNotifier.changes.collect { change ->
+                change.directories
+                    .filter { it.providerId == LocalStorageProvider.PROVIDER_ID }
+                    .forEach { refreshDirectory(it.id) }
+            }
+        }
+    }
 
     /** Starts a background full scan if the index is empty or older than [maxAgeMs]. */
     fun ensureFresh(maxAgeMs: Long = DEFAULT_MAX_AGE_MS) {
@@ -75,12 +91,28 @@ class FileIndexer @Inject constructor(
         }
     }
 
-    /** Re-syncs one folder's direct children; new subfolders are scanned fully. */
+    /**
+     * Re-syncs one folder's direct children; new subfolders are scanned fully. During a full scan the
+     * request waits for it to finish rather than being dropped, so a delete made mid-scan still lands.
+     */
     fun refreshDirectory(path: String) {
         scope.launch {
-            if (!_state.value.isReady || _state.value.isIndexing) return@launch
-            mutex.withLock { runCatching { syncDirectory(File(path)) } }
+            restoreState()
+            if (!_state.value.isReady) return@launch
+            mutex.withLock {
+                runCatching { nearestIndexedFolder(File(path))?.let { syncDirectory(it) } }
+            }
         }
+    }
+
+    /** A restored item may recreate missing parents; sync from the closest folder the index knows. */
+    private suspend fun nearestIndexedFolder(start: File): File? {
+        var cursor: File? = start
+        while (cursor != null) {
+            if (dao.get(cursor.absolutePath)?.isDirectory == true) return cursor
+            cursor = cursor.parentFile
+        }
+        return null
     }
 
     private suspend fun restoreState() {
@@ -151,7 +183,9 @@ class FileIndexer @Inject constructor(
                 val child = frame.children[frame.index++]
                 val hidden = frame.hidden || child.name.startsWith('.')
                 val isLink = runCatching { Files.isSymbolicLink(child.toPath()) }.getOrDefault(false)
-                if (child.isDirectory && !isLink) {
+                if (child.name == RECYCLE_BIN_FOLDER_NAME) {
+                    // Binned items are not part of the user's storage view.
+                } else if (child.isDirectory && !isLink) {
                     stack.addLast(Frame(child, hidden, child.listFiles() ?: emptyArray()))
                 } else if (!isLink) {
                     val size = child.length().coerceAtLeast(0L)
@@ -188,11 +222,14 @@ class FileIndexer @Inject constructor(
         if (!dir.isDirectory) {
             dao.deleteSubtree(path)
             updateAncestorTotals(existing.parentPath, existing.rootPath)
+            _state.update { it.copy(indexedCount = dao.count(), revision = it.revision + 1) }
             return
         }
 
         val indexed = dao.childrenBySize(path, includeHidden = true).associateBy { it.name }
-        val onDisk = (dir.listFiles() ?: emptyArray()).associateBy { it.name }
+        val onDisk = (dir.listFiles() ?: emptyArray())
+            .filter { it.name != RECYCLE_BIN_FOLDER_NAME }
+            .associateBy { it.name }
         var changed = false
 
         indexed.values.filter { it.name !in onDisk }.forEach {
@@ -226,7 +263,7 @@ class FileIndexer @Inject constructor(
         if (batch.isNotEmpty()) dao.upsertAll(batch)
         if (changed) {
             updateAncestorTotals(path, existing.rootPath)
-            _state.update { it.copy(indexedCount = dao.count()) }
+            _state.update { it.copy(indexedCount = dao.count(), revision = it.revision + 1) }
         }
     }
 

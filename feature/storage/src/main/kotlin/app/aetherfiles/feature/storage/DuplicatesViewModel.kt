@@ -7,10 +7,12 @@ import app.aetherfiles.core.indexing.DuplicateFinder
 import app.aetherfiles.core.indexing.DuplicateGroup
 import app.aetherfiles.core.indexing.FileIndexer
 import app.aetherfiles.core.indexing.IndexState
+import app.aetherfiles.core.model.FileChangeNotifier
 import app.aetherfiles.core.model.FileOperation
 import app.aetherfiles.core.model.OperationStatus
 import app.aetherfiles.core.operations.FileOperationEngine
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,6 +20,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import javax.inject.Inject
 
 data class DuplicatesUiState(
@@ -42,6 +46,7 @@ class DuplicatesViewModel @Inject constructor(
     private val indexer: FileIndexer,
     private val operationEngine: FileOperationEngine,
     private val preferencesRepository: AppPreferencesRepository,
+    private val changeNotifier: FileChangeNotifier,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(DuplicatesUiState())
@@ -57,6 +62,9 @@ class DuplicatesViewModel @Inject constructor(
                 _uiState.update { it.copy(index = index) }
                 if (wasWaiting && index.isReady && !index.isIndexing) scan()
             }
+        }
+        viewModelScope.launch {
+            changeNotifier.changes.collect { pruneMissing() }
         }
     }
 
@@ -103,21 +111,34 @@ class DuplicatesViewModel @Inject constructor(
         if (targets.isEmpty()) return
         operationEngine.enqueue(FileOperation.Trash(targets)) { result ->
             viewModelScope.launch {
-                val removed = targets.map { it.reference.id }.toSet()
+                pruneMissing()
                 _uiState.update { s ->
                     s.copy(
-                        groups = s.groups
-                            .map { g -> g.copy(files = g.files.filter { it.reference.id !in removed }) }
-                            .filter { it.files.size > 1 },
-                        selectedPaths = s.selectedPaths - removed,
                         message = when (result.status) {
                             OperationStatus.COMPLETED -> "Moved ${result.succeededCount} duplicate(s) to Recycle Bin."
                             else -> result.message ?: "Some files couldn't be moved."
                         },
                     )
                 }
-                targets.mapNotNull { it.parentReference?.id }.distinct().forEach(indexer::refreshDirectory)
             }
+        }
+    }
+
+    /** Drops files that no longer exist (deleted here or anywhere else) and groups left with one copy. */
+    private suspend fun pruneMissing() {
+        val groups = _uiState.value.groups
+        if (groups.isEmpty()) return
+        val missing = withContext(Dispatchers.IO) {
+            groups.flatMap { it.files }.map { it.reference.id }.filterNot { File(it).exists() }.toSet()
+        }
+        if (missing.isEmpty()) return
+        _uiState.update { s ->
+            s.copy(
+                groups = s.groups
+                    .map { g -> g.copy(files = g.files.filter { it.reference.id !in missing }) }
+                    .filter { it.files.size > 1 },
+                selectedPaths = s.selectedPaths - missing,
+            )
         }
     }
 

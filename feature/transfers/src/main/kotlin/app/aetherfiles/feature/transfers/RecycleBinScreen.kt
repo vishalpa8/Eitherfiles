@@ -1,5 +1,6 @@
 package app.aetherfiles.feature.transfers
 
+import app.aetherfiles.core.designsystem.components.AetherTextButton
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -24,7 +25,7 @@ import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.RestoreFromTrash
-import androidx.compose.material3.AlertDialog
+import app.aetherfiles.core.designsystem.components.AetherDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -35,7 +36,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -67,6 +67,7 @@ fun RecycleBinScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
     var confirmEmpty by remember { mutableStateOf(false) }
+    var pendingDelete by remember { mutableStateOf<TrashItem?>(null) }
 
     BackHandler { onBack() }
 
@@ -119,7 +120,7 @@ fun RecycleBinScreen(
                         )
                     }
                     if (state.totalCount > 0) {
-                        TextButton(onClick = { confirmEmpty = true }) {
+                        AetherTextButton(onClick = { confirmEmpty = true }) {
                             Text("Empty Bin", color = palette.destructive)
                         }
                     }
@@ -150,7 +151,7 @@ fun RecycleBinScreen(
                         TrashRow(
                             item = item,
                             onRestore = { viewModel.restore(item) },
-                            onDelete = { viewModel.permanentlyDelete(item) },
+                            onDelete = { pendingDelete = item },
                         )
                     }
                 }
@@ -159,7 +160,7 @@ fun RecycleBinScreen(
     }
 
     if (confirmEmpty) {
-        AlertDialog(
+        AetherDialog(
             onDismissRequest = { confirmEmpty = false },
             containerColor = palette.surfaceElevated,
             title = { Text("Empty Recycle Bin?", color = palette.inkPrimary) },
@@ -171,7 +172,7 @@ fun RecycleBinScreen(
                 )
             },
             confirmButton = {
-                TextButton(
+                AetherTextButton(
                     onClick = {
                         confirmEmpty = false
                         viewModel.emptyTrash()
@@ -179,7 +180,59 @@ fun RecycleBinScreen(
                 ) { Text("Empty", color = palette.destructive) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmEmpty = false }) {
+                AetherTextButton(onClick = { confirmEmpty = false }) {
+                    Text("Cancel", color = palette.inkSecondary)
+                }
+            },
+        )
+    }
+
+    pendingDelete?.let { item ->
+        AetherDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Delete \"${item.originalName}\" forever?", color = palette.inkPrimary) },
+            text = {
+                Text(
+                    text = "This can't be undone.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.inkSecondary,
+                )
+            },
+            confirmButton = {
+                AetherTextButton(
+                    onClick = {
+                        pendingDelete = null
+                        viewModel.permanentlyDelete(item)
+                    },
+                ) { Text("Delete forever", color = palette.destructive) }
+            },
+            dismissButton = {
+                AetherTextButton(onClick = { pendingDelete = null }) {
+                    Text("Cancel", color = palette.inkSecondary)
+                }
+            },
+        )
+    }
+
+    state.restoreConflict?.let { conflict ->
+        AetherDialog(
+            onDismissRequest = viewModel::dismissRestoreConflict,
+            title = { Text("\"${conflict.existingName}\" already exists", color = palette.inkPrimary) },
+            text = {
+                Text(
+                    text = "\"${conflict.folderName}\" already has an item with this name, so restoring would " +
+                        "create a duplicate. Replace it? The existing one will be moved to the Recycle Bin.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.inkSecondary,
+                )
+            },
+            confirmButton = {
+                AetherTextButton(onClick = viewModel::replaceOnRestore) {
+                    Text("Replace", color = palette.accent)
+                }
+            },
+            dismissButton = {
+                AetherTextButton(onClick = viewModel::dismissRestoreConflict) {
                     Text("Cancel", color = palette.inkSecondary)
                 }
             },

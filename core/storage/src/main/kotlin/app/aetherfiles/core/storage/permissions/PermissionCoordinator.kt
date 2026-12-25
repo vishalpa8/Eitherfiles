@@ -93,7 +93,7 @@ class PermissionCoordinator @Inject constructor(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         val appIntent = Intent(
             Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-            Uri.parse("package:${context.packageName}"),
+            Uri.fromParts("package", context.packageName, null),
         )
         return if (appIntent.resolveActivity(context.packageManager) != null) {
             appIntent

@@ -1,5 +1,6 @@
 package app.aetherfiles.feature.viewer
 
+import app.aetherfiles.core.designsystem.components.AetherTextButton
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
@@ -20,14 +21,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material3.AlertDialog
+import app.aetherfiles.core.designsystem.components.AetherDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -153,7 +153,7 @@ fun ImageViewerScreen(
     }
 
     if (showExif && loaded != null) {
-        AlertDialog(
+        AetherDialog(
             onDismissRequest = { showExif = false },
             containerColor = palette.surfaceElevated,
             title = { Text("Image Info", color = palette.inkPrimary) },
@@ -169,7 +169,7 @@ fun ImageViewerScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showExif = false }) {
+                AetherTextButton(onClick = { showExif = false }) {
                     Text("Close", color = palette.accent)
                 }
             },

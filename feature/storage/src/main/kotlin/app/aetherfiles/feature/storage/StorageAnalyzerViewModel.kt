@@ -16,7 +16,7 @@ import app.aetherfiles.core.model.FileOperation
 import app.aetherfiles.core.model.OperationStatus
 import app.aetherfiles.core.operations.FileOperationEngine
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
 
@@ -74,7 +75,7 @@ class StorageAnalyzerViewModel @Inject constructor(
             includeHidden = preferencesRepository.preferences.first().showHiddenFiles
             if (!indexer.state.value.isReady) reload()
             indexer.state
-                .distinctUntilChangedBy { Triple(it.isReady, it.isIndexing, it.lastIndexedEpochMs) }
+                .distinctUntilChangedBy { listOf(it.isReady, it.isIndexing, it.lastIndexedEpochMs, it.revision) }
                 .collect { index ->
                     _uiState.update { it.copy(index = index) }
                     if (index.isReady && !index.isIndexing) reload()
@@ -96,12 +97,16 @@ class StorageAnalyzerViewModel @Inject constructor(
 
     fun openCategory(category: FileCategory) {
         val root = _uiState.value.selectedVolume?.path ?: return
-        _uiState.update { it.copy(openCategory = category, categoryFiles = emptyList()) }
+        _uiState.update {
+            if (it.openCategory == category) it else it.copy(openCategory = category, categoryFiles = emptyList())
+        }
         viewModelScope.launch {
-            val files = runCatching { indexedSearch.filesInCategory(root, category, includeHidden) }
-                .getOrDefault(emptyList())
-                .filter { File(it.reference.id).exists() }
-                .map { SizedEntry(it, it.sizeBytes, 0) }
+            val files = withContext(Dispatchers.IO) {
+                runCatching { indexedSearch.filesInCategory(root, category, includeHidden) }
+                    .getOrDefault(emptyList())
+                    .filter { File(it.reference.id).exists() }
+                    .map { SizedEntry(it, it.sizeBytes, 0) }
+            }
             _uiState.update { if (it.openCategory == category) it.copy(categoryFiles = files) else it }
         }
     }
@@ -145,6 +150,7 @@ class StorageAnalyzerViewModel @Inject constructor(
                 _uiState.update {
                     it.copy(message = if (ok) "Moved \"${entry.name}\" to Recycle Bin." else result.message ?: "Couldn't delete.")
                 }
+                // The index re-syncs from the change signal and its revision bump reloads totals.
                 if (ok) {
                     val path = entry.reference.id
                     _uiState.update { s ->
@@ -154,9 +160,6 @@ class StorageAnalyzerViewModel @Inject constructor(
                             categoryFiles = s.categoryFiles.filterNot { it.entry.reference.id == path },
                         )
                     }
-                    entry.parentReference?.id?.let(indexer::refreshDirectory)
-                    delay(INDEX_SYNC_DELAY_MS)
-                    reload()
                 }
             }
         }
@@ -187,6 +190,7 @@ class StorageAnalyzerViewModel @Inject constructor(
             val largest = analyzer.largestFiles(root, includeHidden)
             val categories = analyzer.categories(root)
             _uiState.update { it.copy(largestFiles = largest, categories = categories) }
+            _uiState.value.openCategory?.let(::openCategory)
         }
     }
 
@@ -209,9 +213,5 @@ class StorageAnalyzerViewModel @Inject constructor(
                 )
             }
         }
-    }
-
-    private companion object {
-        const val INDEX_SYNC_DELAY_MS = 400L
     }
 }

@@ -113,13 +113,22 @@ data class OperationProgress(
     val startedAtEpochMs: Long,
     val updatedAtEpochMs: Long,
 ) {
+    /**
+     * Work done so far. Each item also counts as [PER_ITEM_WORK_BYTES] of work: creating, renaming and
+     * indexing a file costs time whatever its size, so a folder of thousands of tiny files still moves
+     * the bar instead of sitting at 0% until one large file arrives.
+     */
     val fraction: Float
-        get() = when {
-            totalBytes > 0L -> (completedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-            totalItems > 0 -> (completedItems.toFloat() / totalItems.toFloat()).coerceIn(0f, 1f)
-            status == OperationStatus.COMPLETED -> 1f
-            else -> 0f
+        get() {
+            val total = totalBytes.coerceAtLeast(0L) + totalItems.coerceAtLeast(0) * PER_ITEM_WORK_BYTES
+            if (total <= 0L) return if (status == OperationStatus.COMPLETED) 1f else 0f
+            val done = completedBytes.coerceAtLeast(0L) + completedItems.coerceAtLeast(0) * PER_ITEM_WORK_BYTES
+            return (done.toDouble() / total).toFloat().coerceIn(0f, 1f)
         }
+
+    private companion object {
+        const val PER_ITEM_WORK_BYTES = 256L * 1024
+    }
 }
 
 data class OperationItemFailure(

@@ -56,18 +56,25 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.2" "build-tools;37.0.0" > /dev/null
 
+      # Without the signing secrets the tested build is kept but nothing is signed or published,
+      # so the run stays green; add AETHER_KEYSTORE_BASE64, AETHER_KEYSTORE_PASSWORD,
+      # AETHER_KEY_ALIAS and AETHER_KEY_PASSWORD to turn releases on.
       - name: Release key
+        id: key
         env:
           KEYSTORE: ${{ secrets.AETHER_KEYSTORE_BASE64 }}
         run: |
           if [ -z "$KEYSTORE" ]; then
-            echo "::error::Add the AETHER_* signing secrets to the repository first."
-            exit 1
+            echo "::warning::Signing secrets (AETHER_*) are not set; skipping the signed release."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           echo "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/aether.jks"
           echo "AETHER_KEYSTORE=$RUNNER_TEMP/aether.jks" >> "$GITHUB_ENV"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Build signed release APK
+        if: steps.key.outputs.ready == 'true'
         env:
           AETHER_KEYSTORE_PASSWORD: ${{ secrets.AETHER_KEYSTORE_PASSWORD }}
           AETHER_KEY_ALIAS: ${{ secrets.AETHER_KEY_ALIAS }}
@@ -78,6 +85,7 @@ jobs:
           -PAETHER_VERSION_CODE=${{ steps.version.outputs.code }}
 
       - name: Verify signature and package
+        if: steps.key.outputs.ready == 'true'
         env:
           VERSION: ${{ steps.version.outputs.name }}
           CODE: ${{ steps.version.outputs.code }}
@@ -107,6 +115,7 @@ jobs:
           cat dist/update.json
 
       - name: Publish release
+        if: steps.key.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.name }}

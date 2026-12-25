@@ -3,6 +3,7 @@ package app.aetherfiles.core.storage.saf
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
 import app.aetherfiles.core.database.dao.SafGrantDao
 import app.aetherfiles.core.database.entity.SafGrantEntity
@@ -64,7 +65,7 @@ class SafStorageProvider @Inject constructor(
     }
 
     suspend fun revokeTreeGrant(treeUriString: String) = withContext(Dispatchers.IO) {
-        val uri = Uri.parse(treeUriString)
+        val uri = treeUriString.toUri()
         runCatching {
             context.contentResolver.releasePersistableUriPermission(
                 uri,
@@ -87,7 +88,7 @@ class SafStorageProvider @Inject constructor(
                 safGrantDao.deleteByUri(grant.treeUri)
                 continue
             }
-            val uri = Uri.parse(grant.treeUri)
+            val uri = grant.treeUri.toUri()
             val rootDoc = DocumentFile.fromTreeUri(context, uri)
             if (rootDoc == null || !rootDoc.exists() || !rootDoc.canRead()) {
                 safGrantDao.deleteByUri(grant.treeUri)
@@ -240,9 +241,9 @@ class SafStorageProvider @Inject constructor(
     override suspend fun getBreadcrumbs(reference: StorageReference): List<BreadcrumbSegment> =
         withContext(Dispatchers.IO) {
             val treeUriStr = extractTreeUri(reference.id)
-            val rootDoc = DocumentFile.fromTreeUri(context, Uri.parse(treeUriStr))
+            val rootDoc = DocumentFile.fromTreeUri(context, treeUriStr.toUri())
             val rootLabel = rootDoc?.name?.takeIf { it.isNotBlank() } ?: "SAF Folder"
-            val rootRef = encodeReference(treeUriStr, rootDoc?.uri ?: Uri.parse(treeUriStr), rootLabel)
+            val rootRef = encodeReference(treeUriStr, rootDoc?.uri ?: treeUriStr.toUri(), rootLabel)
             if (reference.id == rootRef.id) {
                 listOf(BreadcrumbSegment(rootLabel, rootRef))
             } else {
@@ -315,7 +316,7 @@ class SafStorageProvider @Inject constructor(
     private fun extractTreeUri(encoded: String): String = encoded.substringBefore(SEP)
 
     private fun extractDocumentUri(encoded: String): Uri =
-        Uri.parse(encoded.substringAfter(SEP, missingDelimiterValue = encoded))
+        encoded.substringAfter(SEP, missingDelimiterValue = encoded).toUri()
 
     companion object {
         const val PROVIDER_ID = "saf"

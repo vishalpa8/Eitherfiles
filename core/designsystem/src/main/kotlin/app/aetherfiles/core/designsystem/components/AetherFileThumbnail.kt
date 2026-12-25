@@ -46,7 +46,7 @@ fun AetherFileThumbnail(
     val targetPx = with(LocalDensity.current) { size.roundToPx() }.coerceAtLeast(1)
 
     val bitmap by produceState<Bitmap?>(
-        initialValue = if (canPreview) ThumbnailCache.get(filePath!!, targetPx) else null,
+        initialValue = if (canPreview) ThumbnailCache.get(filePath, targetPx) else null,
         filePath,
         targetPx,
         canPreview,
@@ -54,14 +54,14 @@ fun AetherFileThumbnail(
         if (!canPreview || value != null) return@produceState
         value = withContext(Dispatchers.IO) {
             runCatching {
-                val file = File(filePath!!)
+                val file = File(filePath)
                 if (!file.isFile) return@runCatching null
                 when {
                     isPdf -> renderPdfFirstPage(file, targetPx)
                     category == FileCategory.VIDEOS -> decodeVideoFrame(file, targetPx)
                     else -> decodeImage(file, targetPx)
                 }
-            }.getOrNull()?.also { ThumbnailCache.put(filePath!!, targetPx, it) }
+            }.getOrNull()?.also { ThumbnailCache.put(filePath, targetPx, it) }
         }
     }
 

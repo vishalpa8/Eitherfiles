@@ -1,5 +1,7 @@
 package app.aetherfiles.feature.settings
 
+import app.aetherfiles.core.designsystem.components.AetherButton
+import app.aetherfiles.core.designsystem.components.AetherTextButton
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -31,7 +33,6 @@ import androidx.compose.material.icons.outlined.PieChart
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.VerifiedUser
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -41,7 +42,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -92,7 +92,7 @@ fun ToolsAndSettingsScreen(
             viewModel.installUpdate()
         } else {
             unknownSourcesLauncher.launch(
-                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")),
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.fromParts("package", context.packageName, null)),
             )
         }
     }
@@ -168,7 +168,7 @@ fun ToolsAndSettingsScreen(
                             color = palette.inkPrimary,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = viewModel::dismissMessage) {
+                        AetherTextButton(onClick = viewModel::dismissMessage) {
                             Text("OK", color = palette.accent)
                         }
                     }
@@ -284,7 +284,7 @@ fun ToolsAndSettingsScreen(
                     }
                     if (!perms.canBrowseLocalDirectly) {
                         Spacer(modifier = Modifier.height(AetherSpacing.sm))
-                        Button(
+                        AetherButton(
                             onClick = {
                                 val intent = viewModel.buildAllFilesIntent()
                                 if (intent != null) allFilesLauncher.launch(intent)
@@ -443,7 +443,7 @@ fun ToolsAndSettingsScreen(
                     }
                     when (val u = state.updateState) {
                         is AppUpdateState.Available -> {
-                            Button(
+                            AetherButton(
                                 onClick = triggerInstall,
                                 shape = RoundedCornerShape(10.dp),
                                 colors = ButtonDefaults.buttonColors(
@@ -455,7 +455,7 @@ fun ToolsAndSettingsScreen(
                             }
                         }
                         is AppUpdateState.Error -> {
-                            TextButton(
+                            AetherTextButton(
                                 onClick = if (u.retryInfo != null) triggerInstall else viewModel::checkForUpdate,
                             ) {
                                 Text(if (u.retryInfo != null) "Retry" else "Check", color = palette.accent)
@@ -468,7 +468,7 @@ fun ToolsAndSettingsScreen(
                         AppUpdateState.Idle,
                         AppUpdateState.UpToDate,
                         -> {
-                            TextButton(onClick = viewModel::checkForUpdate) {
+                            AetherTextButton(onClick = viewModel::checkForUpdate) {
                                 Text("Check for updates", color = palette.accent)
                             }
                         }

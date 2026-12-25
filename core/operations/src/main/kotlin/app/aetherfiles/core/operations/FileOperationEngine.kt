@@ -6,6 +6,7 @@ import app.aetherfiles.core.model.ConflictDecision
 import app.aetherfiles.core.model.ConflictPrompt
 import app.aetherfiles.core.model.ConflictResolution
 import app.aetherfiles.core.model.FileClipboard
+import app.aetherfiles.core.model.FileChangeNotifier
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.FileOperation
@@ -39,6 +40,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -51,6 +53,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.abs
 
 /**
  * Phase 2 UI-independent File Operation Engine.
@@ -76,6 +79,7 @@ class FileOperationEngine(
     private val maxConcurrencyProvider: suspend () -> Int = { 2 },
     private val notificationSink: TransferNotificationSink = NoOpTransferNotificationSink,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val changeNotifier: FileChangeNotifier = FileChangeNotifier(),
 ) {
     @Inject
     constructor(
@@ -84,7 +88,9 @@ class FileOperationEngine(
         checksumCalculator: ChecksumCalculator,
         recycleBinManager: RecycleBinManager,
         notificationSink: TransferNotificationSink,
+        changeNotifier: FileChangeNotifier,
     ) : this(
+        changeNotifier = changeNotifier,
         providerLookup = providerLookup,
         journalStore = journalStore,
         checksumCalculator = checksumCalculator,
@@ -384,6 +390,26 @@ class FileOperationEngine(
     private suspend fun executeInternal(
         operation: FileOperation,
         operationId: String,
+    ): OperationResult = try {
+        dispatch(operation, operationId)
+    } finally {
+        // Recycle Bin moves report their own changes.
+        if (operation !is FileOperation.Trash) changeNotifier.notifyChanged(affectedDirectories(operation))
+    }
+
+    private fun affectedDirectories(operation: FileOperation): List<StorageReference?> = when (operation) {
+        is FileOperation.CreateFolder -> listOf(operation.parent)
+        is FileOperation.CreateFile -> listOf(operation.parent)
+        is FileOperation.Rename -> listOf(operation.target.parentReference)
+        is FileOperation.Delete -> operation.targets.map { it.parentReference }
+        is FileOperation.Trash -> operation.targets.map { it.parentReference }
+        is FileOperation.Copy -> listOf(operation.destinationDirectory)
+        is FileOperation.Move -> operation.sources.map { it.parentReference } + operation.destinationDirectory
+    }
+
+    private suspend fun dispatch(
+        operation: FileOperation,
+        operationId: String,
     ): OperationResult = when (operation) {
         is FileOperation.CreateFolder -> executeCreateFolder(operationId, operation)
         is FileOperation.CreateFile -> executeCreateFile(operationId, operation)
@@ -431,10 +457,14 @@ class FileOperationEngine(
         val persistedItems = journalStore.getItemsForOperation(record.id)
         val remainingSources = mutableListOf<FileEntry>()
         val existingMap = mutableMapOf<String, OperationItemRecord>()
+        val folders = persistedItems.filter { it.isDirectory }
 
         for (item in persistedItems) {
             existingMap[item.sourceReference.stableKey] = item
             if (item.status == OperationStatus.COMPLETED) continue
+            // A file inside a journalled folder is picked up when that folder is walked again; resuming it
+            // on its own would land it in the destination root and copy the folder a second time.
+            if (folders.any { isUnder(item.sourceReference, it.sourceReference) }) continue
             val provider = runCatching { providerLookup.providerFor(item.sourceReference.providerId) }.getOrNull()
                 ?: continue
             val stat = provider.stat(item.sourceReference).getOrNull()
@@ -700,27 +730,33 @@ class FileOperationEngine(
         )
 
         // Pre-register top-level sources in the item journal so process death at ANY point can recover them.
+        val journal = mutableMapOf<String, OperationItemRecord>()
         if (existingItemsBySource.isEmpty()) {
             for (src in sources) {
-                journalStore.upsertItem(
-                    OperationItemRecord(
-                        operationId = operationId,
-                        sourceReference = src.reference,
-                        destinationReference = destinationDirectory,
-                        itemName = src.name,
-                        isDirectory = src.isDirectory,
-                        expectedBytes = src.sizeBytes,
-                        completedBytes = 0L,
-                        status = OperationStatus.QUEUED,
-                        sourceFingerprint = fingerprintOf(src),
-                    ),
+                val record = OperationItemRecord(
+                    operationId = operationId,
+                    sourceReference = src.reference,
+                    destinationReference = destinationDirectory,
+                    itemName = src.name,
+                    isDirectory = src.isDirectory,
+                    expectedBytes = src.sizeBytes,
+                    completedBytes = 0L,
+                    status = OperationStatus.QUEUED,
+                    sourceFingerprint = fingerprintOf(src),
                 )
+                val rowId = journalStore.upsertItem(record)
+                journal[src.reference.stableKey] = if (rowId > 0L) record.copy(rowId = rowId) else record
             }
         }
 
         val bufferSize = runCatching { bufferBytesProvider() }.getOrDefault(BufferedStreamCopier.DEFAULT_BUFFER_BYTES)
         val pauseFlag = pauseFlags.computeIfAbsent(operationId) { AtomicBoolean(false) }
         val state = TransferCounters(
+            durable = deleteSourceAfterVerify,
+            resuming = existingItemsBySource.isNotEmpty(),
+            resumeItems = existingItemsBySource,
+            topLevelKeys = sources.mapTo(HashSet()) { it.reference.stableKey },
+            journal = journal,
             operationId = operationId,
             type = type,
             priority = priority,
@@ -744,7 +780,7 @@ class FileOperationEngine(
                     val reason = "Cannot ${verb.lowercase()} '${source.name}' into itself or a subfolder."
                     state.failures += OperationItemFailure(source.reference, source.name, reason)
                     saveItemState(
-                        operationId = operationId,
+                        state = state,
                         source = source,
                         destination = destinationDirectory,
                         completedBytes = 0L,
@@ -830,6 +866,11 @@ class FileOperationEngine(
         existingItem: OperationItemRecord?,
         state: TransferCounters,
     ) {
+        if (alreadyTransferred(dstProvider, source, targetDirectory, state)) {
+            if (deleteSourceAfterVerify) srcProvider.delete(source.reference)
+            saveItemState(state = state, source = source, destination = targetDirectory, completedBytes = source.sizeBytes, status = OperationStatus.COMPLETED)
+            return
+        }
         val targetDecision = resolveTargetName(dstProvider, source, targetDirectory, state) ?: return
         val (targetName, replaceExisting) = targetDecision
 
@@ -854,7 +895,7 @@ class FileOperationEngine(
                         state.createdReferences += moved.reference
                         emitProgress(state, source.name)
                         saveItemState(
-                            operationId = state.operationId,
+                            state = state,
                             source = source,
                             destination = moved.reference,
                             completedBytes = source.sizeBytes,
@@ -928,6 +969,7 @@ class FileOperationEngine(
 
             var allChildrenVerified = true
             for (child in childrenResult.getOrThrow()) {
+                if (alreadyTransferred(dstProvider, child, targetSubDir, state)) continue
                 val childDecision = resolveTargetName(dstProvider, child, targetSubDir, state)
                 if (childDecision == null) {
                     allChildrenVerified = false
@@ -941,7 +983,7 @@ class FileOperationEngine(
                     resolvedTargetName = childDecision.first,
                     replaceExisting = childDecision.second,
                     bufferSize = bufferSize,
-                    existingItem = null,
+                    existingItem = state.resumeItems[child.reference.stableKey],
                     state = state,
                 )
                 if (!ok) allChildrenVerified = false
@@ -952,7 +994,7 @@ class FileOperationEngine(
                 state.succeededItems++
                 emitProgress(state, source.name)
                 saveItemState(
-                    operationId = state.operationId,
+                    state = state,
                     source = source,
                     destination = targetSubDir,
                     completedBytes = 0L,
@@ -1036,7 +1078,7 @@ class FileOperationEngine(
             existingTemp.length() in 1L until source.sizeBytes
 
         val tempFile = if (canResumeByteOffset) {
-            existingTemp!!
+            existingTemp
         } else {
             // Delete any stale temp file before starting cleanly from byte 0.
             existingTemp?.let { runCatching { Files.deleteIfExists(it.toPath()) } }
@@ -1050,7 +1092,7 @@ class FileOperationEngine(
 
         // Persist tempReference & fingerprint BEFORE streaming so process death mid-copy can resume!
         saveItemState(
-            operationId = state.operationId,
+            state = state,
             source = source,
             destination = StorageReference(LocalStorageProvider.PROVIDER_ID, finalFile.absolutePath),
             completedBytes = startOffset,
@@ -1071,6 +1113,7 @@ class FileOperationEngine(
                     tempFile = tempFile,
                     startOffset = startOffset,
                     bufferBytes = bufferSize,
+                    syncOnComplete = state.durable,
                     shouldPause = { state.pauseFlag.get() },
                 ) { delta ->
                     state.completedBytes += delta
@@ -1082,7 +1125,7 @@ class FileOperationEngine(
             } else {
                 val digest = algorithm.jcaName?.let { MessageDigest.getInstance(it) }
                 srcProvider.openInputStream(source.reference).getOrThrow().use { inStream ->
-                    Files.newOutputStream(tempFile.toPath()).use { outStream ->
+                    FileOutputStream(tempFile).use { outStream ->
                         bytesOnDisk = copier.copy(
                             input = inStream,
                             output = outStream,
@@ -1093,6 +1136,7 @@ class FileOperationEngine(
                             state.completedBytes += delta
                             emitProgress(state, source.name)
                         }
+                        if (state.durable) outStream.fd.sync()
                     }
                 }
                 sourceDigestHex = digest?.let { ChecksumCalculator.toHex(it.digest()) }
@@ -1155,7 +1199,7 @@ class FileOperationEngine(
             state.createdReferences += publishedRef
             emitProgress(state, source.name)
             saveItemState(
-                operationId = state.operationId,
+                state = state,
                 source = source,
                 destination = publishedRef,
                 completedBytes = writtenLength,
@@ -1168,7 +1212,7 @@ class FileOperationEngine(
         } catch (paused: OperationPausedException) {
             // Preserve temp file & exact offset on disk for resumable continuation!
             saveItemState(
-                operationId = state.operationId,
+                state = state,
                 source = source,
                 destination = StorageReference(LocalStorageProvider.PROVIDER_ID, finalFile.absolutePath),
                 completedBytes = paused.bytesCopied,
@@ -1185,7 +1229,7 @@ class FileOperationEngine(
             val reason = error.message ?: "Failed writing '${source.name}'"
             state.failures += OperationItemFailure(source.reference, source.name, reason)
             saveItemState(
-                operationId = state.operationId,
+                state = state,
                 source = source,
                 destination = StorageReference(LocalStorageProvider.PROVIDER_ID, finalFile.absolutePath),
                 completedBytes = bytesOnDisk,
@@ -1266,7 +1310,7 @@ class FileOperationEngine(
             state.createdReferences += destinationRef
             emitProgress(state, source.name)
             saveItemState(
-                operationId = state.operationId,
+                state = state,
                 source = source,
                 destination = destinationRef,
                 completedBytes = bytesCopied,
@@ -1278,7 +1322,7 @@ class FileOperationEngine(
             // Non-seekable provider (e.g., SAF): clean up partial output and mark for safe file-level restart.
             createdRef?.let { runCatching { dstProvider.delete(it) } }
             saveItemState(
-                operationId = state.operationId,
+                state = state,
                 source = source,
                 destination = targetDirectory,
                 completedBytes = 0L,
@@ -1294,7 +1338,7 @@ class FileOperationEngine(
             val reason = error.message ?: "Failed transferring '${source.name}'"
             state.failures += OperationItemFailure(source.reference, source.name, reason)
             saveItemState(
-                operationId = state.operationId,
+                state = state,
                 source = source,
                 destination = createdRef ?: targetDirectory,
                 completedBytes = bytesCopied,
@@ -1316,6 +1360,8 @@ class FileOperationEngine(
         if (!hasCollision) return source.name to false
 
         val existingMeta = dstProvider.stat(candidateRef).getOrNull()?.entry
+        // Resuming: the folder at the destination is the one this job started, so continue filling it.
+        if (state.resuming && source.isDirectory && existingMeta?.isDirectory == true) return source.name to false
         val resolution = state.stickyConflict ?: requestConflictDecision(
             operationId = state.operationId,
             source = source,
@@ -1392,8 +1438,13 @@ class FileOperationEngine(
         }
     }
 
+    /**
+     * Journals one item. Small files inside a folder are not journalled: they cost two database
+     * writes each, and a resume walks their folder again and keeps whatever already arrived intact
+     * (see [alreadyTransferred]). Top-level items and files big enough to resume mid-way always are.
+     */
     private suspend fun saveItemState(
-        operationId: String,
+        state: TransferCounters,
         source: FileEntry,
         destination: StorageReference?,
         completedBytes: Long,
@@ -1403,26 +1454,60 @@ class FileOperationEngine(
         verifiedChecksum: String? = null,
         errorMessage: String? = null,
     ) {
-        val existing = journalStore.findItemBySource(operationId, source.reference)
-        journalStore.upsertItem(
-            OperationItemRecord(
-                rowId = existing?.rowId ?: 0L,
-                operationId = operationId,
-                sourceReference = source.reference,
-                destinationReference = destination,
-                itemName = source.name,
-                isDirectory = source.isDirectory,
-                expectedBytes = source.sizeBytes,
-                completedBytes = completedBytes,
-                status = status,
-                tempReference = tempReference,
-                sourceFingerprint = sourceFingerprint,
-                verifiedChecksum = verifiedChecksum ?: existing?.verifiedChecksum,
-                retryCount = if (status == OperationStatus.FAILED) (existing?.retryCount ?: 0) + 1 else (existing?.retryCount ?: 0),
-                errorMessage = errorMessage,
-                updatedAtEpochMs = System.currentTimeMillis(),
-            ),
+        val key = source.reference.stableKey
+        val existing = state.journal[key] ?: state.resumeItems[key]
+        if (existing == null && key !in state.topLevelKeys && source.sizeBytes < JOURNAL_MIN_BYTES) return
+        val record = OperationItemRecord(
+            rowId = existing?.rowId ?: 0L,
+            operationId = state.operationId,
+            sourceReference = source.reference,
+            destinationReference = destination,
+            itemName = source.name,
+            isDirectory = source.isDirectory,
+            expectedBytes = source.sizeBytes,
+            completedBytes = completedBytes,
+            status = status,
+            tempReference = tempReference,
+            sourceFingerprint = sourceFingerprint,
+            verifiedChecksum = verifiedChecksum ?: existing?.verifiedChecksum,
+            retryCount = if (status == OperationStatus.FAILED) (existing?.retryCount ?: 0) + 1 else (existing?.retryCount ?: 0),
+            errorMessage = errorMessage,
+            updatedAtEpochMs = System.currentTimeMillis(),
         )
+        val rowId = journalStore.upsertItem(record)
+        state.journal[key] = if (record.rowId == 0L && rowId > 0L) record.copy(rowId = rowId) else record
+    }
+
+    /**
+     * On resume / retry, a file already at the destination with the same size (and, on local storage,
+     * the same modified time we stamped on it) arrived before the interruption: count it, don't redo it.
+     */
+    private suspend fun alreadyTransferred(
+        dstProvider: StorageProvider,
+        source: FileEntry,
+        targetDirectory: StorageReference,
+        state: TransferCounters,
+    ): Boolean {
+        if (!state.resuming || source.isDirectory) return false
+        val ref = dstProvider.resolveChild(targetDirectory, source.name) ?: return false
+        val existing = dstProvider.stat(ref).getOrNull()?.entry ?: return false
+        if (existing.isDirectory || existing.sizeBytes != source.sizeBytes) return false
+        val checkTime = dstProvider.providerId == LocalStorageProvider.PROVIDER_ID &&
+            source.lastModifiedEpochMs > 0L && existing.lastModifiedEpochMs > 0L
+        if (checkTime && abs(existing.lastModifiedEpochMs - source.lastModifiedEpochMs) > MTIME_TOLERANCE_MS) return false
+        if (state.resumeItems[source.reference.stableKey]?.status != OperationStatus.COMPLETED) {
+            state.completedItems++
+            state.succeededItems++
+            state.completedBytes += source.sizeBytes
+        }
+        state.createdReferences += existing.reference
+        return true
+    }
+
+    private fun isUnder(child: StorageReference, parent: StorageReference): Boolean {
+        if (child.providerId != parent.providerId || child == parent) return false
+        fun under(path: String, root: String) = root.isNotEmpty() && path.startsWith(root.trimEnd('/') + "/")
+        return under(child.id, parent.id) || under(child.displayPath, parent.displayPath)
     }
 
     private fun fingerprintOf(entry: FileEntry): String = "${entry.sizeBytes}:${entry.lastModifiedEpochMs}"
@@ -1574,6 +1659,8 @@ class FileOperationEngine(
 
     private fun emitProgress(state: TransferCounters, currentName: String) {
         val now = System.currentTimeMillis()
+        if (now - state.lastEmitMs < EMIT_INTERVAL_MS) return
+        state.lastEmitMs = now
         val elapsedSec = ((now - state.startedAtMs).coerceAtLeast(1L)) / 1000.0
         val bps = (state.completedBytes / elapsedSec).toLong().coerceAtLeast(0L)
         publishProgress(
@@ -1689,6 +1776,13 @@ class FileOperationEngine(
         var skippedItems: Int = 0,
         var completedBytes: Long = 0L,
         val pauseFlag: AtomicBoolean,
+        /** Moves delete the source afterwards, so their copies are forced to disk first. */
+        val durable: Boolean,
+        val resuming: Boolean,
+        val resumeItems: Map<String, OperationItemRecord>,
+        val topLevelKeys: Set<String>,
+        val journal: MutableMap<String, OperationItemRecord>,
+        var lastEmitMs: Long = 0L,
         val failures: MutableList<OperationItemFailure> = mutableListOf(),
         val createdReferences: MutableList<StorageReference> = mutableListOf(),
         val verifiedChecksums: MutableMap<String, String> = mutableMapOf(),
@@ -1698,5 +1792,8 @@ class FileOperationEngine(
         const val MAX_PRECOUNT_ITEMS = 25_000
         const val FAST_BUFFER_BYTES = 1024 * 1024
         const val MAX_CONCURRENT_JOBS = 4
+        const val JOURNAL_MIN_BYTES = 16L * 1024 * 1024
+        const val MTIME_TOLERANCE_MS = 2_000L
+        const val EMIT_INTERVAL_MS = 150L
     }
 }

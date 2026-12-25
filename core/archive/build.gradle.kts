@@ -38,7 +38,9 @@ dependencies {
     implementation(libs.zip4j)
     implementation(libs.commons.compress)
     implementation(libs.tukaani.xz)
-    implementation("com.github.luben:zstd-jni:${libs.versions.zstdJni.get()}@aar")
+    implementation(libs.zstd.jni) {
+        artifact { type = "aar" }
+    }
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
 

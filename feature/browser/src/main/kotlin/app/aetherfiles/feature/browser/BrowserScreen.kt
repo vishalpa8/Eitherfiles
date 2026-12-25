@@ -1,5 +1,6 @@
 package app.aetherfiles.feature.browser
 
+import app.aetherfiles.core.designsystem.components.AetherTextButton
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -76,7 +77,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -99,6 +99,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aetherfiles.core.designsystem.components.AetherBreadcrumbBar
 import app.aetherfiles.core.designsystem.components.AetherCompactSearchField
+import app.aetherfiles.core.designsystem.components.AetherConfirmTrashDialog
 import app.aetherfiles.core.designsystem.components.AetherEmptyState
 import app.aetherfiles.core.designsystem.components.AetherErrorState
 import app.aetherfiles.core.designsystem.components.AetherFileThumbnail
@@ -146,6 +147,7 @@ fun BrowserScreen(
     var mergePdfsState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
     var imagesToPdfState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
     var showFabMenu by remember { mutableStateOf(false) }
+    var pendingTrash by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
 
     val allFilesLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -328,7 +330,7 @@ fun BrowserScreen(
                             runCatching { context.startActivity(Intent.createChooser(shareIntent, "Share via")) }
                         }
                     },
-                    onDelete = { viewModel.moveToTrash(state.activePane, activePane.selectedEntries) },
+                    onDelete = { pendingTrash = state.activePane to activePane.selectedEntries },
                     onCompress = { compressDialogState = state.activePane to activePane.selectedEntries },
                     onLockUnlockPdf = {
                         activePane.selectedEntries.singleOrNull()?.let {
@@ -472,7 +474,7 @@ fun BrowserScreen(
                         onCopyEntry = { viewModel.copyToClipboard(PaneId.PRIMARY, listOf(it)) },
                         onCutEntry = { viewModel.cutToClipboard(PaneId.PRIMARY, listOf(it)) },
                         onRenameEntry = { renameDialogState = PaneId.PRIMARY to it },
-                        onDeleteEntry = { viewModel.moveToTrash(PaneId.PRIMARY, listOf(it)) },
+                        onDeleteEntry = { pendingTrash = PaneId.PRIMARY to listOf(it) },
                         onPropertiesEntry = viewModel::inspectProperties,
                         onToggleFavorite = viewModel::toggleFavorite,
                         isArchiveEntry = viewModel::isArchiveEntry,
@@ -515,7 +517,7 @@ fun BrowserScreen(
                         onCopyEntry = { viewModel.copyToClipboard(PaneId.SECONDARY, listOf(it)) },
                         onCutEntry = { viewModel.cutToClipboard(PaneId.SECONDARY, listOf(it)) },
                         onRenameEntry = { renameDialogState = PaneId.SECONDARY to it },
-                        onDeleteEntry = { viewModel.moveToTrash(PaneId.SECONDARY, listOf(it)) },
+                        onDeleteEntry = { pendingTrash = PaneId.SECONDARY to listOf(it) },
                         onPropertiesEntry = viewModel::inspectProperties,
                         onToggleFavorite = viewModel::toggleFavorite,
                         isArchiveEntry = viewModel::isArchiveEntry,
@@ -559,7 +561,7 @@ fun BrowserScreen(
                     onCopyEntry = { viewModel.copyToClipboard(PaneId.PRIMARY, listOf(it)) },
                     onCutEntry = { viewModel.cutToClipboard(PaneId.PRIMARY, listOf(it)) },
                     onRenameEntry = { renameDialogState = PaneId.PRIMARY to it },
-                    onDeleteEntry = { viewModel.moveToTrash(PaneId.PRIMARY, listOf(it)) },
+                    onDeleteEntry = { pendingTrash = PaneId.PRIMARY to listOf(it) },
                     onPropertiesEntry = viewModel::inspectProperties,
                     onToggleFavorite = viewModel::toggleFavorite,
                     isArchiveEntry = viewModel::isArchiveEntry,
@@ -578,6 +580,17 @@ fun BrowserScreen(
     }
 
     // Dialogs
+    pendingTrash?.let { (paneId, entries) ->
+        AetherConfirmTrashDialog(
+            names = entries.map { it.name },
+            onConfirm = {
+                pendingTrash = null
+                viewModel.moveToTrash(paneId, entries)
+            },
+            onDismiss = { pendingTrash = null },
+        )
+    }
+
     createDialogState?.let { (paneId, isFolder) ->
         CreateItemDialog(
             isFolder = isFolder,
@@ -1056,7 +1069,7 @@ private fun BrowserPaneContent(
                     style = MaterialTheme.typography.labelLarge,
                     color = if (isActive) palette.accent else palette.inkSecondary,
                 )
-                TextButton(
+                AetherTextButton(
                     onClick = {
                         onFocusPane()
                         onOpenDrawer()
@@ -1095,7 +1108,7 @@ private fun BrowserPaneContent(
         }
 
         when {
-            pane.isLoading && pane.visibleEntries.isEmpty() -> Box(modifier = Modifier.fillMaxSize())
+            pane.isLoading && pane.visibleEntries.isEmpty() -> AetherLoadingState(message = "Reading folder...")
             pane.isPermissionError && !canBrowseLocalDirectly -> AetherEmptyState(
                 title = "Storage access is off",
                 subtitle = "Aether Files needs All Files Access to show this folder.",
@@ -1149,7 +1162,7 @@ private fun BrowserPaneContent(
                 )
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxSize().then(dragSelect),
+                    modifier = Modifier.fillMaxSize().dragToSelect(dragSelect),
                     contentPadding = PaddingValues(
                         start = AetherSpacing.md,
                         end = AetherSpacing.md,
@@ -1209,7 +1222,7 @@ private fun BrowserPaneContent(
                 LazyVerticalGrid(
                     state = gridState,
                     columns = GridCells.Adaptive(minSize = 148.dp),
-                    modifier = Modifier.fillMaxSize().then(dragSelect),
+                    modifier = Modifier.fillMaxSize().dragToSelect(dragSelect),
                     contentPadding = PaddingValues(
                         start = AetherSpacing.md,
                         end = AetherSpacing.md,

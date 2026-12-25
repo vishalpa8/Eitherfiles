@@ -310,34 +310,23 @@ class LocalStorageProvider @Inject constructor(
         val dstParent = File(targetParent.id)
         val dstFile = File(dstParent, validated)
 
-        val sameStore = runCatching {
-            Files.getFileStore(srcFile.toPath()) == Files.getFileStore(dstParent.toPath())
-        }.getOrDefault(false)
-        if (!sameStore) return@withContext null
-
-        runCatching {
-            if (dstFile.exists() && !replace) {
-                throw IOException("Target already exists: ${dstFile.name}")
-            }
-            val moved = try {
-                if (replace) {
-                    Files.move(
-                        srcFile.toPath(),
-                        dstFile.toPath(),
-                        StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING,
-                    )
-                } else {
-                    Files.move(srcFile.toPath(), dstFile.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                }
-            } catch (_: AtomicMoveNotSupportedException) {
-                if (replace) {
-                    Files.move(srcFile.toPath(), dstFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                } else {
-                    Files.move(srcFile.toPath(), dstFile.toPath())
-                }
-            }
-            toFileEntry(moved.toFile())
+        if (dstFile.exists() && !replace) {
+            return@withContext Result.failure(IOException("Target already exists: ${dstFile.name}"))
+        }
+        // Only a rename counts as native. Across volumes the atomic move is refused and null hands the
+        // job back to the engine's verified, resumable copy (Files.getFileStore can't tell volumes
+        // apart beforehand; it fails on shared storage).
+        val options = if (replace) {
+            arrayOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } else {
+            arrayOf(StandardCopyOption.ATOMIC_MOVE)
+        }
+        try {
+            Result.success(toFileEntry(Files.move(srcFile.toPath(), dstFile.toPath(), *options).toFile()))
+        } catch (_: AtomicMoveNotSupportedException) {
+            null
+        } catch (e: IOException) {
+            Result.failure(e)
         }
     }
 
@@ -467,7 +456,7 @@ class LocalStorageProvider @Inject constructor(
 
     companion object {
         const val PROVIDER_ID = "local"
-        private const val PARALLEL_LISTING_THRESHOLD = 64
-        private const val LISTING_CHUNK = 48
+        private const val PARALLEL_LISTING_THRESHOLD = 16
+        private const val LISTING_CHUNK = 12
     }
 }

@@ -1,5 +1,8 @@
 package app.aetherfiles.feature.viewer
 
+import app.aetherfiles.core.designsystem.components.AetherButton
+import app.aetherfiles.core.designsystem.components.AetherPasswordField
+import app.aetherfiles.core.designsystem.components.AetherTextButton
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
@@ -26,10 +29,9 @@ import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.MoreVert
-import androidx.compose.material.icons.outlined.RotateRight
+import androidx.compose.material.icons.automirrored.outlined.RotateRight
 import androidx.compose.material.icons.outlined.SwapVert
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
+import app.aetherfiles.core.designsystem.components.AetherDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -44,7 +46,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -61,9 +62,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -167,7 +167,7 @@ fun PdfViewerScreen(
                                 )
                                 DropdownMenuItem(
                                     text = { Text("Rotate 90°") },
-                                    leadingIcon = { Icon(Icons.Outlined.RotateRight, null) },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Outlined.RotateRight, null) },
                                     onClick = {
                                         showMenu = false
                                         viewModel.rotateAll(90)
@@ -219,7 +219,8 @@ fun PdfViewerScreen(
                 }
                 else -> {
                     val density = LocalDensity.current
-                    val widthPx = with(density) { (LocalConfiguration.current.screenWidthDp.dp - 24.dp).roundToPx() }
+                    val containerWidthPx = LocalWindowInfo.current.containerSize.width
+                    val widthPx = containerWidthPx - with(density) { 24.dp.roundToPx() }
                     LazyColumn(
                         state = listState,
                         modifier = Modifier
@@ -352,18 +353,16 @@ private fun PdfPasswordPromptCard(
             Spacer(modifier = Modifier.height(4.dp))
             Text("Enter the password to view this PDF.", style = MaterialTheme.typography.bodySmall, color = palette.inkSecondary)
             Spacer(modifier = Modifier.height(AetherSpacing.sm))
-            OutlinedTextField(
+            AetherPasswordField(
                 value = password,
                 onValueChange = { password = it },
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                label = { Text("Password") },
+                label = "Password",
                 isError = error != null,
-                supportingText = error?.let { msg -> { Text(msg) } },
+                supportingText = error,
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(modifier = Modifier.height(AetherSpacing.sm))
-            Button(
+            AetherButton(
                 enabled = password.isNotEmpty(),
                 onClick = { onSubmit(password) },
                 colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
@@ -395,7 +394,7 @@ fun PdfLockUnlockDialog(
     val mismatch = !isLocked && confirmPassword.isNotEmpty() && password != confirmPassword
     val canSubmit = password.isNotEmpty() && (isLocked || password == confirmPassword)
 
-    AlertDialog(
+    AetherDialog(
         onDismissRequest = onDismiss,
         containerColor = palette.surfaceElevated,
         title = { Text(if (isLocked) "Unlock PDF" else "Lock PDF", color = palette.inkPrimary) },
@@ -408,23 +407,19 @@ fun PdfLockUnlockDialog(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                OutlinedTextField(
+                AetherPasswordField(
                     value = password,
                     onValueChange = { password = it },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    label = { Text("Password") },
+                    label = "Password",
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (!isLocked) {
-                    OutlinedTextField(
+                    AetherPasswordField(
                         value = confirmPassword,
                         onValueChange = { confirmPassword = it },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        label = { Text("Confirm password") },
+                        label = "Confirm password",
                         isError = mismatch,
-                        supportingText = if (mismatch) ({ Text("Passwords don't match") }) else null,
+                        supportingText = if (mismatch) "Passwords don't match" else null,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -450,7 +445,7 @@ fun PdfLockUnlockDialog(
             }
         },
         confirmButton = {
-            Button(
+            AetherButton(
                 enabled = canSubmit,
                 colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
                 onClick = { onConfirm(password, inPlace) },
@@ -459,7 +454,7 @@ fun PdfLockUnlockDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            AetherTextButton(onClick = onDismiss) {
                 Text("Cancel", color = palette.inkSecondary)
             }
         },
@@ -476,7 +471,7 @@ private fun PageSpecDialog(
 ) {
     val palette = AetherTheme.palette
     var spec by remember { mutableStateOf("") }
-    AlertDialog(
+    AetherDialog(
         onDismissRequest = onDismiss,
         containerColor = palette.surfaceElevated,
         title = { Text(title, color = palette.inkPrimary) },
@@ -493,7 +488,7 @@ private fun PageSpecDialog(
             }
         },
         confirmButton = {
-            Button(
+            AetherButton(
                 enabled = spec.isNotBlank(),
                 colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
                 onClick = { onConfirm(spec.trim()) },
@@ -502,7 +497,7 @@ private fun PageSpecDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            AetherTextButton(onClick = onDismiss) {
                 Text("Cancel", color = palette.inkSecondary)
             }
         },

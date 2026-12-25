@@ -5,8 +5,11 @@ import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
-import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentLinkedQueue
 
 internal class OperationPausedException(
     val bytesCopied: Long,
@@ -24,6 +27,17 @@ data class CopyStreamOutcome(
 class BufferedStreamCopier(
     private val defaultBufferBytes: Int = DEFAULT_BUFFER_BYTES,
 ) {
+    private val bufferPool = ConcurrentLinkedQueue<ByteArray>()
+
+    private fun borrowBuffer(size: Int): ByteArray {
+        val pooled = bufferPool.poll()
+        return if (pooled != null && pooled.size == size) pooled else ByteArray(size)
+    }
+
+    private fun returnBuffer(buffer: ByteArray) {
+        if (bufferPool.size < MAX_POOLED_BUFFERS) bufferPool.offer(buffer)
+    }
+
     suspend fun copy(
         input: InputStream,
         output: OutputStream,
@@ -32,8 +46,22 @@ class BufferedStreamCopier(
         shouldPause: () -> Boolean = { false },
         onBytesDelta: (delta: Long) -> Unit = {},
     ): Long {
-        val safeBufferSize = bufferBytes.coerceIn(MIN_BUFFER_BYTES, MAX_BUFFER_BYTES)
-        val buffer = ByteArray(safeBufferSize)
+        val buffer = borrowBuffer(bufferBytes.coerceIn(MIN_BUFFER_BYTES, MAX_BUFFER_BYTES))
+        try {
+            return copyWith(buffer, input, output, digest, shouldPause, onBytesDelta)
+        } finally {
+            returnBuffer(buffer)
+        }
+    }
+
+    private suspend fun copyWith(
+        buffer: ByteArray,
+        input: InputStream,
+        output: OutputStream,
+        digest: MessageDigest?,
+        shouldPause: () -> Boolean,
+        onBytesDelta: (delta: Long) -> Unit,
+    ): Long {
         var totalCopied = 0L
         var pendingDelta = 0L
         var lastReportMs = System.currentTimeMillis()
@@ -71,66 +99,77 @@ class BufferedStreamCopier(
     /**
      * Seekable local-to-local transfer that safely resumes from [startOffset] when a valid
      * partial temp file already exists, avoiding redundant re-transfer of already written bytes.
+     *
+     * Bytes move inside the kernel ([FileChannel.transferTo]) in bounded chunks, so there's no
+     * user-space buffer on the hot path and pause / progress still apply between chunks.
+     * [syncOnComplete] forces the data to disk at the end; it is only needed when the source is
+     * deleted afterwards (moves). Plain copies leave that to the OS.
      */
     suspend fun copyLocalResumable(
         sourceFile: File,
         tempFile: File,
         startOffset: Long,
         bufferBytes: Int = defaultBufferBytes,
+        syncOnComplete: Boolean = true,
         shouldPause: () -> Boolean = { false },
         onBytesDelta: (delta: Long) -> Unit = {},
     ): Long {
-        val safeBufferSize = bufferBytes.coerceIn(MIN_BUFFER_BYTES, MAX_BUFFER_BYTES)
-        val buffer = ByteArray(safeBufferSize)
-        var totalPosition = startOffset.coerceAtLeast(0L)
+        var position = startOffset.coerceAtLeast(0L)
         var pendingDelta = 0L
         var lastReportMs = System.currentTimeMillis()
+        var fallback: ByteBuffer? = null
 
-        RandomAccessFile(sourceFile, "r").use { src ->
-            RandomAccessFile(tempFile, "rw").use { dst ->
-                if (totalPosition > 0L) {
-                    src.seek(totalPosition)
-                    dst.seek(totalPosition)
-                    dst.setLength(totalPosition)
-                } else {
-                    dst.setLength(0L)
-                }
+        FileChannel.open(sourceFile.toPath(), StandardOpenOption.READ).use { src ->
+            FileChannel.open(tempFile.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { dst ->
+                dst.truncate(position)
+                dst.position(position)
+                val size = src.size()
 
-                while (true) {
+                while (position < size) {
                     currentCoroutineContext().ensureActive()
                     if (shouldPause()) {
-                        dst.fd.sync()
+                        dst.force(false)
                         if (pendingDelta > 0L) onBytesDelta(pendingDelta)
-                        throw OperationPausedException(totalPosition)
+                        throw OperationPausedException(position)
                     }
-                    val read = src.read(buffer)
-                    if (read == -1) break
-                    if (read > 0) {
-                        dst.write(buffer, 0, read)
-                        totalPosition += read
-                        pendingDelta += read
+                    var moved = src.transferTo(position, minOf(TRANSFER_CHUNK_BYTES, size - position), dst)
+                    if (moved <= 0L) {
+                        // Some file systems refuse in-kernel copies; read and write the chunk instead.
+                        val buffer = fallback ?: ByteBuffer.allocateDirect(
+                            bufferBytes.coerceIn(MIN_BUFFER_BYTES, MAX_BUFFER_BYTES),
+                        ).also { fallback = it }
+                        buffer.clear()
+                        val read = src.read(buffer, position)
+                        if (read <= 0) break
+                        buffer.flip()
+                        while (buffer.hasRemaining()) dst.write(buffer)
+                        moved = read.toLong()
+                    }
+                    position += moved
+                    pendingDelta += moved
 
-                        val now = System.currentTimeMillis()
-                        if (now - lastReportMs >= PROGRESS_THROTTLE_MS) {
-                            onBytesDelta(pendingDelta)
-                            pendingDelta = 0L
-                            lastReportMs = now
-                        }
+                    val now = System.currentTimeMillis()
+                    if (now - lastReportMs >= PROGRESS_THROTTLE_MS) {
+                        onBytesDelta(pendingDelta)
+                        pendingDelta = 0L
+                        lastReportMs = now
                     }
                 }
-                dst.fd.sync()
+                if (syncOnComplete) dst.force(false)
             }
         }
         if (pendingDelta > 0L) {
             onBytesDelta(pendingDelta)
         }
-        return totalPosition
+        return position
     }
 
     companion object {
         const val MIN_BUFFER_BYTES = 64 * 1024
         const val DEFAULT_BUFFER_BYTES = 256 * 1024
         const val MAX_BUFFER_BYTES = 1024 * 1024
+        private const val TRANSFER_CHUNK_BYTES = 8L * 1024 * 1024
+        private const val MAX_POOLED_BUFFERS = 8
         private const val PROGRESS_THROTTLE_MS = 100L
     }
 }

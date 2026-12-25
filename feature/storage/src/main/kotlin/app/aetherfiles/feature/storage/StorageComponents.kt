@@ -30,7 +30,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.aetherfiles.core.designsystem.components.AetherFileThumbnail
@@ -84,7 +83,6 @@ internal fun StorageTopBar(
 internal fun SizedEntryRow(
     entry: FileEntry,
     detail: String,
-    fraction: Float,
     onClick: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -122,17 +120,6 @@ internal fun SizedEntryRow(
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkSecondary,
                     maxLines = 1,
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                LinearProgressIndicator(
-                    progress = { fraction.coerceIn(0f, 1f) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(2.dp)),
-                    color = palette.accent,
-                    trackColor = palette.surfaceSecondary,
-                    drawStopIndicator = {},
                 )
             }
             Box {

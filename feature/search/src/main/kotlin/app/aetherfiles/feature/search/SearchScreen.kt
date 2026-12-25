@@ -1,5 +1,6 @@
 package app.aetherfiles.feature.search
 
+import app.aetherfiles.core.designsystem.components.AetherTextButton
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -30,7 +31,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -164,7 +164,7 @@ fun SearchScreen(
                         color = palette.inkSecondary,
                     )
                     if (state.isSearching) {
-                        TextButton(onClick = viewModel::cancelSearch) {
+                        AetherTextButton(onClick = viewModel::cancelSearch) {
                             Text("Stop", color = palette.destructive)
                         }
                     }

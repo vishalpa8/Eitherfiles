@@ -1,5 +1,9 @@
 package app.aetherfiles.feature.viewer
 
+import app.aetherfiles.core.designsystem.components.AetherButton
+import app.aetherfiles.core.designsystem.components.AetherOutlinedButton
+import app.aetherfiles.core.designsystem.components.AetherPasswordField
+import app.aetherfiles.core.designsystem.components.AetherTextButton
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -20,21 +24,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.FolderZip
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
+import app.aetherfiles.core.designsystem.components.AetherDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,7 +43,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -133,7 +132,7 @@ fun ArchiveViewerScreen(
                         }
                     }
                     state.extractedDestination?.let { dest ->
-                        TextButton(onClick = { onOpenExtractedFolder(dest) }) {
+                        AetherTextButton(onClick = { onOpenExtractedFolder(dest) }) {
                             Text("Open folder", color = palette.accent)
                         }
                     }
@@ -163,7 +162,7 @@ fun ArchiveViewerScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
                             ) {
-                                OutlinedButton(
+                                AetherOutlinedButton(
                                     onClick = {
                                         pendingExtractSubfolder = false
                                         viewModel.extract(toSubfolder = false)
@@ -172,7 +171,7 @@ fun ArchiveViewerScreen(
                                 ) {
                                     Text("Extract here", color = palette.inkPrimary)
                                 }
-                                Button(
+                                AetherButton(
                                     onClick = {
                                         pendingExtractSubfolder = true
                                         viewModel.extract(toSubfolder = true)
@@ -260,24 +259,22 @@ fun ArchiveViewerScreen(
 
     if (state.needsPassword) {
         var password by remember { mutableStateOf("") }
-        AlertDialog(
+        AetherDialog(
             onDismissRequest = viewModel::dismissPasswordPrompt,
             containerColor = palette.surfaceElevated,
             title = { Text("Archive password", color = palette.inkPrimary) },
             text = {
-                OutlinedTextField(
+                AetherPasswordField(
                     value = password,
                     onValueChange = { password = it },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    label = { Text("Password") },
+                    label = "Password",
                     isError = state.passwordError != null,
-                    supportingText = state.passwordError?.let { msg -> { Text(msg) } },
+                    supportingText = state.passwordError,
                     modifier = Modifier.fillMaxWidth(),
                 )
             },
             confirmButton = {
-                Button(
+                AetherButton(
                     enabled = password.isNotEmpty(),
                     colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
                     onClick = {
@@ -293,7 +290,7 @@ fun ArchiveViewerScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = viewModel::dismissPasswordPrompt) {
+                AetherTextButton(onClick = viewModel::dismissPasswordPrompt) {
                     Text("Cancel", color = palette.inkSecondary)
                 }
             },

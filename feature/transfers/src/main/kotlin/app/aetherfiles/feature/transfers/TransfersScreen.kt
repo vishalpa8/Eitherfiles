@@ -1,5 +1,8 @@
 package app.aetherfiles.feature.transfers
 
+import app.aetherfiles.core.designsystem.components.AetherButton
+import app.aetherfiles.core.designsystem.components.AetherOutlinedButton
+import app.aetherfiles.core.designsystem.components.AetherTextButton
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -23,16 +26,13 @@ import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SwapHoriz
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -121,7 +121,7 @@ fun TransfersScreen(
                                 color = palette.inkSecondary,
                             )
                         }
-                        TextButton(onClick = viewModel::dismissRecoveryBanner) {
+                        AetherTextButton(onClick = viewModel::dismissRecoveryBanner) {
                             Text("OK", color = palette.accent)
                         }
                     }
@@ -326,7 +326,7 @@ private fun ActionableTransferCard(
         Spacer(modifier = Modifier.height(AetherSpacing.xs))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (record.isResumable) {
-                Button(
+                AetherButton(
                     onClick = onResume,
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(
@@ -340,7 +340,7 @@ private fun ActionableTransferCard(
                     Text("Resume")
                 }
             } else if (record.isRetryable) {
-                OutlinedButton(
+                AetherOutlinedButton(
                     onClick = onRetry,
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -350,7 +350,7 @@ private fun ActionableTransferCard(
                     Text("Retry", color = palette.accent)
                 }
             }
-            OutlinedButton(
+            AetherOutlinedButton(
                 onClick = onDismiss,
                 shape = RoundedCornerShape(10.dp),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),

@@ -13,6 +13,7 @@ import app.aetherfiles.core.model.ConflictDecision
 import app.aetherfiles.core.model.ConflictPrompt
 import app.aetherfiles.core.model.FileCapabilities
 import app.aetherfiles.core.model.FileClipboard
+import app.aetherfiles.core.model.FileChangeNotifier
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.FileMetadata
@@ -34,6 +35,7 @@ import app.aetherfiles.core.storage.local.LocalStorageProvider
 import app.aetherfiles.core.storage.permissions.PermissionCoordinator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -134,6 +136,7 @@ class BrowserViewModel @Inject constructor(
     private val indexedSearch: IndexedSearch,
     private val archiveEngine: ArchiveEngine,
     private val pdfEngine: PdfEngine,
+    private val fileChangeNotifier: FileChangeNotifier,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(BrowserUiState())
@@ -183,6 +186,19 @@ class BrowserViewModel @Inject constructor(
         viewModelScope.launch {
             preferencesRepository.recentSearches.collect { recent ->
                 _uiState.update { it.copy(recentSearches = recent) }
+            }
+        }
+
+        // Changes made anywhere (analyzer, duplicates, Recycle Bin restore, the other pane) refresh
+        // every cached listing of the affected folders and any pane showing one of them.
+        viewModelScope.launch {
+            fileChangeNotifier.changes.collect { change ->
+                val keys = change.directories.map { it.stableKey }.toSet()
+                listingCache.keys.removeAll { it.substringBeforeLast('|') in keys }
+                PaneId.entries.forEach { paneId ->
+                    val dir = _uiState.value.pane(paneId).currentDirectory ?: return@forEach
+                    if (dir.stableKey in keys) openDirectory(paneId, dir, preserveFilter = true)
+                }
             }
         }
 
@@ -307,29 +323,36 @@ class BrowserViewModel @Inject constructor(
                 return@launch
             }
 
-            val breadcrumbs = runCatching { provider.getBreadcrumbs(directory) }
-                .getOrDefault(listOf(BreadcrumbSegment(directory.displayPath, directory)))
-            val capabilities = runCatching { provider.capabilitiesOf(directory) }
-                .getOrDefault(FileCapabilities.READ_ONLY)
-            updatePane(paneId) { it.copy(breadcrumbs = breadcrumbs, capabilities = capabilities) }
+            val listing = async { provider.listChildren(directory, showHidden = showHidden) }
+            val header = async {
+                val crumbs = runCatching { provider.getBreadcrumbs(directory) }
+                    .getOrDefault(listOf(BreadcrumbSegment(directory.displayPath, directory)))
+                val caps = runCatching { provider.capabilitiesOf(directory) }
+                    .getOrDefault(FileCapabilities.READ_ONLY)
+                updatePane(paneId) { it.copy(breadcrumbs = crumbs, capabilities = caps) }
+                crumbs to caps
+            }
 
             if (instant == null && directory.providerId == LocalStorageProvider.PROVIDER_ID) {
-                runCatching { indexedSearch.children(directory.id, showHidden) }.getOrNull()?.let { indexed ->
-                    updatePane(paneId) {
-                        if (!it.isLoading) it
-                        else it.copy(
-                            rawEntries = indexed,
-                            visibleEntries = applyFilterAndSort(
-                                indexed,
-                                targetFilter.toFilterSpec(showHidden),
-                                _uiState.value.sortSpec,
-                            ),
-                        )
+                launch {
+                    runCatching { indexedSearch.children(directory.id, showHidden) }.getOrNull()?.let { indexed ->
+                        updatePane(paneId) {
+                            if (!it.isLoading || it.currentDirectory != directory) it
+                            else it.copy(
+                                rawEntries = indexed,
+                                visibleEntries = applyFilterAndSort(
+                                    indexed,
+                                    targetFilter.toFilterSpec(showHidden),
+                                    _uiState.value.sortSpec,
+                                ),
+                            )
+                        }
                     }
                 }
             }
 
-            val childrenResult = provider.listChildren(directory, showHidden = showHidden)
+            val childrenResult = listing.await()
+            val (breadcrumbs, capabilities) = header.await()
 
             childrenResult.fold(
                 onSuccess = { entries ->
@@ -353,7 +376,11 @@ class BrowserViewModel @Inject constructor(
                         )
                     }
                     if (directory.providerId == LocalStorageProvider.PROVIDER_ID) {
-                        fileIndexer.refreshDirectory(directory.id)
+                        // Re-syncing the index reads every child again; skip it for folders the user only passes through.
+                        launch {
+                            delay(INDEX_REFRESH_DELAY_MS)
+                            fileIndexer.refreshDirectory(directory.id)
+                        }
                     }
                     if (targetFilter.isActive) {
                         triggerNestedSearch(paneId, directory, targetFilter, debounceMs = 0L)
@@ -597,8 +624,9 @@ class BrowserViewModel @Inject constructor(
                     else -> result.message ?: "Unable to move to Recycle Bin."
                 }
                 showMessage(msg)
-                listingCache.keys.removeAll { it.startsWith(dir.stableKey + "|") }
-                if (_uiState.value.pane(paneId).currentDirectory == dir) {
+                // A failed move puts the optimistically hidden items back.
+                if (result.status != OperationStatus.COMPLETED && _uiState.value.pane(paneId).currentDirectory == dir) {
+                    listingCache.keys.removeAll { it.startsWith(dir.stableKey + "|") }
                     openDirectory(paneId, dir, preserveFilter = true)
                 }
             }
@@ -919,5 +947,6 @@ class BrowserViewModel @Inject constructor(
 
     private companion object {
         const val LISTING_CACHE_SIZE = 40
+        const val INDEX_REFRESH_DELAY_MS = 2_000L
     }
 }

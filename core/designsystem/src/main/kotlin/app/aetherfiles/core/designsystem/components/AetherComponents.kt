@@ -32,7 +32,6 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.VideoFile
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -40,7 +39,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
@@ -114,7 +112,7 @@ fun AetherSectionHeader(
             color = palette.inkSecondary,
         )
         if (actionLabel != null && onActionClick != null) {
-            TextButton(
+            AetherTextButton(
                 onClick = onActionClick,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
             ) {
@@ -309,8 +307,8 @@ fun AetherFileIconBadge(
 
 @Composable
 fun AetherLoadingState(
-    message: String = "Loading...",
     modifier: Modifier = Modifier,
+    message: String = "Loading...",
 ) {
     val palette = AetherTheme.palette
     Column(
@@ -381,7 +379,7 @@ fun AetherEmptyState(
         )
         if (actionLabel != null && onActionClick != null) {
             Spacer(modifier = Modifier.height(AetherSpacing.md))
-            Button(
+            AetherButton(
                 onClick = onActionClick,
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
@@ -399,8 +397,8 @@ fun AetherEmptyState(
 fun AetherErrorState(
     title: String,
     message: String,
-    onRetry: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    onRetry: (() -> Unit)? = null,
 ) {
     AetherEmptyState(
         title = title,
@@ -459,7 +457,7 @@ fun AetherPermissionCard(
             horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Button(
+            AetherButton(
                 onClick = onPrimaryAction,
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
@@ -470,7 +468,7 @@ fun AetherPermissionCard(
                 Text(text = primaryActionLabel)
             }
             if (secondaryActionLabel != null && onSecondaryAction != null) {
-                TextButton(onClick = onSecondaryAction) {
+                AetherTextButton(onClick = onSecondaryAction) {
                     Text(text = secondaryActionLabel, color = palette.accent)
                 }
             }

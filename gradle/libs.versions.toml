@@ -27,7 +27,7 @@ exifinterface = "1.4.1"
 zip4j = "2.11.5"
 commonsCompress = "1.27.1"
 xz = "1.10"
-zstdJni = "1.5.7-2"
+zstdJni = "1.6.0-3"
 pdfboxAndroid = "2.0.27.0"
 
 [libraries]

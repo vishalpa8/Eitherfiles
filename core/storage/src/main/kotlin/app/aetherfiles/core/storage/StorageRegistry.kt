@@ -3,6 +3,7 @@ package app.aetherfiles.core.storage
 import android.content.Context
 import android.net.Uri
 import androidx.core.content.FileProvider
+import androidx.core.net.toUri
 import app.aetherfiles.core.database.dao.FavoriteDao
 import app.aetherfiles.core.database.dao.RecentAccessDao
 import app.aetherfiles.core.database.entity.FavoriteEntity
@@ -190,7 +191,7 @@ class StorageRegistry @Inject constructor(
                 File(reference.id),
             )
             SafStorageProvider.PROVIDER_ID -> safProvider.getDocumentContentUri(reference)
-            MediaStoreStorageProvider.PROVIDER_ID -> Uri.parse(reference.id)
+            MediaStoreStorageProvider.PROVIDER_ID -> reference.id.toUri()
             else -> null
         }
     }.getOrNull()

@@ -230,6 +230,61 @@ class FileOperationEngineTest {
     }
 
     @Test
+    fun resumePausedFolderCopy_fillsTheSameFolderWithoutDuplicates() = runTest {
+        val album = File(rootDir, "Album").apply { mkdirs() }
+        File(album, "a.txt").writeText("first")
+        File(album, "b.txt").writeText("second")
+        val albumEntry = localProvider.stat(
+            StorageReference(LocalStorageProvider.PROVIDER_ID, album.absolutePath, album.absolutePath),
+        ).getOrThrow().entry
+        val destDir = localProvider.createDirectory(rootRef, "Backup").getOrThrow()
+
+        // Paused after a.txt arrived: the folder exists at the destination with one finished file.
+        val partial = File(destDir.reference.id, "Album").apply { mkdirs() }
+        File(album, "a.txt").copyTo(File(partial, "a.txt")).setLastModified(File(album, "a.txt").lastModified())
+        val opId = "op-paused-folder"
+        journal.upsertRecord(
+            OperationJournalRecord(
+                id = opId,
+                type = OperationType.COPY,
+                status = OperationStatus.PAUSED,
+                checksumAlgorithm = ChecksumAlgorithm.NONE,
+                conflictPolicy = ConflictResolution.KEEP_BOTH,
+                title = "Copy \"Album\"",
+                sourceSummary = "Album",
+                destinationSummary = destDir.reference.displayPath,
+                destinationReference = destDir.reference,
+                totalItems = 3,
+                completedItems = 1,
+                totalBytes = 11L,
+                completedBytes = 5L,
+                errorMessage = null,
+                createdAtEpochMs = 1_000L,
+                updatedAtEpochMs = 2_000L,
+            ),
+        )
+        journal.upsertItem(
+            OperationItemRecord(
+                operationId = opId,
+                sourceReference = albumEntry.reference,
+                destinationReference = destDir.reference,
+                itemName = "Album",
+                isDirectory = true,
+                expectedBytes = 0L,
+                completedBytes = 0L,
+                status = OperationStatus.QUEUED,
+            ),
+        )
+
+        val resumed = engine.resumeOperationAndAwait(opId)
+
+        assertEquals(OperationStatus.COMPLETED, resumed.status)
+        assertEquals(listOf("Album"), File(destDir.reference.id).list()!!.toList())
+        assertEquals(setOf("a.txt", "b.txt"), partial.list()!!.toSet())
+        assertEquals("second", File(partial, "b.txt").readText())
+    }
+
+    @Test
     fun copyIntoDescendant_isRejectedSafely() = runTest {
         val parent = localProvider.createDirectory(rootRef, "Parent").getOrThrow()
         val child = localProvider.createDirectory(parent.reference, "Child").getOrThrow()

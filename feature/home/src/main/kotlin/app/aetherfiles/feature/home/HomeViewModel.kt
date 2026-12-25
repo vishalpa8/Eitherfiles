@@ -5,6 +5,8 @@ import androidx.lifecycle.viewModelScope
 import app.aetherfiles.core.model.AppUpdateManager
 import app.aetherfiles.core.model.AppUpdateState
 import app.aetherfiles.core.model.FavoriteLocation
+import app.aetherfiles.core.model.FileChange
+import app.aetherfiles.core.model.FileChangeNotifier
 import app.aetherfiles.core.model.FileClipboard
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.MediaCategoryRoot
@@ -14,14 +16,19 @@ import app.aetherfiles.core.model.StorageLocation
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.storage.StorageRegistry
+import app.aetherfiles.core.storage.local.LocalStorageProvider
 import app.aetherfiles.core.storage.permissions.PermissionCoordinator
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
 import javax.inject.Inject
 
 data class HomeUiState(
@@ -44,6 +51,7 @@ class HomeViewModel @Inject constructor(
     private val operationEngine: FileOperationEngine,
     private val permissionCoordinator: PermissionCoordinator,
     private val updateManager: AppUpdateManager,
+    private val changeNotifier: FileChangeNotifier,
 ) : ViewModel() {
 
     private val _locations = MutableStateFlow<List<StorageLocation>>(emptyList())
@@ -51,9 +59,10 @@ class HomeViewModel @Inject constructor(
     private val _isLoading = MutableStateFlow(true)
     private val _statusBanner = MutableStateFlow<String?>(null)
 
-    private val recentFiles = combine(storageRegistry.observeRecentFiles(), _recentFiles) { opened, newest ->
-        opened.ifEmpty { newest }
-    }
+    private val recentFiles = combine(storageRegistry.observeRecentFiles(), _recentFiles, changeNotifier.changes.onStart { emit(FileChange(emptySet())) }) { opened, newest, _ ->
+        opened.filter { it.reference.providerId != LocalStorageProvider.PROVIDER_ID || File(it.reference.id).exists() }
+            .ifEmpty { newest }
+    }.flowOn(Dispatchers.IO)
 
     private val updatePair = combine(updateManager.state, updateManager.dismissedVersion) { state, dismissed ->
         state to dismissed
@@ -92,11 +101,14 @@ class HomeViewModel @Inject constructor(
 
     init {
         refresh()
+        viewModelScope.launch {
+            changeNotifier.changes.collect { refresh(silent = true) }
+        }
     }
 
-    fun refresh() {
+    fun refresh(silent: Boolean = false) {
         viewModelScope.launch {
-            _isLoading.value = true
+            if (!silent) _isLoading.value = true
             permissionCoordinator.refresh()
             _locations.value = runCatching { storageRegistry.listAllLocations() }.getOrDefault(emptyList())
             _recentFiles.value = runCatching { storageRegistry.mediaStoreProvider.queryRecentFiles(5) }
