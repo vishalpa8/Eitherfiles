@@ -18,8 +18,9 @@ fun rememberLoadOnScrollCount(
     resetKey: Any?,
     lastVisibleIndex: () -> Int,
     pageSize: Int = 60,
+    minimumCount: Int = 0,
 ): Int {
-    var limit by remember(resetKey) { mutableIntStateOf(pageSize) }
+    var limit by remember(resetKey) { mutableIntStateOf(maxOf(pageSize, minimumCount)) }
     LaunchedEffect(resetKey, total) {
         snapshotFlow { lastVisibleIndex() }.collect { last ->
             if (last >= limit - pageSize / 3 && limit < total) limit += pageSize
@@ -27,3 +28,9 @@ fun rememberLoadOnScrollCount(
     }
     return minOf(limit, total)
 }
+
+/**
+ * The first [count] items, clamped to the current size. Lazy list content runs after composition,
+ * so the list may already be shorter than the count that was computed for it.
+ */
+fun <T> List<T>.firstPage(count: Int): List<T> = if (count >= size) this else subList(0, count.coerceAtLeast(0))

@@ -6,9 +6,11 @@ import app.aetherfiles.core.database.preferences.AppPreferencesRepository
 import app.aetherfiles.core.indexing.AnalyzedVolume
 import app.aetherfiles.core.indexing.CategoryShare
 import app.aetherfiles.core.indexing.FileIndexer
+import app.aetherfiles.core.indexing.IndexedSearch
 import app.aetherfiles.core.indexing.IndexState
 import app.aetherfiles.core.indexing.SizedEntry
 import app.aetherfiles.core.indexing.StorageAnalyzer
+import app.aetherfiles.core.model.FileCategory
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileOperation
 import app.aetherfiles.core.model.OperationStatus
@@ -42,6 +44,9 @@ data class AnalyzerUiState(
     val children: List<SizedEntry> = emptyList(),
     val largestFiles: List<SizedEntry> = emptyList(),
     val categories: List<CategoryShare> = emptyList(),
+    /** The category opened from the By type tab, with its files. */
+    val openCategory: FileCategory? = null,
+    val categoryFiles: List<SizedEntry> = emptyList(),
     val isLoading: Boolean = true,
     val message: String? = null,
 ) {
@@ -53,6 +58,7 @@ data class AnalyzerUiState(
 class StorageAnalyzerViewModel @Inject constructor(
     private val analyzer: StorageAnalyzer,
     private val indexer: FileIndexer,
+    private val indexedSearch: IndexedSearch,
     private val operationEngine: FileOperationEngine,
     private val preferencesRepository: AppPreferencesRepository,
 ) : ViewModel() {
@@ -66,6 +72,7 @@ class StorageAnalyzerViewModel @Inject constructor(
         indexer.ensureFresh()
         viewModelScope.launch {
             includeHidden = preferencesRepository.preferences.first().showHiddenFiles
+            if (!indexer.state.value.isReady) reload()
             indexer.state
                 .distinctUntilChangedBy { Triple(it.isReady, it.isIndexing, it.lastIndexedEpochMs) }
                 .collect { index ->
@@ -84,18 +91,45 @@ class StorageAnalyzerViewModel @Inject constructor(
     }
 
     fun selectTab(tab: AnalyzerTab) {
-        _uiState.update { it.copy(tab = tab) }
+        _uiState.update { it.copy(tab = tab, openCategory = null, categoryFiles = emptyList()) }
+    }
+
+    fun openCategory(category: FileCategory) {
+        val root = _uiState.value.selectedVolume?.path ?: return
+        _uiState.update { it.copy(openCategory = category, categoryFiles = emptyList()) }
+        viewModelScope.launch {
+            val files = runCatching { indexedSearch.filesInCategory(root, category, includeHidden) }
+                .getOrDefault(emptyList())
+                .filter { File(it.reference.id).exists() }
+                .map { SizedEntry(it, it.sizeBytes, 0) }
+            _uiState.update { if (it.openCategory == category) it.copy(categoryFiles = files) else it }
+        }
+    }
+
+    /** Steps back inside the analyzer; returns false when there is nothing left to go back to. */
+    fun back(): Boolean {
+        val state = _uiState.value
+        return when {
+            state.tab == AnalyzerTab.TYPES && state.openCategory != null -> {
+                _uiState.update { it.copy(openCategory = null, categoryFiles = emptyList()) }
+                true
+            }
+            state.tab == AnalyzerTab.FOLDERS -> goUp()
+            else -> false
+        }
     }
 
     fun openFolder(entry: FileEntry) {
         if (!entry.isDirectory) return
-        _uiState.update { it.copy(pathStack = it.pathStack + entry.reference.id) }
+        _uiState.update {
+            it.copy(pathStack = it.pathStack + entry.reference.id, children = emptyList(), isLoading = true)
+        }
         loadChildren()
     }
 
     fun goUp(): Boolean {
         if (!_uiState.value.canGoUp) return false
-        _uiState.update { it.copy(pathStack = it.pathStack.dropLast(1)) }
+        _uiState.update { it.copy(pathStack = it.pathStack.dropLast(1), children = emptyList(), isLoading = true) }
         loadChildren()
         return true
     }
@@ -112,6 +146,14 @@ class StorageAnalyzerViewModel @Inject constructor(
                     it.copy(message = if (ok) "Moved \"${entry.name}\" to Recycle Bin." else result.message ?: "Couldn't delete.")
                 }
                 if (ok) {
+                    val path = entry.reference.id
+                    _uiState.update { s ->
+                        s.copy(
+                            children = s.children.filterNot { it.entry.reference.id == path },
+                            largestFiles = s.largestFiles.filterNot { it.entry.reference.id == path },
+                            categoryFiles = s.categoryFiles.filterNot { it.entry.reference.id == path },
+                        )
+                    }
                     entry.parentReference?.id?.let(indexer::refreshDirectory)
                     delay(INDEX_SYNC_DELAY_MS)
                     reload()
@@ -151,7 +193,6 @@ class StorageAnalyzerViewModel @Inject constructor(
     private fun loadChildren() {
         val path = _uiState.value.currentPath ?: return
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true) }
             val children = analyzer.children(path, includeHidden)
             val stack = _uiState.value.pathStack
             if (!File(path).exists() && stack.size > 1) {
@@ -160,7 +201,8 @@ class StorageAnalyzerViewModel @Inject constructor(
                 return@launch
             }
             _uiState.update {
-                it.copy(
+                if (it.currentPath != path) it
+                else it.copy(
                     children = children,
                     currentTotalBytes = children.sumOf { c -> c.sizeBytes },
                     isLoading = false,

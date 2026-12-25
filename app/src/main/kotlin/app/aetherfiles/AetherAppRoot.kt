@@ -45,6 +45,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -126,6 +127,7 @@ fun AetherAppRoot(
     val backStack = remember { mutableStateListOf(AppRoute.HOME) }
     val currentRoute = backStack.lastOrNull() ?: AppRoute.HOME
     var pendingBrowseTarget by remember { mutableStateOf<StorageReference?>(null) }
+    var browseRequestId by remember { mutableIntStateOf(0) }
     var viewedEntry by remember { mutableStateOf<FileEntry?>(null) }
 
     fun navigateTo(route: AppRoute) {
@@ -159,6 +161,7 @@ fun AetherAppRoot(
 
     val navigateToLocation: (StorageReference) -> Unit = { reference ->
         pendingBrowseTarget = reference
+        browseRequestId++
         navigateTo(AppRoute.BROWSE)
     }
 
@@ -433,7 +436,6 @@ fun AetherAppRoot(
                             ViewerKind.PDF -> PdfViewerScreen(
                                 entry = entry,
                                 onBack = ::navigateBack,
-                                onOpenExternal = { onOpenFileExternal(entry) },
                             )
                             ViewerKind.ARCHIVE -> ArchiveViewerScreen(
                                 entry = entry,
@@ -443,12 +445,10 @@ fun AetherAppRoot(
                             ViewerKind.TEXT -> TextViewerScreen(
                                 entry = entry,
                                 onBack = ::navigateBack,
-                                onOpenExternal = { onOpenFileExternal(entry) },
                             )
                             ViewerKind.IMAGE -> ImageViewerScreen(
                                 entry = entry,
                                 onBack = ::navigateBack,
-                                onOpenExternal = { onOpenFileExternal(entry) },
                             )
                             ViewerKind.EXTERNAL -> {
                                 onOpenFileExternal(entry)
@@ -492,7 +492,13 @@ fun AetherAppRoot(
                         TopBarTab.entries.forEach { tab ->
                             item(
                                 selected = currentRoute == tab.route,
-                                onClick = { navigateTo(tab.route) },
+                                onClick = {
+                                    if (tab == TopBarTab.BROWSE) {
+                                        pendingBrowseTarget = null
+                                        browseRequestId++
+                                    }
+                                    navigateTo(tab.route)
+                                },
                                 icon = { Icon(tab.icon, contentDescription = tab.label) },
                                 label = { Text(tab.label) },
                                 colors = navItemColors,
@@ -516,6 +522,7 @@ fun AetherAppRoot(
                                 isWideScreen = isWideScreen,
                                 isDrawerOpen = drawerState.isOpen,
                                 initialLocation = pendingBrowseTarget,
+                                browseRequestId = browseRequestId,
                                 onOpenDrawer = openDrawer,
                                 onOpenTransfers = { navigateTo(AppRoute.TRANSFERS) },
                                 onOpenFileExternal = openFile,

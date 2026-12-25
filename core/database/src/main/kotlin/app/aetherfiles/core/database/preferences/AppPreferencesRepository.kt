@@ -4,10 +4,8 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import app.aetherfiles.core.model.AppPreferences
-import app.aetherfiles.core.model.ChecksumAlgorithm
 import app.aetherfiles.core.model.SavedFolderFilter
 import app.aetherfiles.core.model.SortDirection
 import app.aetherfiles.core.model.SortField
@@ -27,10 +25,6 @@ class AppPreferencesRepository @Inject constructor(
         val SORT_FIELD = stringPreferencesKey("default_sort_field")
         val SORT_DIRECTION = stringPreferencesKey("default_sort_direction")
         val FOLDERS_FIRST = booleanPreferencesKey("folders_first")
-        val COPY_BUFFER_KB = intPreferencesKey("copy_buffer_size_kb")
-        val CHECKSUM_ALGORITHM = stringPreferencesKey("checksum_algorithm")
-        val MAX_CONCURRENT_TRANSFERS = intPreferencesKey("max_concurrent_transfers")
-        val TRASH_RETENTION_DAYS = intPreferencesKey("trash_retention_days")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches_joined")
         val SAVED_FOLDER_FILTERS = stringPreferencesKey("saved_folder_filters_v1")
         val STORAGE_ACCESS_PROMPTED = booleanPreferencesKey("storage_access_prompted")
@@ -55,12 +49,6 @@ class AppPreferencesRepository @Inject constructor(
                 ?.let { runCatching { SortDirection.valueOf(it) }.getOrNull() }
                 ?: SortDirection.DESCENDING,
             foldersFirst = prefs[Keys.FOLDERS_FIRST] ?: true,
-            copyBufferSizeKb = (prefs[Keys.COPY_BUFFER_KB] ?: 256).coerceIn(64, 1024),
-            checksumAlgorithm = prefs[Keys.CHECKSUM_ALGORITHM]
-                ?.let { runCatching { ChecksumAlgorithm.valueOf(it) }.getOrNull() }
-                ?: ChecksumAlgorithm.NONE,
-            maxConcurrentTransfers = (prefs[Keys.MAX_CONCURRENT_TRANSFERS] ?: 2).coerceIn(1, 4),
-            trashRetentionDays = (prefs[Keys.TRASH_RETENTION_DAYS] ?: 30).coerceIn(1, 90),
         )
     }
 
@@ -92,22 +80,6 @@ class AppPreferencesRepository @Inject constructor(
 
     suspend fun setFoldersFirst(foldersFirst: Boolean) {
         dataStore.edit { it[Keys.FOLDERS_FIRST] = foldersFirst }
-    }
-
-    suspend fun setCopyBufferSizeKb(sizeKb: Int) {
-        dataStore.edit { it[Keys.COPY_BUFFER_KB] = sizeKb.coerceIn(64, 1024) }
-    }
-
-    suspend fun setChecksumAlgorithm(algorithm: ChecksumAlgorithm) {
-        dataStore.edit { it[Keys.CHECKSUM_ALGORITHM] = algorithm.name }
-    }
-
-    suspend fun setMaxConcurrentTransfers(concurrency: Int) {
-        dataStore.edit { it[Keys.MAX_CONCURRENT_TRANSFERS] = concurrency.coerceIn(1, 4) }
-    }
-
-    suspend fun setTrashRetentionDays(days: Int) {
-        dataStore.edit { it[Keys.TRASH_RETENTION_DAYS] = days.coerceIn(1, 90) }
     }
 
     suspend fun recordSearchQuery(query: String) {

@@ -28,9 +28,6 @@ import app.aetherfiles.core.model.ViewMode
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.indexing.FileIndexer
 import app.aetherfiles.core.indexing.IndexedSearch
-import app.aetherfiles.core.model.BatchRenameRule
-import app.aetherfiles.core.model.BatchRenamePlanner
-import app.aetherfiles.core.model.RenamePreview
 import app.aetherfiles.core.operations.LocalSearchEngine
 import app.aetherfiles.core.storage.StorageRegistry
 import app.aetherfiles.core.storage.local.LocalStorageProvider
@@ -144,6 +141,16 @@ class BrowserViewModel @Inject constructor(
 
     private var initialized = false
     private val nestedSearchJobs = mutableMapOf<PaneId, Job>()
+    private val openJobs = mutableMapOf<PaneId, Job>()
+
+    /** Recently opened folder listings, so revisiting a folder never waits on storage. */
+    private val listingCache = object : LinkedHashMap<String, List<FileEntry>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<FileEntry>>?): Boolean =
+            size > LISTING_CACHE_SIZE
+    }
+
+    private fun listingKey(directory: StorageReference, showHidden: Boolean) =
+        "${directory.stableKey}|$showHidden"
 
     init {
         viewModelScope.launch {
@@ -210,6 +217,26 @@ class BrowserViewModel @Inject constructor(
         }
     }
 
+    private var handledBrowseRequest = -1
+
+    /**
+     * Handles a navigation request once: a [target] opens that folder, null opens the internal
+     * storage root. Re-entering the screen with the same [requestId] keeps the current folder.
+     */
+    fun handleBrowseRequest(requestId: Int, target: StorageReference?) {
+        if (requestId == handledBrowseRequest) return
+        handledBrowseRequest = requestId
+        if (target != null) {
+            openExternalTarget(target)
+        } else if (initialized) {
+            val locations = _uiState.value.storageLocations
+            val root = locations.firstOrNull { it.isPrimary }?.rootReference
+                ?: locations.firstOrNull { it.capabilities.canRead }?.rootReference
+                ?: return
+            openDirectory(PaneId.PRIMARY, root)
+        }
+    }
+
     fun openExternalTarget(reference: StorageReference) {
         viewModelScope.launch {
             if (!initialized) {
@@ -231,6 +258,7 @@ class BrowserViewModel @Inject constructor(
     }
 
     private fun reloadCurrentDirectories() {
+        listingCache.clear()
         _uiState.value.primaryPane.currentDirectory?.let { openDirectory(PaneId.PRIMARY, it, preserveFilter = true) }
         _uiState.value.secondaryPane.currentDirectory?.let { openDirectory(PaneId.SECONDARY, it, preserveFilter = true) }
     }
@@ -245,16 +273,27 @@ class BrowserViewModel @Inject constructor(
         preserveFilter: Boolean = false,
     ) {
         nestedSearchJobs.remove(paneId)?.cancel()
-        viewModelScope.launch {
-            val targetFilter = if (preserveFilter) _uiState.value.pane(paneId).folderFilter else FolderFilterState()
+        openJobs.remove(paneId)?.cancel()
+        openJobs[paneId] = viewModelScope.launch {
+            val previous = _uiState.value.pane(paneId)
+            val targetFilter = if (preserveFilter) previous.folderFilter else FolderFilterState()
+            val showHidden = _uiState.value.showHiddenFiles
+            val cacheKey = listingKey(directory, showHidden)
+            val sameDirectory = previous.currentDirectory == directory
+            val instant = listingCache[cacheKey] ?: previous.rawEntries.takeIf { sameDirectory }
 
+            // Show the folder right away from memory; the live listing replaces it below.
             updatePane(paneId) {
                 it.copy(
                     currentDirectory = directory,
+                    rawEntries = instant.orEmpty(),
+                    visibleEntries = instant?.let { entries ->
+                        applyFilterAndSort(entries, targetFilter.toFilterSpec(showHidden), _uiState.value.sortSpec)
+                    }.orEmpty(),
                     isLoading = true,
                     errorMessage = null,
                     isPermissionError = false,
-                    selectedKeys = emptySet(),
+                    selectedKeys = if (sameDirectory) it.selectedKeys else emptySet(),
                     folderFilter = targetFilter,
                     isNestedSearching = false,
                     nestedScannedCount = 0,
@@ -268,15 +307,33 @@ class BrowserViewModel @Inject constructor(
                 return@launch
             }
 
-            val showHidden = _uiState.value.showHiddenFiles
-            val childrenResult = provider.listChildren(directory, showHidden = showHidden)
             val breadcrumbs = runCatching { provider.getBreadcrumbs(directory) }
                 .getOrDefault(listOf(BreadcrumbSegment(directory.displayPath, directory)))
             val capabilities = runCatching { provider.capabilitiesOf(directory) }
                 .getOrDefault(FileCapabilities.READ_ONLY)
+            updatePane(paneId) { it.copy(breadcrumbs = breadcrumbs, capabilities = capabilities) }
+
+            if (instant == null && directory.providerId == LocalStorageProvider.PROVIDER_ID) {
+                runCatching { indexedSearch.children(directory.id, showHidden) }.getOrNull()?.let { indexed ->
+                    updatePane(paneId) {
+                        if (!it.isLoading) it
+                        else it.copy(
+                            rawEntries = indexed,
+                            visibleEntries = applyFilterAndSort(
+                                indexed,
+                                targetFilter.toFilterSpec(showHidden),
+                                _uiState.value.sortSpec,
+                            ),
+                        )
+                    }
+                }
+            }
+
+            val childrenResult = provider.listChildren(directory, showHidden = showHidden)
 
             childrenResult.fold(
                 onSuccess = { entries ->
+                    listingCache[cacheKey] = entries
                     val state = _uiState.value
                     val visible = applyFilterAndSort(
                         entries = entries,
@@ -303,6 +360,7 @@ class BrowserViewModel @Inject constructor(
                     }
                 },
                 onFailure = { error ->
+                    listingCache.remove(cacheKey)
                     val isPerm = error is SecurityException
                     updatePane(paneId) {
                         it.copy(
@@ -335,6 +393,11 @@ class BrowserViewModel @Inject constructor(
             val next = if (key in pane.selectedKeys) pane.selectedKeys - key else pane.selectedKeys + key
             pane.copy(selectedKeys = next)
         }
+        _uiState.update { it.copy(activePane = paneId) }
+    }
+
+    fun setSelection(paneId: PaneId, keys: Set<String>) {
+        updatePane(paneId) { it.copy(selectedKeys = keys) }
         _uiState.update { it.copy(activePane = paneId) }
     }
 
@@ -514,32 +577,17 @@ class BrowserViewModel @Inject constructor(
         }
     }
 
-    fun previewBatchRename(paneId: PaneId, entries: List<FileEntry>, rule: BatchRenameRule): List<RenamePreview> {
-        val siblings = _uiState.value.pane(paneId).rawEntries.map { it.name }.toSet()
-        return BatchRenamePlanner.plan(entries, rule, siblings)
-    }
-
-    fun applyBatchRename(paneId: PaneId, previews: List<RenamePreview>) {
-        val dir = _uiState.value.pane(paneId).currentDirectory ?: return
-        val todo = previews.filter { it.isChanged && it.problem == null }
-        if (todo.isEmpty()) return
-        clearSelection(paneId)
-        viewModelScope.launch {
-            var renamed = 0
-            todo.forEach { preview ->
-                val result = operationEngine.execute(FileOperation.Rename(preview.entry, preview.newName))
-                if (result.status == OperationStatus.COMPLETED) renamed++
-            }
-            val failed = todo.size - renamed
-            showMessage(if (failed == 0) "Renamed $renamed item(s)." else "Renamed $renamed, $failed failed.")
-            openDirectory(paneId, dir, preserveFilter = true)
-        }
-    }
-
     fun moveToTrash(paneId: PaneId, targets: List<FileEntry>) {
         if (targets.isEmpty()) return
         val dir = _uiState.value.pane(paneId).currentDirectory ?: return
-        clearSelection(paneId)
+        val removedKeys = targets.map { it.reference.stableKey }.toSet()
+        updatePane(paneId) { pane ->
+            pane.copy(
+                selectedKeys = emptySet(),
+                rawEntries = pane.rawEntries.filterNot { it.reference.stableKey in removedKeys },
+                visibleEntries = pane.visibleEntries.filterNot { it.reference.stableKey in removedKeys },
+            )
+        }
         operationEngine.enqueue(FileOperation.Trash(targets)) { result ->
             viewModelScope.launch {
                 val msg = when (result.status) {
@@ -549,7 +597,10 @@ class BrowserViewModel @Inject constructor(
                     else -> result.message ?: "Unable to move to Recycle Bin."
                 }
                 showMessage(msg)
-                openDirectory(paneId, dir, preserveFilter = true)
+                listingCache.keys.removeAll { it.startsWith(dir.stableKey + "|") }
+                if (_uiState.value.pane(paneId).currentDirectory == dir) {
+                    openDirectory(paneId, dir, preserveFilter = true)
+                }
             }
         }
     }
@@ -864,5 +915,9 @@ class BrowserViewModel @Inject constructor(
 
     private fun showMessage(message: String) {
         _uiState.update { it.copy(snackbarMessage = message) }
+    }
+
+    private companion object {
+        const val LISTING_CACHE_SIZE = 40
     }
 }

@@ -44,7 +44,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aetherfiles.core.designsystem.components.AetherCard
 import app.aetherfiles.core.designsystem.components.AetherEmptyState
 import app.aetherfiles.core.designsystem.components.AetherFileThumbnail
-import app.aetherfiles.core.designsystem.components.AetherLoadingState
+import app.aetherfiles.core.designsystem.components.firstPage
 import app.aetherfiles.core.designsystem.components.rememberLoadOnScrollCount
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
@@ -121,14 +121,14 @@ fun DuplicatesScreen(
             when {
                 state.index.isIndexing -> {
                     IndexingBanner(state.index.scannedCount)
-                    AetherLoadingState("Scanning storage first…")
+                    StorageStatusText("Duplicates show up here as soon as the scan finishes.")
                 }
                 !state.index.isReady -> AetherEmptyState(
                     title = "Nothing to check yet",
                     subtitle = "Allow file access, then come back to find duplicate files.",
                     icon = Icons.Outlined.ContentCopy,
                 )
-                state.groups.isEmpty() && state.isScanning -> AetherLoadingState(
+                state.groups.isEmpty() && state.isScanning -> StorageStatusText(
                     if (state.totalSizes > 0) "Comparing files… ${state.checkedSizes} of ${state.totalSizes}" else "Comparing files…",
                 )
                 state.groups.isEmpty() && state.hasScanned -> AetherEmptyState(
@@ -149,7 +149,7 @@ fun DuplicatesScreen(
                         contentPadding = PaddingValues(horizontal = AetherSpacing.md, vertical = AetherSpacing.sm),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(state.groups.subList(0, shown), key = { g -> g.files.first().reference.id }) { group ->
+                        items(state.groups.firstPage(shown), key = { g -> g.files.first().reference.id }) { group ->
                             DuplicateGroupCard(
                                 group = group,
                                 selectedPaths = state.selectedPaths,

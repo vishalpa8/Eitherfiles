@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import app.aetherfiles.core.database.entity.CategoryUsage
+import app.aetherfiles.core.database.entity.DirectChildCount
 import app.aetherfiles.core.database.entity.FileIndexEntity
 
 @Dao
@@ -57,6 +58,26 @@ interface FileIndexDao {
         """,
     )
     suspend fun childrenBySize(parentPath: String, includeHidden: Boolean): List<FileIndexEntity>
+
+    @Query(
+        """
+        SELECT parentPath, COUNT(*) AS childCount FROM file_index
+        WHERE parentPath IN (:parentPaths) AND (:includeHidden = 1 OR isHidden = 0)
+        GROUP BY parentPath
+        """,
+    )
+    suspend fun directChildCounts(parentPaths: List<String>, includeHidden: Boolean): List<DirectChildCount>
+
+    @Query(
+        """
+        SELECT * FROM file_index
+        WHERE isDirectory = 0 AND rootPath = :rootPath AND category = :category
+          AND (:includeHidden = 1 OR isHidden = 0)
+        ORDER BY sizeBytes DESC
+        LIMIT :limit
+        """,
+    )
+    suspend fun filesInCategory(rootPath: String, category: String, includeHidden: Boolean, limit: Int): List<FileIndexEntity>
 
     @Query("SELECT COALESCE(SUM(sizeBytes), 0) FROM file_index WHERE parentPath = :parentPath")
     suspend fun sumChildrenSize(parentPath: String): Long

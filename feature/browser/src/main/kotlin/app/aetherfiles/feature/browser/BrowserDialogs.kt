@@ -37,14 +37,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
-import app.aetherfiles.core.model.BatchRenameRule
 import app.aetherfiles.core.model.ConflictDecision
 import app.aetherfiles.core.model.ConflictPrompt
 import app.aetherfiles.core.model.ConflictResolution
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.FileMetadata
-import app.aetherfiles.core.model.RenamePreview
 import app.aetherfiles.core.model.SortDirection
 import app.aetherfiles.core.model.SortField
 import app.aetherfiles.core.model.SortSpec
@@ -141,116 +139,6 @@ internal fun RenameDialog(
                 onClick = { onConfirm(name.trim()) },
             ) {
                 Text("Rename")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel", color = palette.inkSecondary)
-            }
-        },
-    )
-}
-
-@Composable
-internal fun BatchRenameDialog(
-    entries: List<FileEntry>,
-    buildPreview: (BatchRenameRule) -> List<RenamePreview>,
-    onDismiss: () -> Unit,
-    onApply: (List<RenamePreview>) -> Unit,
-) {
-    val palette = AetherTheme.palette
-    var rule by remember(entries) { mutableStateOf(BatchRenameRule()) }
-    val previews = remember(entries, rule) { buildPreview(rule) }
-    val changed = previews.count { it.isChanged }
-    val problems = previews.count { it.problem != null }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = palette.surfaceElevated,
-        title = { Text("Rename ${entries.size} items", color = palette.inkPrimary) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
-                    OutlinedTextField(
-                        value = rule.find,
-                        onValueChange = { rule = rule.copy(find = it) },
-                        singleLine = true,
-                        label = { Text("Find") },
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedTextField(
-                        value = rule.replace,
-                        onValueChange = { rule = rule.copy(replace = it) },
-                        singleLine = true,
-                        label = { Text("Replace") },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
-                    OutlinedTextField(
-                        value = rule.prefix,
-                        onValueChange = { rule = rule.copy(prefix = it) },
-                        singleLine = true,
-                        label = { Text("Add before") },
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedTextField(
-                        value = rule.suffix,
-                        onValueChange = { rule = rule.copy(suffix = it) },
-                        singleLine = true,
-                        label = { Text("Add after") },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "Number them (1, 2, 3…)",
-                        color = palette.inkPrimary,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Switch(checked = rule.addNumbers, onCheckedChange = { rule = rule.copy(addNumbers = it) })
-                }
-                HorizontalDivider(color = palette.border)
-                LazyColumn(
-                    modifier = Modifier.heightIn(max = 220.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    items(previews, key = { it.entry.reference.stableKey }) { preview ->
-                        Column {
-                            Text(
-                                text = preview.newName,
-                                color = when {
-                                    preview.problem != null -> palette.destructive
-                                    preview.isChanged -> palette.inkPrimary
-                                    else -> palette.inkMuted
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = preview.problem ?: "was ${preview.entry.name}",
-                                color = if (preview.problem != null) palette.destructive else palette.inkMuted,
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                enabled = changed > 0 && problems == 0,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.accent,
-                    contentColor = palette.accentOn,
-                ),
-                onClick = { onApply(previews) },
-            ) {
-                Text(if (changed > 0) "Rename $changed" else "Rename")
             }
         },
         dismissButton = {

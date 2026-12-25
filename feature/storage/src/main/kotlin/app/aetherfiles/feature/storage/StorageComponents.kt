@@ -15,7 +15,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.MoreVert
-import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -87,7 +86,6 @@ internal fun SizedEntryRow(
     detail: String,
     fraction: Float,
     onClick: () -> Unit,
-    onOpen: (() -> Unit)?,
     onDelete: () -> Unit,
 ) {
     val palette = AetherTheme.palette
@@ -146,16 +144,6 @@ internal fun SizedEntryRow(
                     onDismissRequest = { menuExpanded = false },
                     containerColor = palette.surfaceElevated,
                 ) {
-                    if (onOpen != null) {
-                        DropdownMenuItem(
-                            text = { Text("Open") },
-                            leadingIcon = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, null) },
-                            onClick = {
-                                menuExpanded = false
-                                onOpen()
-                            },
-                        )
-                    }
                     DropdownMenuItem(
                         text = { Text("Delete", color = palette.destructive) },
                         leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null, tint = palette.destructive) },
@@ -168,6 +156,16 @@ internal fun SizedEntryRow(
             }
         }
     }
+}
+
+@Composable
+internal fun StorageStatusText(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodyMedium,
+        color = AetherTheme.palette.inkSecondary,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = AetherSpacing.md, vertical = AetherSpacing.sm),
+    )
 }
 
 @Composable

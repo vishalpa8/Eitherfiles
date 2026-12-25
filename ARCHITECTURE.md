@@ -40,7 +40,7 @@
 
 ### Planned Module Extensions (Phases 2–6)
 - Phase 2: `:core:operations` persistent queue worker, pause/resume checkpoints, SHA-256 verification, recycle bin provider.
-- Phase 3: `:core:indexing` Room metadata index, duplicate pipeline (size -> partial hash -> SHA-256), storage analyzer (`:feature:storage`), batch rename planner (`:core:model`).
+- Phase 3: `:core:indexing` Room metadata index, duplicate pipeline (size -> partial hash -> SHA-256), storage analyzer (`:feature:storage`).
 - Phase 4: `:core:archive` (Zip4j / Commons Compress with Zip Slip & bomb guards), `:core:pdf` (PdfRenderer / PDFBox-Android page-based pipeline).
 - Phase 5: `:storage:smb`, `:storage:sftp`, `:storage:webdav`, `:core:transfer` (local Wi-Fi authenticated server & Nearby Connections).
 - Phase 6: `:storage:vault` (Android Keystore + AES-256-GCM + BiometricPrompt), `:core:sync` (folder compare, incremental backup manifests).
@@ -98,7 +98,7 @@
 - [x] Unit tests for storage, operation engine, search, and ViewModels + verified Gradle test, lint, debug, and release builds
 
 ### Phase 2 — Reliable Operation Engine (Completed)
-- [x] Room schema v2 with `Migration(1, 2)`, persistent operation & item journals, priority queue, and configurable concurrency
+- [x] Room schema v2 with `Migration(1, 2)`, persistent operation & item journals, priority queue, and fixed full-speed defaults (1 MB buffer, 4 parallel jobs, no user tuning)
 - [x] Cooperative pause/resume with seekable local byte-offset resumption (source fingerprint validated) and safe file-level restart on non-seekable providers
 - [x] Startup crash/process-death recovery (`FileOperationEngine.recoverInterruptedOperations()`) & retry for failed/cancelled jobs
 - [x] Incremental streaming SHA-256 / SHA-512 checksum verification (`ChecksumCalculator`) during transfers and on-demand in File Properties
@@ -109,7 +109,7 @@
 - [x] `:core:indexing` metadata index (Room `file_index`, DB v3): background full scan when missing or older than 6 h, shallow re-sync of every local folder the user opens, recursive folder totals stored per row. Name search uses substring `LIKE` (same semantics as live search) instead of FTS tokens; global and in-folder search use the index and fall back to a live scan until it is ready.
 - [x] Storage Analyzer (Tools): per-volume usage, folder-size drill-down, largest files, usage by type; delete goes to the Recycle Bin.
 - [x] Duplicate finder (Tools): size match from the index → head/tail 64 KB hash → full SHA-256; files ≥ 100 KB; oldest copy kept, extras pre-selected and moved to the Recycle Bin.
-- [x] Batch rename: multi-select → Rename All (find/replace, add before/after, numbering) with live preview and conflict checks.
+- [x] Storage Analyzer "By type" opens each category's files (largest first) straight from the index.
 
 ### Phase 4 — Productivity Tools (Completed)
 - [x] `:core:archive` — Multi-format archive engine (ZIP/ZIP64/AES-256 via Zip4j; 7Z/TAR/TAR.GZ/TAR.BZ2/TAR.XZ/TAR.ZST/GZIP/BZIP2/XZ/ZSTD via Commons Compress, XZ & Zstd-JNI) with canonical Zip Slip containment and archive bomb guards (entry count, max total bytes, expansion ratio).

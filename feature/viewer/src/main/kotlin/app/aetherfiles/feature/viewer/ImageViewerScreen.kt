@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -47,7 +46,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.exifinterface.media.ExifInterface
 import app.aetherfiles.core.designsystem.components.AetherErrorState
-import app.aetherfiles.core.designsystem.components.AetherLoadingState
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.FileEntry
@@ -67,7 +65,6 @@ private data class LoadedImage(
 fun ImageViewerScreen(
     entry: FileEntry,
     onBack: () -> Unit,
-    onOpenExternal: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = AetherTheme.palette
@@ -114,9 +111,6 @@ fun ImageViewerScreen(
                     IconButton(onClick = { showExif = true }) {
                         Icon(Icons.Outlined.Info, "Image info & EXIF", tint = palette.inkPrimary)
                     }
-                    IconButton(onClick = onOpenExternal) {
-                        Icon(Icons.AutoMirrored.Outlined.OpenInNew, "Open with…", tint = palette.inkPrimary)
-                    }
                 }
             }
         },
@@ -129,7 +123,7 @@ fun ImageViewerScreen(
             contentAlignment = Alignment.Center,
         ) {
             when (val img = loaded) {
-                null -> AetherLoadingState("Loading image…")
+                null -> Unit
                 else -> if (img.bitmap == null) {
                     AetherErrorState(title = "Couldn't load image", message = "This image format may not be supported.")
                 } else {

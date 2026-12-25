@@ -17,6 +17,9 @@ import app.aetherfiles.core.model.StorageProviderType
 import app.aetherfiles.core.model.StorageReference
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -154,9 +157,18 @@ class LocalStorageProvider @Inject constructor(
             val children = dir.listFiles()
                 ?: throw SecurityException("Cannot enumerate directory: ${dir.path}")
 
-            children.mapNotNull { child ->
-                if (!showHidden && child.name.startsWith('.')) return@mapNotNull null
-                toFileEntry(child)
+            val visible = children.filter { showHidden || !it.name.startsWith('.') }
+            val parentWritable = dir.canWrite()
+            val parentRef = referenceFor(dir)
+            if (visible.size < PARALLEL_LISTING_THRESHOLD) {
+                visible.map { toFileEntry(it, parentWritable, parentRef) }
+            } else {
+                coroutineScope {
+                    visible.chunked(LISTING_CHUNK)
+                        .map { chunk -> async { chunk.map { toFileEntry(it, parentWritable, parentRef) } } }
+                        .awaitAll()
+                        .flatten()
+                }
             }
         }
     }
@@ -405,27 +417,28 @@ class LocalStorageProvider @Inject constructor(
         Files.deleteIfExists(path)
     }
 
-    private fun toFileEntry(file: File): FileEntry {
-        val isDir = file.isDirectory
+    private fun toFileEntry(
+        file: File,
+        parentWritable: Boolean? = null,
+        parentRef: StorageReference? = null,
+    ): FileEntry {
+        val attrs = runCatching { Files.readAttributes(file.toPath(), BasicFileAttributes::class.java) }.getOrNull()
+        val isDir = attrs?.isDirectory ?: file.isDirectory
         val ext = FileFormatters.extractExtension(file.name, isDir)
         val mime = if (isDir) {
             null
         } else {
             runCatching { MimeTypeMap.getSingleton()?.getMimeTypeFromExtension(ext) }.getOrNull()
         }
-        val childCount = if (isDir && file.canRead()) {
-            runCatching { file.list()?.size }.getOrNull()
-        } else {
-            null
-        }
-        val writable = file.canWrite() || (file.parentFile?.canWrite() == true)
+        val childCount = if (isDir) runCatching { file.list()?.size }.getOrNull() else null
+        val writable = parentWritable ?: (file.canWrite() || (file.parentFile?.canWrite() == true))
         return FileEntry(
             reference = referenceFor(file),
             name = file.name.ifBlank { file.path },
-            parentReference = file.parentFile?.let(::referenceFor),
+            parentReference = parentRef ?: file.parentFile?.let(::referenceFor),
             isDirectory = isDir,
-            sizeBytes = if (isDir) 0L else file.length().coerceAtLeast(0L),
-            lastModifiedEpochMs = file.lastModified(),
+            sizeBytes = if (isDir) 0L else (attrs?.size() ?: file.length()).coerceAtLeast(0L),
+            lastModifiedEpochMs = attrs?.lastModifiedTime()?.toMillis() ?: file.lastModified(),
             mimeType = mime,
             extension = ext,
             category = FileFormatters.classifyCategory(isDir, ext, mime),
@@ -454,5 +467,7 @@ class LocalStorageProvider @Inject constructor(
 
     companion object {
         const val PROVIDER_ID = "local"
+        private const val PARALLEL_LISTING_THRESHOLD = 64
+        private const val LISTING_CHUNK = 48
     }
 }

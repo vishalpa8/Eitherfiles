@@ -43,6 +43,7 @@ import app.aetherfiles.core.designsystem.components.AetherCompactSearchField
 import app.aetherfiles.core.designsystem.components.AetherEmptyState
 import app.aetherfiles.core.designsystem.components.AetherFileThumbnail
 import app.aetherfiles.core.designsystem.components.AetherRecentSearchRow
+import app.aetherfiles.core.designsystem.components.firstPage
 import app.aetherfiles.core.designsystem.components.rememberLoadOnScrollCount
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
@@ -179,7 +180,7 @@ fun SearchScreen(
                     )
                 }
             } else {
-                items(state.results.subList(0, shownCount), key = { it.reference.stableKey }) { entry ->
+                items(state.results.firstPage(shownCount), key = { it.reference.stableKey }) { entry ->
                     SearchResultRow(
                         entry = entry,
                         onClick = {

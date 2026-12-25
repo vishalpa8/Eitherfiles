@@ -98,8 +98,4 @@ data class AppPreferences(
     val defaultSortField: SortField = SortField.MODIFIED,
     val defaultSortDirection: SortDirection = SortDirection.DESCENDING,
     val foldersFirst: Boolean = true,
-    val copyBufferSizeKb: Int = 256,
-    val checksumAlgorithm: ChecksumAlgorithm = ChecksumAlgorithm.NONE,
-    val maxConcurrentTransfers: Int = 2,
-    val trashRetentionDays: Int = 30,
 )

@@ -38,3 +38,8 @@ data class CategoryUsage(
     val totalBytes: Long,
     val fileCount: Int,
 )
+
+data class DirectChildCount(
+    val parentPath: String,
+    val childCount: Int,
+)

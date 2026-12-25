@@ -15,7 +15,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Code
@@ -50,7 +49,6 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aetherfiles.core.designsystem.components.AetherCompactSearchField
 import app.aetherfiles.core.designsystem.components.AetherErrorState
-import app.aetherfiles.core.designsystem.components.AetherLoadingState
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.FileEntry
@@ -61,7 +59,6 @@ import java.io.File
 fun TextViewerScreen(
     entry: FileEntry,
     onBack: () -> Unit,
-    onOpenExternal: () -> Unit,
     modifier: Modifier = Modifier,
     viewModel: TextViewerViewModel = hiltViewModel(),
 ) {
@@ -167,9 +164,6 @@ fun TextViewerScreen(
                                         Icon(Icons.Outlined.Edit, "Edit", tint = palette.inkPrimary)
                                     }
                                 }
-                                IconButton(onClick = onOpenExternal) {
-                                    Icon(Icons.AutoMirrored.Outlined.OpenInNew, "Open with…", tint = palette.inkPrimary)
-                                }
                             }
                         }
                     }
@@ -184,7 +178,7 @@ fun TextViewerScreen(
                 .background(palette.canvas),
         ) {
             when {
-                state.isLoading -> AetherLoadingState("Opening file…")
+                state.isLoading -> Unit
                 state.error != null -> AetherErrorState(title = "Couldn't read file", message = state.error.orEmpty())
                 state.isEditing -> {
                     BasicTextField(

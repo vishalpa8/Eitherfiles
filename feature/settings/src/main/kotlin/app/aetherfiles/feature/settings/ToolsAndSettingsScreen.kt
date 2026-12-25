@@ -58,7 +58,6 @@ import app.aetherfiles.core.designsystem.components.AetherSectionHeader
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.AppUpdateState
-import app.aetherfiles.core.model.ChecksumAlgorithm
 import app.aetherfiles.core.model.SortDirection
 import app.aetherfiles.core.model.SortField
 import app.aetherfiles.core.model.StorageReference
@@ -411,75 +410,6 @@ fun ToolsAndSettingsScreen(
                                     },
                                 )
                             },
-                        )
-                    }
-                }
-            }
-        }
-
-        // Advanced Engine Settings (exclusively inside Tools)
-        item(key = "advanced_header") {
-            AetherSectionHeader(title = "Advanced Engine Settings")
-        }
-        item(key = "advanced_card") {
-            val prefs = state.preferences
-            AetherCard {
-                Text("Streaming Copy Buffer", style = MaterialTheme.typography.titleSmall, color = palette.inkSecondary)
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    listOf(64, 128, 256, 512, 1024).forEach { kb ->
-                        FilterChip(
-                            selected = prefs.copyBufferSizeKb == kb,
-                            onClick = { viewModel.setCopyBufferSizeKb(kb) },
-                            label = { Text(if (kb == 1024) "1 MB" else "$kb KB") },
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(AetherSpacing.sm))
-                Text("Transfer Integrity Verification", style = MaterialTheme.typography.titleSmall, color = palette.inkSecondary)
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    ChecksumAlgorithm.entries.forEach { algo ->
-                        FilterChip(
-                            selected = prefs.checksumAlgorithm == algo,
-                            onClick = { viewModel.setChecksumAlgorithm(algo) },
-                            label = { Text(algo.label) },
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(AetherSpacing.sm))
-                Text("Concurrent Transfer Jobs", style = MaterialTheme.typography.titleSmall, color = palette.inkSecondary)
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(1, 2, 3, 4).forEach { count ->
-                        FilterChip(
-                            selected = prefs.maxConcurrentTransfers == count,
-                            onClick = { viewModel.setMaxConcurrentTransfers(count) },
-                            label = { Text("$count") },
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(AetherSpacing.sm))
-                Text("Recycle Bin Retention", style = MaterialTheme.typography.titleSmall, color = palette.inkSecondary)
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    listOf(7, 14, 30, 60).forEach { days ->
-                        FilterChip(
-                            selected = prefs.trashRetentionDays == days,
-                            onClick = { viewModel.setTrashRetentionDays(days) },
-                            label = { Text("$days days") },
                         )
                     }
                 }

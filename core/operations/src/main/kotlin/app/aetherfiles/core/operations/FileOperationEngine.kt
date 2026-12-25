@@ -1,6 +1,5 @@
 package app.aetherfiles.core.operations
 
-import app.aetherfiles.core.database.preferences.AppPreferencesRepository
 import app.aetherfiles.core.model.ChecksumAlgorithm
 import app.aetherfiles.core.model.ClipboardMode
 import app.aetherfiles.core.model.ConflictDecision
@@ -24,6 +23,7 @@ import app.aetherfiles.core.storage.local.LocalStorageProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -83,22 +83,25 @@ class FileOperationEngine(
         journalStore: OperationJournalStore,
         checksumCalculator: ChecksumCalculator,
         recycleBinManager: RecycleBinManager,
-        preferencesRepository: AppPreferencesRepository,
         notificationSink: TransferNotificationSink,
     ) : this(
         providerLookup = providerLookup,
         journalStore = journalStore,
         checksumCalculator = checksumCalculator,
         recycleBinManager = recycleBinManager,
-        bufferBytesProvider = { preferencesRepository.preferences.first().copyBufferSizeKb * 1024 },
-        defaultChecksumProvider = { preferencesRepository.preferences.first().checksumAlgorithm },
-        maxConcurrencyProvider = { preferencesRepository.preferences.first().maxConcurrentTransfers },
+        bufferBytesProvider = { FAST_BUFFER_BYTES },
+        defaultChecksumProvider = { ChecksumAlgorithm.NONE },
+        maxConcurrencyProvider = { MAX_CONCURRENT_JOBS },
         notificationSink = notificationSink,
         ioDispatcher = Dispatchers.IO,
     )
 
     private val copier = BufferedStreamCopier()
-    private val engineScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val engineScope = CoroutineScope(
+        SupervisorJob() + ioDispatcher + CoroutineExceptionHandler { _, err ->
+            runCatching { android.util.Log.w("FileOperationEngine", "Operation failed", err) }
+        },
+    )
 
     private val queueMutex = Mutex()
     private val sequenceGen = AtomicLong(0L)
@@ -1693,5 +1696,7 @@ class FileOperationEngine(
 
     private companion object {
         const val MAX_PRECOUNT_ITEMS = 25_000
+        const val FAST_BUFFER_BYTES = 1024 * 1024
+        const val MAX_CONCURRENT_JOBS = 4
     }
 }

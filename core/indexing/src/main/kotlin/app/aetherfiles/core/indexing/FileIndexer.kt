@@ -5,6 +5,8 @@ import app.aetherfiles.core.database.entity.FileIndexEntity
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.storage.local.LocalRootDiscoverer
 import app.aetherfiles.core.storage.permissions.PermissionCoordinator
+import android.util.Log
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,7 +43,12 @@ class FileIndexer @Inject constructor(
     private val rootDiscoverer: LocalRootDiscoverer,
     private val permissionCoordinator: PermissionCoordinator,
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, err ->
+            Log.w(TAG, "Indexing failed", err)
+            _state.update { it.copy(isIndexing = false) }
+        },
+    )
     private val mutex = Mutex()
     private val _state = MutableStateFlow(IndexState())
     val state: StateFlow<IndexState> = _state.asStateFlow()
@@ -270,6 +277,7 @@ class FileIndexer @Inject constructor(
 
     companion object {
         const val DEFAULT_MAX_AGE_MS = 6L * 60 * 60 * 1000
+        private const val TAG = "FileIndexer"
         private const val BATCH_SIZE = 500
         private const val PROGRESS_STEP = 250
     }

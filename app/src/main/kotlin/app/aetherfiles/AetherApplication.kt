@@ -1,6 +1,7 @@
 package app.aetherfiles
 
 import android.app.Application
+import android.util.Log
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.operations.TrashCleanupWorker
 import dagger.hilt.android.HiltAndroidApp
@@ -8,6 +9,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.io.File
+import java.util.Date
 import javax.inject.Inject
 
 @HiltAndroidApp
@@ -20,11 +23,26 @@ class AetherApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        installCrashRecorder()
         // Inspect Room journal for any operations interrupted by process death or reboot.
         appScope.launch {
             runCatching { operationEngine.recoverInterruptedOperations() }
         }
         // Schedule daily Recycle Bin retention enforcement.
         runCatching { TrashCleanupWorker.schedulePeriodic(this) }
+    }
+
+    /** Keeps the last crash's stack trace in the app's external files folder for diagnosis. */
+    private fun installCrashRecorder() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            runCatching {
+                val dir = getExternalFilesDir(null) ?: filesDir
+                File(dir, "last-crash.txt").writeText(
+                    "${Date()} on ${thread.name}\n${Log.getStackTraceString(error)}",
+                )
+            }
+            previous?.uncaughtException(thread, error)
+        }
     }
 }

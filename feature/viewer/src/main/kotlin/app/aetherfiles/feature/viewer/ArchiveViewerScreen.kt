@@ -51,7 +51,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aetherfiles.core.designsystem.components.AetherEmptyState
 import app.aetherfiles.core.designsystem.components.AetherErrorState
 import app.aetherfiles.core.designsystem.components.AetherFileIconBadge
-import app.aetherfiles.core.designsystem.components.AetherLoadingState
+import app.aetherfiles.core.designsystem.components.firstPage
 import app.aetherfiles.core.designsystem.components.rememberLoadOnScrollCount
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
@@ -199,7 +199,7 @@ fun ArchiveViewerScreen(
                 .background(palette.canvas),
         ) {
             when {
-                state.isLoading -> AetherLoadingState("Reading archive…")
+                state.isLoading -> Unit
                 state.error != null -> AetherErrorState(title = "Couldn't read archive", message = state.error.orEmpty())
                 state.entries.isEmpty() -> AetherEmptyState(
                     title = "Archive is empty",
@@ -218,7 +218,7 @@ fun ArchiveViewerScreen(
                         contentPadding = PaddingValues(horizontal = AetherSpacing.md, vertical = AetherSpacing.sm),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        items(state.entries.subList(0, shown), key = { it.path + "_" + it.isDirectory }) { item ->
+                        items(state.entries.firstPage(shown), key = { it.path + "_" + it.isDirectory }) { item ->
                             val ext = FileFormatters.extractExtension(item.name, item.isDirectory)
                             val cat = FileFormatters.classifyCategory(item.isDirectory, ext, null)
                             Surface(

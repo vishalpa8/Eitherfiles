@@ -39,8 +39,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aetherfiles.core.designsystem.components.AetherCard
 import app.aetherfiles.core.designsystem.components.AetherEmptyState
 import app.aetherfiles.core.designsystem.components.AetherFileIconBadge
-import app.aetherfiles.core.designsystem.components.AetherLoadingState
 import app.aetherfiles.core.designsystem.components.AetherStorageMeter
+import app.aetherfiles.core.designsystem.components.firstPage
 import app.aetherfiles.core.designsystem.components.rememberLoadOnScrollCount
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
@@ -62,7 +62,7 @@ fun StorageAnalyzerScreen(
     val listState = rememberLazyListState()
 
     BackHandler {
-        if (!(state.tab == AnalyzerTab.FOLDERS && viewModel.goUp())) onBack()
+        if (!viewModel.back()) onBack()
     }
 
     LaunchedEffect(state.message) {
@@ -72,6 +72,11 @@ fun StorageAnalyzerScreen(
     }
 
     val folderTitle = state.currentPath?.takeIf { state.canGoUp }?.let { File(it).name }
+    val title = when {
+        state.tab == AnalyzerTab.FOLDERS && folderTitle != null -> folderTitle
+        state.tab == AnalyzerTab.TYPES && state.openCategory != null -> state.openCategory!!.label
+        else -> "Storage Analyzer"
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -79,9 +84,9 @@ fun StorageAnalyzerScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             StorageTopBar(
-                title = if (state.tab == AnalyzerTab.FOLDERS && folderTitle != null) folderTitle else "Storage Analyzer",
+                title = title,
                 subtitle = state.selectedVolume?.label,
-                onBack = { if (!(state.tab == AnalyzerTab.FOLDERS && viewModel.goUp())) onBack() },
+                onBack = { if (!viewModel.back()) onBack() },
                 actions = {
                     if (state.index.isReady && !state.index.isIndexing) {
                         IconButton(onClick = viewModel::rescan) {
@@ -101,8 +106,7 @@ fun StorageAnalyzerScreen(
             if (state.index.isIndexing) IndexingBanner(state.index.scannedCount)
 
             when {
-                !state.index.isReady && state.index.isIndexing -> AetherLoadingState("Building your storage map…")
-                !state.index.isReady -> AetherEmptyState(
+                !state.index.isReady && !state.index.isIndexing -> AetherEmptyState(
                     title = "Nothing to analyze yet",
                     subtitle = "Allow file access, then come back to see what's using your space.",
                     icon = Icons.Outlined.PieChart,
@@ -111,6 +115,11 @@ fun StorageAnalyzerScreen(
                     val shownChildren = rememberLoadOnScrollCount(
                         total = state.children.size,
                         resetKey = state.currentPath,
+                        lastVisibleIndex = { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 },
+                    )
+                    val shownCategoryFiles = rememberLoadOnScrollCount(
+                        total = state.categoryFiles.size,
+                        resetKey = state.openCategory,
                         lastVisibleIndex = { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 },
                     )
                     LazyColumn(
@@ -142,7 +151,7 @@ fun StorageAnalyzerScreen(
                                         Text("This folder is empty.", color = palette.inkSecondary, modifier = Modifier.padding(AetherSpacing.md))
                                     }
                                 }
-                                items(state.children.subList(0, shownChildren), key = { "c" + it.entry.reference.id }) { sized ->
+                                items(state.children.firstPage(shownChildren), key = { "c" + it.entry.reference.id }) { sized ->
                                     SizedEntryRow(
                                         entry = sized.entry,
                                         detail = buildString {
@@ -153,7 +162,6 @@ fun StorageAnalyzerScreen(
                                         onClick = {
                                             if (sized.entry.isDirectory) viewModel.openFolder(sized.entry) else onOpenFile(sized.entry)
                                         },
-                                        onOpen = if (sized.entry.isDirectory) null else ({ onOpenFile(sized.entry) }),
                                         onDelete = { viewModel.moveToTrash(sized.entry) },
                                     )
                                 }
@@ -166,15 +174,32 @@ fun StorageAnalyzerScreen(
                                         detail = "${FileFormatters.formatBytes(sized.sizeBytes)} · ${FileFormatters.formatTimestamp(sized.entry.lastModifiedEpochMs)}",
                                         fraction = sized.sizeBytes.toFloat() / max,
                                         onClick = { onOpenFile(sized.entry) },
-                                        onOpen = { onOpenFile(sized.entry) },
                                         onDelete = { viewModel.moveToTrash(sized.entry) },
                                     )
                                 }
                             }
                             AnalyzerTab.TYPES -> {
                                 val total = state.categories.sumOf { it.totalBytes }.coerceAtLeast(1L)
-                                items(state.categories, key = { "t" + it.category.name }) { share ->
-                                    CategoryRow(share, fraction = share.totalBytes.toFloat() / total)
+                                val category = state.openCategory
+                                if (category == null) {
+                                    items(state.categories, key = { "t" + it.category.name }) { share ->
+                                        CategoryRow(
+                                            share = share,
+                                            fraction = share.totalBytes.toFloat() / total,
+                                            onClick = { viewModel.openCategory(share.category) },
+                                        )
+                                    }
+                                } else {
+                                    val max = state.categoryFiles.firstOrNull()?.sizeBytes?.coerceAtLeast(1L) ?: 1L
+                                    items(state.categoryFiles.firstPage(shownCategoryFiles), key = { "f" + it.entry.reference.id }) { sized ->
+                                        SizedEntryRow(
+                                            entry = sized.entry,
+                                            detail = "${FileFormatters.formatBytes(sized.sizeBytes)} · ${FileFormatters.formatTimestamp(sized.entry.lastModifiedEpochMs)}",
+                                            fraction = sized.sizeBytes.toFloat() / max,
+                                            onClick = { onOpenFile(sized.entry) },
+                                            onDelete = { viewModel.moveToTrash(sized.entry) },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -222,9 +247,9 @@ private fun VolumeSummary(
 }
 
 @Composable
-private fun CategoryRow(share: CategoryShare, fraction: Float) {
+private fun CategoryRow(share: CategoryShare, fraction: Float, onClick: () -> Unit) {
     val palette = AetherTheme.palette
-    AetherCard {
+    AetherCard(onClick = onClick) {
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             AetherFileIconBadge(category = share.category, isDirectory = false, size = 40.dp)
             Spacer(modifier = Modifier.padding(start = AetherSpacing.sm))

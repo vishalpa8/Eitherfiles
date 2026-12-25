@@ -7,7 +7,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,8 +21,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -76,6 +79,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -85,6 +89,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -98,6 +104,7 @@ import app.aetherfiles.core.designsystem.components.AetherErrorState
 import app.aetherfiles.core.designsystem.components.AetherFileThumbnail
 import app.aetherfiles.core.designsystem.components.AetherLoadingState
 import app.aetherfiles.core.designsystem.components.AetherRecentSearchRow
+import app.aetherfiles.core.designsystem.components.firstPage
 import app.aetherfiles.core.designsystem.components.rememberLoadOnScrollCount
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
@@ -115,6 +122,7 @@ fun BrowserScreen(
     isWideScreen: Boolean,
     isDrawerOpen: Boolean,
     initialLocation: StorageReference?,
+    browseRequestId: Int,
     onOpenDrawer: () -> Unit,
     onOpenTransfers: () -> Unit,
     onOpenFileExternal: (FileEntry) -> Unit,
@@ -133,7 +141,6 @@ fun BrowserScreen(
     var showSortDialog by remember { mutableStateOf(false) }
     var createDialogState by remember { mutableStateOf<Pair<PaneId, Boolean>?>(null) }
     var renameDialogState by remember { mutableStateOf<Pair<PaneId, FileEntry>?>(null) }
-    var batchRenameState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
     var compressDialogState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
     var extractDialogState by remember { mutableStateOf<Pair<PaneId, FileEntry>?>(null) }
     var mergePdfsState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
@@ -157,10 +164,8 @@ fun BrowserScreen(
         onPauseOrDispose { }
     }
 
-    LaunchedEffect(initialLocation) {
-        if (initialLocation != null) {
-            viewModel.openExternalTarget(initialLocation)
-        }
+    LaunchedEffect(browseRequestId) {
+        viewModel.handleBrowseRequest(browseRequestId, initialLocation)
     }
 
     LaunchedEffect(state.snackbarMessage) {
@@ -294,11 +299,7 @@ fun BrowserScreen(
                     onCopyOtherPane = { viewModel.transferSelectionToOtherPane(state.activePane, move = false) },
                     onMoveOtherPane = { viewModel.transferSelectionToOtherPane(state.activePane, move = true) },
                     onRename = {
-                        val selected = activePane.selectedEntries
-                        when {
-                            selected.size == 1 -> renameDialogState = state.activePane to selected.first()
-                            selected.size > 1 -> batchRenameState = state.activePane to selected
-                        }
+                        activePane.selectedEntries.singleOrNull()?.let { renameDialogState = state.activePane to it }
                     },
                     onProperties = {
                         activePane.selectedEntries.singleOrNull()?.let(viewModel::inspectProperties)
@@ -467,6 +468,7 @@ fun BrowserScreen(
                             }
                         },
                         onEntryLongClick = { viewModel.toggleSelection(PaneId.PRIMARY, it) },
+                        onSetSelection = { viewModel.setSelection(PaneId.PRIMARY, it) },
                         onCopyEntry = { viewModel.copyToClipboard(PaneId.PRIMARY, listOf(it)) },
                         onCutEntry = { viewModel.cutToClipboard(PaneId.PRIMARY, listOf(it)) },
                         onRenameEntry = { renameDialogState = PaneId.PRIMARY to it },
@@ -509,6 +511,7 @@ fun BrowserScreen(
                             }
                         },
                         onEntryLongClick = { viewModel.toggleSelection(PaneId.SECONDARY, it) },
+                        onSetSelection = { viewModel.setSelection(PaneId.SECONDARY, it) },
                         onCopyEntry = { viewModel.copyToClipboard(PaneId.SECONDARY, listOf(it)) },
                         onCutEntry = { viewModel.cutToClipboard(PaneId.SECONDARY, listOf(it)) },
                         onRenameEntry = { renameDialogState = PaneId.SECONDARY to it },
@@ -552,6 +555,7 @@ fun BrowserScreen(
                         }
                     },
                     onEntryLongClick = { viewModel.toggleSelection(PaneId.PRIMARY, it) },
+                        onSetSelection = { viewModel.setSelection(PaneId.PRIMARY, it) },
                     onCopyEntry = { viewModel.copyToClipboard(PaneId.PRIMARY, listOf(it)) },
                     onCutEntry = { viewModel.cutToClipboard(PaneId.PRIMARY, listOf(it)) },
                     onRenameEntry = { renameDialogState = PaneId.PRIMARY to it },
@@ -593,18 +597,6 @@ fun BrowserScreen(
             onConfirm = { newName ->
                 viewModel.renameEntry(paneId, entry, newName)
                 renameDialogState = null
-            },
-        )
-    }
-
-    batchRenameState?.let { (paneId, entries) ->
-        BatchRenameDialog(
-            entries = entries,
-            buildPreview = { rule -> viewModel.previewBatchRename(paneId, entries, rule) },
-            onDismiss = { batchRenameState = null },
-            onApply = { previews ->
-                viewModel.applyBatchRename(paneId, previews)
-                batchRenameState = null
             },
         )
     }
@@ -926,9 +918,9 @@ private fun SelectionActionBar(
                                 onSelectAll()
                             },
                         )
-                        if (selected.all { it.capabilities.canRename }) {
+                        if (selected.size == 1 && selected.first().capabilities.canRename) {
                             DropdownMenuItem(
-                                text = { Text(if (selected.size == 1) "Rename" else "Rename All") },
+                                text = { Text("Rename") },
                                 leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, null) },
                                 onClick = {
                                     showOverflow = false
@@ -1031,6 +1023,7 @@ private fun BrowserPaneContent(
     onBreadcrumbClick: (StorageReference) -> Unit,
     onEntryClick: (FileEntry) -> Unit,
     onEntryLongClick: (FileEntry) -> Unit,
+    onSetSelection: (Set<String>) -> Unit,
     onCopyEntry: (FileEntry) -> Unit,
     onCutEntry: (FileEntry) -> Unit,
     onRenameEntry: (FileEntry) -> Unit,
@@ -1085,8 +1078,24 @@ private fun BrowserPaneContent(
             )
         }
 
+        val folderKey = pane.currentDirectory?.stableKey.orEmpty()
+        val scrollMemory = remember { mutableMapOf<String, Pair<Int, Int>>() }
+        var dragBaseSelection by remember { mutableStateOf(emptySet<String>()) }
+        var dragAnchorKey by remember { mutableStateOf<String?>(null) }
+        val onDragSelectStart: (String) -> Unit = { key ->
+            onFocusPane()
+            dragBaseSelection = pane.selectedKeys
+            dragAnchorKey = key
+            onSetSelection(pane.selectedKeys + key)
+        }
+        val onDragSelectExtend: (String) -> Unit = { key ->
+            dragAnchorKey?.let { anchor ->
+                onSetSelection(dragBaseSelection + keysBetween(pane.visibleEntries, anchor, key))
+            }
+        }
+
         when {
-            pane.isLoading -> AetherLoadingState("Reading directory...")
+            pane.isLoading && pane.visibleEntries.isEmpty() -> Box(modifier = Modifier.fillMaxSize())
             pane.isPermissionError && !canBrowseLocalDirectly -> AetherEmptyState(
                 title = "Storage access is off",
                 subtitle = "Aether Files needs All Files Access to show this folder.",
@@ -1117,15 +1126,30 @@ private fun BrowserPaneContent(
                 },
             )
             viewMode == ViewMode.LIST -> {
-                val listState = rememberLazyListState()
+                val listState = remember(folderKey) {
+                    val (index, offset) = scrollMemory[folderKey] ?: (0 to 0)
+                    LazyListState(index, offset)
+                }
+                DisposableEffect(folderKey) {
+                    onDispose {
+                        scrollMemory[folderKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                    }
+                }
                 val shownCount = rememberLoadOnScrollCount(
                     total = pane.visibleEntries.size,
                     resetKey = pane.currentDirectory to pane.folderFilter.query,
                     lastVisibleIndex = { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 },
+                    minimumCount = (scrollMemory[folderKey]?.first ?: 0) + 60,
+                )
+                val dragSelect = rememberDragToSelect(
+                    keyAt = listState::keyAt,
+                    onStart = onDragSelectStart,
+                    onExtend = onDragSelectExtend,
+                    scrollBy = { listState.scrollBy(it) },
                 )
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize().then(dragSelect),
                     contentPadding = PaddingValues(
                         start = AetherSpacing.md,
                         end = AetherSpacing.md,
@@ -1134,7 +1158,7 @@ private fun BrowserPaneContent(
                     ),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(pane.visibleEntries.subList(0, shownCount), key = { it.reference.stableKey }) { entry ->
+                    items(pane.visibleEntries.firstPage(shownCount), key = { it.reference.stableKey }) { entry ->
                         FileListRow(
                             entry = entry,
                             isSelected = entry.reference.stableKey in pane.selectedKeys,
@@ -1161,16 +1185,31 @@ private fun BrowserPaneContent(
                 }
             }
             else -> {
-                val gridState = rememberLazyGridState()
+                val gridState = remember(folderKey) {
+                    val (index, offset) = scrollMemory[folderKey] ?: (0 to 0)
+                    LazyGridState(index, offset)
+                }
+                DisposableEffect(folderKey) {
+                    onDispose {
+                        scrollMemory[folderKey] = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+                    }
+                }
                 val shownCount = rememberLoadOnScrollCount(
                     total = pane.visibleEntries.size,
                     resetKey = pane.currentDirectory to pane.folderFilter.query,
                     lastVisibleIndex = { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 },
+                    minimumCount = (scrollMemory[folderKey]?.first ?: 0) + 60,
+                )
+                val dragSelect = rememberDragToSelect(
+                    keyAt = gridState::keyAt,
+                    onStart = onDragSelectStart,
+                    onExtend = onDragSelectExtend,
+                    scrollBy = { gridState.scrollBy(it) },
                 )
                 LazyVerticalGrid(
                     state = gridState,
                     columns = GridCells.Adaptive(minSize = 148.dp),
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize().then(dragSelect),
                     contentPadding = PaddingValues(
                         start = AetherSpacing.md,
                         end = AetherSpacing.md,
@@ -1180,7 +1219,7 @@ private fun BrowserPaneContent(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(pane.visibleEntries.subList(0, shownCount), key = { it.reference.stableKey }) { entry ->
+                    items(pane.visibleEntries.firstPage(shownCount), key = { it.reference.stableKey }) { entry ->
                         FileGridTile(
                             entry = entry,
                             isSelected = entry.reference.stableKey in pane.selectedKeys,
@@ -1198,6 +1237,13 @@ private fun BrowserPaneContent(
             }
         }
     }
+}
+
+private fun keysBetween(entries: List<FileEntry>, fromKey: String, toKey: String): Set<String> {
+    val from = entries.indexOfFirst { it.reference.stableKey == fromKey }
+    val to = entries.indexOfFirst { it.reference.stableKey == toKey }
+    if (from < 0 || to < 0) return setOf(toKey)
+    return entries.subList(minOf(from, to), maxOf(from, to) + 1).mapTo(HashSet()) { it.reference.stableKey }
 }
 
 @Composable
@@ -1230,6 +1276,7 @@ private fun FileListRow(
     onPdfLockUnlock: () -> Unit,
 ) {
     val palette = AetherTheme.palette
+    val select = onLongClick
     var menuExpanded by remember { mutableStateOf(false) }
 
     Surface(
@@ -1239,7 +1286,8 @@ private fun FileListRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+            .clickable(onClick = onClick)
+            .semantics { onLongClick(label = "Select") { select(); true } },
     ) {
         Row(
             modifier = Modifier
@@ -1402,6 +1450,7 @@ private fun FileGridTile(
     onLongClick: () -> Unit,
 ) {
     val palette = AetherTheme.palette
+    val select = onLongClick
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = if (isSelected) palette.accentSubtle else palette.surfacePrimary,
@@ -1409,7 +1458,8 @@ private fun FileGridTile(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+            .clickable(onClick = onClick)
+            .semantics { onLongClick(label = "Select") { select(); true } },
     ) {
         Column(
             modifier = Modifier.padding(AetherSpacing.sm),

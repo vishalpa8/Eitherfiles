@@ -1,7 +1,6 @@
 package app.aetherfiles.core.operations
 
 import android.content.Context
-import app.aetherfiles.core.database.preferences.AppPreferencesRepository
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.OperationItemFailure
@@ -14,7 +13,6 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -58,12 +56,11 @@ class RecycleBinManager(
         trashRootProvider: TrashRootProvider,
         trashStore: TrashStore,
         providerLookup: ProviderLookup,
-        preferencesRepository: AppPreferencesRepository,
     ) : this(
         trashRootProvider = trashRootProvider,
         trashStore = trashStore,
         providerLookup = providerLookup,
-        retentionDaysProvider = { preferencesRepository.preferences.first().trashRetentionDays },
+        retentionDaysProvider = { DEFAULT_RETENTION_DAYS },
         ioDispatcher = Dispatchers.IO,
     )
 
@@ -335,5 +332,6 @@ class RecycleBinManager(
 
     private companion object {
         const val MILLIS_PER_DAY = 86_400_000L
+        const val DEFAULT_RETENTION_DAYS = 30
     }
 }

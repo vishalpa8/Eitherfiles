@@ -6,7 +6,6 @@ import app.aetherfiles.core.database.preferences.AppPreferencesRepository
 import app.aetherfiles.core.model.AppPreferences
 import app.aetherfiles.core.model.AppUpdateManager
 import app.aetherfiles.core.model.AppUpdateState
-import app.aetherfiles.core.model.ChecksumAlgorithm
 import app.aetherfiles.core.model.FavoriteLocation
 import app.aetherfiles.core.model.PermissionState
 import app.aetherfiles.core.model.SortDirection
@@ -80,22 +79,6 @@ class SettingsViewModel @Inject constructor(
 
     fun setDefaultSort(field: SortField, direction: SortDirection) {
         viewModelScope.launch { preferencesRepository.setDefaultSort(field, direction) }
-    }
-
-    fun setCopyBufferSizeKb(sizeKb: Int) {
-        viewModelScope.launch { preferencesRepository.setCopyBufferSizeKb(sizeKb) }
-    }
-
-    fun setChecksumAlgorithm(algorithm: ChecksumAlgorithm) {
-        viewModelScope.launch { preferencesRepository.setChecksumAlgorithm(algorithm) }
-    }
-
-    fun setMaxConcurrentTransfers(concurrency: Int) {
-        viewModelScope.launch { preferencesRepository.setMaxConcurrentTransfers(concurrency) }
-    }
-
-    fun setTrashRetentionDays(days: Int) {
-        viewModelScope.launch { preferencesRepository.setTrashRetentionDays(days) }
     }
 
     fun removeFavorite(reference: StorageReference) {

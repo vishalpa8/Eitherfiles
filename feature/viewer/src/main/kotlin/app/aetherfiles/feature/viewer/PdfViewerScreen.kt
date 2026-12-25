@@ -22,7 +22,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
@@ -71,7 +70,6 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aetherfiles.core.designsystem.components.AetherCard
 import app.aetherfiles.core.designsystem.components.AetherErrorState
-import app.aetherfiles.core.designsystem.components.AetherLoadingState
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.FileEntry
@@ -81,7 +79,6 @@ import java.io.File
 fun PdfViewerScreen(
     entry: FileEntry,
     onBack: () -> Unit,
-    onOpenExternal: () -> Unit,
     modifier: Modifier = Modifier,
     viewModel: PdfViewerViewModel = hiltViewModel(),
 ) {
@@ -186,19 +183,7 @@ fun PdfViewerScreen(
                                         },
                                     )
                                 }
-                                DropdownMenuItem(
-                                    text = { Text("Open with…") },
-                                    leadingIcon = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, null) },
-                                    onClick = {
-                                        showMenu = false
-                                        onOpenExternal()
-                                    },
-                                )
                             }
-                        }
-                    } else {
-                        IconButton(onClick = onOpenExternal) {
-                            Icon(Icons.AutoMirrored.Outlined.OpenInNew, "Open with…", tint = palette.inkPrimary)
                         }
                     }
                 }
@@ -219,7 +204,7 @@ fun PdfViewerScreen(
                 )
             }
             when {
-                state.isLoading -> AetherLoadingState("Opening PDF…")
+                state.isLoading -> Unit
                 state.needsPassword -> {
                     PdfPasswordPromptCard(
                         error = state.passwordError,
