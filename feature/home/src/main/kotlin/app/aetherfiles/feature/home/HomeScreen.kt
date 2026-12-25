@@ -1,73 +1,53 @@
 package app.aetherfiles.feature.home
 
-import app.aetherfiles.core.designsystem.components.AetherButton
-import app.aetherfiles.core.designsystem.components.AetherTextButton
-import android.content.Intent
-import android.net.Uri
-import android.provider.Settings
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AudioFile
-import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Image
-import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.SdStorage
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.StarOutline
-import androidx.compose.material.icons.outlined.SwapHoriz
+import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material.icons.outlined.VideoFile
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.aetherfiles.core.designsystem.components.AetherBanner
 import app.aetherfiles.core.designsystem.components.AetherBrandMark
 import app.aetherfiles.core.designsystem.components.AetherCard
 import app.aetherfiles.core.designsystem.components.AetherFileThumbnail
+import app.aetherfiles.core.designsystem.components.AetherListRow
+import app.aetherfiles.core.designsystem.components.AetherPill
+import app.aetherfiles.core.designsystem.components.AetherProgressBar
 import app.aetherfiles.core.designsystem.components.AetherSectionHeader
 import app.aetherfiles.core.designsystem.components.AetherStorageMeter
+import app.aetherfiles.core.designsystem.components.AetherTabPage
+import app.aetherfiles.core.designsystem.components.AetherUpdateCard
+import app.aetherfiles.core.designsystem.components.rememberUpdateInstaller
+import app.aetherfiles.core.designsystem.theme.AetherShapes
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.AppUpdateState
@@ -77,7 +57,7 @@ import app.aetherfiles.core.model.MediaCategoryRoot
 import app.aetherfiles.core.model.StorageLocation
 import app.aetherfiles.core.model.StorageProviderType
 import app.aetherfiles.core.model.StorageReference
-import app.aetherfiles.core.storage.local.LocalStorageProvider
+import app.aetherfiles.core.storage.localFilePath
 
 @Composable
 fun HomeScreen(
@@ -90,74 +70,20 @@ fun HomeScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val palette = AetherTheme.palette
-    val context = LocalContext.current
-
-    val unknownSourcesLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult(),
-    ) {
-        if (viewModel.canRequestPackageInstalls()) {
-            viewModel.installUpdate()
-        }
-    }
-
-    val triggerInstall: () -> Unit = {
-        if (viewModel.canRequestPackageInstalls()) {
-            viewModel.installUpdate()
-        } else {
-            unknownSourcesLauncher.launch(
-                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.fromParts("package", context.packageName, null)),
-            )
-        }
-    }
+    val triggerInstall = rememberUpdateInstaller(viewModel::canRequestPackageInstalls, viewModel::installUpdate)
 
     LifecycleResumeEffect(Unit) {
         viewModel.refresh()
         onPauseOrDispose { }
     }
 
-    LazyColumn(
-        modifier = modifier
-            .fillMaxSize()
-            .background(palette.canvas),
-        contentPadding = PaddingValues(
-            start = AetherSpacing.md,
-            end = AetherSpacing.md,
-            top = AetherSpacing.md,
-            bottom = AetherSpacing.xl,
-        ),
-        verticalArrangement = Arrangement.spacedBy(AetherSpacing.md),
+    AetherTabPage(
+        title = "Aether Files",
+        subtitle = "Files, handled with precision.",
+        onOpenMenu = onOpenDrawer,
+        titleIcon = { AetherBrandMark(size = 28.dp) },
+        modifier = modifier,
     ) {
-        // 1. Header with left hamburger button for sidebar navigation
-        item(key = "header") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onOpenDrawer) {
-                    Icon(
-                        imageVector = Icons.Outlined.Menu,
-                        contentDescription = "Open navigation menu",
-                        tint = palette.inkPrimary,
-                    )
-                }
-                Spacer(modifier = Modifier.width(4.dp))
-                AetherBrandMark(size = 34.dp)
-                Spacer(modifier = Modifier.width(AetherSpacing.sm))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Aether Files",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = palette.inkPrimary,
-                    )
-                    Text(
-                        text = "Files, handled with precision.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.inkSecondary,
-                    )
-                }
-            }
-        }
-
         // Optional app update banner (shown only when a newer release exists or is installing)
         val uState = state.updateState
         val showUpdate = when (uState) {
@@ -168,34 +94,14 @@ fun HomeScreen(
         }
         if (showUpdate) {
             item(key = "app_update") {
-                HomeUpdateBanner(
-                    state = uState,
-                    onInstall = triggerInstall,
-                    onLater = viewModel::dismissUpdateOffer,
-                )
+                AetherUpdateCard(state = uState, onInstall = triggerInstall, onLater = viewModel::dismissUpdateOffer)
             }
         }
 
         // Optional status toast card
         if (state.statusBanner != null) {
             item(key = "banner") {
-                AetherCard(elevated = true) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = state.statusBanner.orEmpty(),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.inkPrimary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        AetherTextButton(onClick = viewModel::dismissBanner) {
-                            Text("Dismiss", color = palette.accent)
-                        }
-                    }
-                }
+                AetherBanner(message = state.statusBanner.orEmpty(), onDismiss = viewModel::dismissBanner)
             }
         }
 
@@ -225,16 +131,8 @@ fun HomeScreen(
                         )
                     }
                     Spacer(modifier = Modifier.height(AetherSpacing.xs))
-                    LinearProgressIndicator(
-                        progress = { top.fraction },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(4.dp)),
-                        color = palette.accent,
-                        trackColor = palette.surfaceSecondary,
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
+                    AetherProgressBar(fraction = top.fraction)
+                    Spacer(modifier = Modifier.height(AetherSpacing.xxs))
                     Text(
                         text = buildString {
                             append(top.currentItemName ?: "Working...")
@@ -255,11 +153,7 @@ fun HomeScreen(
         val primary = state.primaryStorage
         if (primary != null) {
             item(key = "storage_overview") {
-                AetherCard(
-                    elevated = true,
-                    shape = RoundedCornerShape(20.dp),
-                    onClick = { onOpenLocation(primary.rootReference) },
-                ) {
+                AetherCard(elevated = true, onClick = { onOpenLocation(primary.rootReference) }) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -288,7 +182,7 @@ fun HomeScreen(
                         Box(
                             modifier = Modifier
                                 .size(40.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(AetherShapes.small)
                                 .background(palette.accentSubtle),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -348,30 +242,7 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
                 ) {
                     categories.forEach { (root, icon, label) ->
-                        Surface(
-                            onClick = { onOpenLocation(viewModel.mediaRootReference(root)) },
-                            shape = RoundedCornerShape(14.dp),
-                            color = palette.surfacePrimary,
-                            border = BorderStroke(1.dp, palette.border),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(
-                                    imageVector = icon,
-                                    contentDescription = null,
-                                    tint = palette.accent,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = palette.inkPrimary,
-                                )
-                            }
-                        }
+                        AetherPill(icon, label, onClick = { onOpenLocation(viewModel.mediaRootReference(root)) })
                     }
                 }
             }
@@ -390,32 +261,12 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
                 ) {
                     state.favorites.forEach { fav ->
-                        Surface(
+                        AetherPill(
+                            icon = Icons.Outlined.Star,
+                            label = fav.label,
                             onClick = { onOpenLocation(fav.reference) },
-                            shape = RoundedCornerShape(14.dp),
-                            color = palette.surfaceElevated,
-                            border = BorderStroke(1.dp, palette.border),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.StarOutline,
-                                    contentDescription = null,
-                                    tint = palette.warmAccent,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = fav.label,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = palette.inkPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
+                            iconTint = palette.warmAccent,
+                        )
                     }
                 }
             }
@@ -448,165 +299,13 @@ fun HomeScreen(
             }
         } else {
             items(state.recentFiles, key = { it.reference.stableKey }) { entry ->
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
+                AetherListRow(
+                    title = entry.name,
+                    subtitle = "${FileFormatters.formatBytes(entry.sizeBytes)} · ${FileFormatters.formatTimestamp(entry.lastModifiedEpochMs)}",
                     onClick = { onOpenFile(entry) },
-                    shape = RoundedCornerShape(14.dp),
-                    color = palette.surfacePrimary,
-                    border = BorderStroke(1.dp, palette.borderSubtle),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = AetherSpacing.sm, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        AetherFileThumbnail(
-                            filePath = entry.reference.id.takeIf {
-                                entry.reference.providerId == LocalStorageProvider.PROVIDER_ID
-                            },
-                            category = entry.category,
-                            isDirectory = entry.isDirectory,
-                            isPdf = entry.extension.equals("pdf", ignoreCase = true),
-                            size = 40.dp,
-                        )
-                        Spacer(modifier = Modifier.width(AetherSpacing.sm))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = entry.name,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = palette.inkPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = "${FileFormatters.formatBytes(entry.sizeBytes)} · ${FileFormatters.formatTimestamp(entry.lastModifiedEpochMs)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.inkSecondary,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-}
-
-@Composable
-private fun HomeUpdateBanner(
-    state: AppUpdateState,
-    onInstall: () -> Unit,
-    onLater: () -> Unit,
-) {
-    val palette = AetherTheme.palette
-    AetherCard(elevated = true) {
-        when (state) {
-            is AppUpdateState.Available -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Update available · v${state.info.version}",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = palette.inkPrimary,
-                        )
-                        if (state.info.notes.isNotBlank()) {
-                            Text(
-                                text = state.info.notes.lineSequence().firstOrNull().orEmpty(),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.inkSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                    AetherTextButton(onClick = onLater) {
-                        Text("Later", color = palette.inkSecondary)
-                    }
-                    AetherButton(
-                        onClick = onInstall,
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.accent,
-                            contentColor = palette.accentOn,
-                        ),
-                    ) {
-                        Text("Update")
-                    }
-                }
-            }
-            is AppUpdateState.Downloading -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "Downloading v${state.info.version}…",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = palette.inkPrimary,
-                    )
-                    Text(
-                        text = "${(state.progress * 100).toInt()}%",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = palette.accent,
-                    )
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                LinearProgressIndicator(
-                    progress = { state.progress.coerceIn(0f, 1f) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(3.dp)),
-                    color = palette.accent,
-                    trackColor = palette.surfaceSecondary,
+                    leading = { AetherFileThumbnail(entry, entry.localFilePath) },
                 )
             }
-            is AppUpdateState.Installing -> {
-                Text(
-                    text = "Installing v${state.info.version}…",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = palette.inkPrimary,
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(3.dp)),
-                    color = palette.accent,
-                    trackColor = palette.surfaceSecondary,
-                )
-            }
-            is AppUpdateState.Error -> {
-                Text(
-                    text = state.message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.destructive,
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AetherButton(
-                        onClick = onInstall,
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.accent,
-                            contentColor = palette.accentOn,
-                        ),
-                    ) {
-                        Text("Try again")
-                    }
-                    AetherTextButton(onClick = onLater) {
-                        Text("Later", color = palette.inkSecondary)
-                    }
-                }
-            }
-            else -> Unit
         }
     }
 }
@@ -616,44 +315,12 @@ private fun StorageLocationPill(
     location: StorageLocation,
     onClick: () -> Unit,
 ) {
-    val palette = AetherTheme.palette
-    val icon = when (location.providerType) {
-        StorageProviderType.REMOVABLE -> Icons.Outlined.SdStorage
-        else -> Icons.Outlined.PhoneAndroid
-    }
-    Surface(
+    val avail = location.availableBytes
+    AetherPill(
+        icon = if (location.providerType == StorageProviderType.REMOVABLE) Icons.Outlined.SdStorage else Icons.Outlined.PhoneAndroid,
+        label = location.label,
+        detail = if (avail != null) "${FileFormatters.formatBytes(avail)} free" else location.subtitle,
         onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
-        color = palette.surfacePrimary,
-        border = BorderStroke(1.dp, palette.border),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = palette.accent,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Column {
-                Text(
-                    text = location.label,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = palette.inkPrimary,
-                    maxLines = 1,
-                )
-                val avail = location.availableBytes
-                Text(
-                    text = if (avail != null) "${FileFormatters.formatBytes(avail)} free" else location.subtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.inkSecondary,
-                    maxLines = 1,
-                )
-            }
-        }
-    }
+    )
 }
 

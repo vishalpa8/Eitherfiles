@@ -13,10 +13,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -88,7 +86,7 @@ fun AetherDialog(
 private fun SheetHandle() {
     Box(
         modifier = Modifier
-            .padding(top = AetherSpacing.xs, bottom = AetherSpacing.sm)
+            .padding(top = AetherSpacing.xs, bottom = AetherSpacing.xs)
             .size(width = 32.dp, height = 4.dp)
             .background(AetherTheme.palette.borderSubtle, RoundedCornerShape(2.dp)),
     )
@@ -120,14 +118,11 @@ fun AetherConfirmTrashDialog(
             )
         },
         confirmButton = {
-            AetherButton(
-                onClick = onConfirm,
-                colors = ButtonDefaults.buttonColors(containerColor = palette.destructive, contentColor = Color.White),
-            ) { Text("Move to Recycle Bin") }
+            AetherButton(onClick = onConfirm, colors = AetherButtonDefaults.destructiveColors()) {
+                Text("Move to Recycle Bin")
+            }
         },
-        dismissButton = {
-            AetherTextButton(onClick = onDismiss) { Text("Cancel", color = palette.inkSecondary) }
-        },
+        dismissButton = { AetherCancelButton(onClick = onDismiss) },
     )
 }
 
@@ -152,21 +147,7 @@ fun AetherOperationProgressCard(
             overflow = TextOverflow.Ellipsis,
         )
         Text(text = detail, style = MaterialTheme.typography.bodySmall, color = palette.inkSecondary, maxLines = 1)
-        Spacer(modifier = Modifier.height(8.dp))
-        if (fraction == null) {
-            LinearProgressIndicator(
-                modifier = Modifier.fillMaxWidth().height(4.dp),
-                color = palette.accent,
-                trackColor = palette.surfaceSecondary,
-            )
-        } else {
-            LinearProgressIndicator(
-                progress = { fraction.coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth().height(4.dp),
-                color = palette.accent,
-                trackColor = palette.surfaceSecondary,
-                drawStopIndicator = {},
-            )
-        }
+        Spacer(modifier = Modifier.height(AetherSpacing.xs))
+        AetherProgressBar(fraction = fraction)
     }
 }

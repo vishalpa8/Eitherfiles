@@ -1,40 +1,21 @@
 package app.aetherfiles.feature.transfers
 
-import app.aetherfiles.core.designsystem.components.AetherTextButton
-import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.RestoreFromTrash
-import app.aetherfiles.core.designsystem.components.AetherDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -43,14 +24,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.aetherfiles.core.designsystem.components.AetherButton
+import app.aetherfiles.core.designsystem.components.AetherButtonDefaults
+import app.aetherfiles.core.designsystem.components.AetherCancelButton
+import app.aetherfiles.core.designsystem.components.AetherDialog
 import app.aetherfiles.core.designsystem.components.AetherEmptyState
 import app.aetherfiles.core.designsystem.components.AetherFileThumbnail
+import app.aetherfiles.core.designsystem.components.AetherIconButton
+import app.aetherfiles.core.designsystem.components.AetherListRow
+import app.aetherfiles.core.designsystem.components.AetherLoadingState
+import app.aetherfiles.core.designsystem.components.AetherTextButton
+import app.aetherfiles.core.designsystem.components.AetherTopBar
+import app.aetherfiles.core.designsystem.theme.AetherSizes
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.FileFormatters
@@ -68,8 +56,6 @@ fun RecycleBinScreen(
     val listState = rememberLazyListState()
     var confirmEmpty by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<TrashItem?>(null) }
-
-    BackHandler { onBack() }
 
     LaunchedEffect(state.message) {
         val msg = state.message ?: return@LaunchedEffect
@@ -93,39 +79,18 @@ fun RecycleBinScreen(
         containerColor = palette.canvas,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            Surface(color = palette.surfacePrimary) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = AetherSpacing.xs, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                            contentDescription = "Back",
-                            tint = palette.inkPrimary,
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Recycle Bin",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = palette.inkPrimary,
-                        )
-                        Text(
-                            text = "${state.totalCount} item(s) · ${FileFormatters.formatBytes(state.totalBytes)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.inkSecondary,
-                        )
-                    }
+            AetherTopBar(
+                title = "Recycle Bin",
+                subtitle = "${FileFormatters.count(state.totalCount, "item")} · ${FileFormatters.formatBytes(state.totalBytes)}",
+                onBack = onBack,
+                actions = {
                     if (state.totalCount > 0) {
                         AetherTextButton(onClick = { confirmEmpty = true }) {
                             Text("Empty Bin", color = palette.destructive)
                         }
                     }
-                }
-            }
+                },
+            )
         },
     ) { innerPadding ->
         Box(
@@ -134,18 +99,18 @@ fun RecycleBinScreen(
                 .padding(innerPadding)
                 .background(palette.canvas),
         ) {
-            if (state.isLoaded && state.items.isEmpty()) {
-                AetherEmptyState(
+            when {
+                !state.isLoaded -> AetherLoadingState(message = "Opening Recycle Bin…")
+                state.items.isEmpty() -> AetherEmptyState(
                     title = "Recycle Bin is empty",
                     subtitle = "Deleted files stay here until you restore them, delete them, or they expire.",
                     icon = Icons.Outlined.DeleteOutline,
                 )
-            } else {
-                LazyColumn(
+                else -> LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = AetherSpacing.md, vertical = AetherSpacing.sm),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(horizontal = AetherSpacing.md, vertical = AetherSpacing.xs),
+                    verticalArrangement = Arrangement.spacedBy(AetherSizes.ListGap),
                 ) {
                     items(state.items, key = { it.id }) { item ->
                         TrashRow(
@@ -162,28 +127,24 @@ fun RecycleBinScreen(
     if (confirmEmpty) {
         AetherDialog(
             onDismissRequest = { confirmEmpty = false },
-            containerColor = palette.surfaceElevated,
             title = { Text("Empty Recycle Bin?", color = palette.inkPrimary) },
             text = {
                 Text(
-                    text = "All ${state.totalCount} item(s) will be deleted permanently.",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = "${if (state.totalCount == 1) "1 item" else "All ${state.totalCount} items"} will be " +
+                        "deleted permanently. This can't be undone.",
                     color = palette.inkSecondary,
                 )
             },
             confirmButton = {
-                AetherTextButton(
+                AetherButton(
                     onClick = {
                         confirmEmpty = false
                         viewModel.emptyTrash()
                     },
-                ) { Text("Empty", color = palette.destructive) }
+                    colors = AetherButtonDefaults.destructiveColors(),
+                ) { Text("Empty Bin") }
             },
-            dismissButton = {
-                AetherTextButton(onClick = { confirmEmpty = false }) {
-                    Text("Cancel", color = palette.inkSecondary)
-                }
-            },
+            dismissButton = { AetherCancelButton(onClick = { confirmEmpty = false }) },
         )
     }
 
@@ -191,26 +152,17 @@ fun RecycleBinScreen(
         AetherDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("Delete \"${item.originalName}\" forever?", color = palette.inkPrimary) },
-            text = {
-                Text(
-                    text = "This can't be undone.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = palette.inkSecondary,
-                )
-            },
+            text = { Text(text = "This can't be undone.", color = palette.inkSecondary) },
             confirmButton = {
-                AetherTextButton(
+                AetherButton(
                     onClick = {
                         pendingDelete = null
                         viewModel.permanentlyDelete(item)
                     },
-                ) { Text("Delete forever", color = palette.destructive) }
+                    colors = AetherButtonDefaults.destructiveColors(),
+                ) { Text("Delete forever") }
             },
-            dismissButton = {
-                AetherTextButton(onClick = { pendingDelete = null }) {
-                    Text("Cancel", color = palette.inkSecondary)
-                }
-            },
+            dismissButton = { AetherCancelButton(onClick = { pendingDelete = null }) },
         )
     }
 
@@ -222,20 +174,11 @@ fun RecycleBinScreen(
                 Text(
                     text = "\"${conflict.folderName}\" already has an item with this name, so restoring would " +
                         "create a duplicate. Replace it? The existing one will be moved to the Recycle Bin.",
-                    style = MaterialTheme.typography.bodyMedium,
                     color = palette.inkSecondary,
                 )
             },
-            confirmButton = {
-                AetherTextButton(onClick = viewModel::replaceOnRestore) {
-                    Text("Replace", color = palette.accent)
-                }
-            },
-            dismissButton = {
-                AetherTextButton(onClick = viewModel::dismissRestoreConflict) {
-                    Text("Cancel", color = palette.inkSecondary)
-                }
-            },
+            confirmButton = { AetherButton(onClick = viewModel::replaceOnRestore) { Text("Replace") } },
+            dismissButton = { AetherCancelButton(onClick = viewModel::dismissRestoreConflict) },
         )
     }
 }
@@ -247,72 +190,25 @@ private fun TrashRow(
     onDelete: () -> Unit,
 ) {
     val palette = AetherTheme.palette
-    var menuExpanded by remember { mutableStateOf(false) }
     val ext = FileFormatters.extractExtension(item.originalName, item.isDirectory)
     val category = FileFormatters.classifyCategory(item.isDirectory, ext, item.mimeType)
+    val days = item.remainingDays()
 
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = palette.surfacePrimary,
-        border = BorderStroke(1.dp, palette.borderSubtle),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = AetherSpacing.sm, end = AetherSpacing.xxs, top = 10.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    AetherListRow(
+        title = item.originalName,
+        subtitle = "${FileFormatters.formatBytes(item.sizeBytes)} · ${if (days == 1) "1 day" else "$days days"} left",
+        leading = {
             AetherFileThumbnail(
                 filePath = item.trashedLocalPath,
                 category = category,
                 isDirectory = item.isDirectory,
                 isPdf = ext.equals("pdf", ignoreCase = true),
-                size = 48.dp,
+                size = AetherSizes.Thumbnail,
             )
-            Spacer(modifier = Modifier.width(AetherSpacing.sm))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = item.originalName,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = palette.inkPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = "${FileFormatters.formatBytes(item.sizeBytes)} · ${item.remainingDays()} day(s) left",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.inkSecondary,
-                    maxLines = 1,
-                )
-            }
-            Box {
-                IconButton(onClick = { menuExpanded = true }) {
-                    Icon(Icons.Outlined.MoreVert, contentDescription = "Item actions", tint = palette.inkSecondary)
-                }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                    containerColor = palette.surfaceElevated,
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Restore") },
-                        leadingIcon = { Icon(Icons.Outlined.RestoreFromTrash, null, tint = palette.accent) },
-                        onClick = {
-                            menuExpanded = false
-                            onRestore()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Delete", color = palette.destructive) },
-                        leadingIcon = { Icon(Icons.Outlined.DeleteForever, null, tint = palette.destructive) },
-                        onClick = {
-                            menuExpanded = false
-                            onDelete()
-                        },
-                    )
-                }
-            }
-        }
-    }
+        },
+        trailing = {
+            AetherIconButton(Icons.Outlined.RestoreFromTrash, "Restore", onRestore, tint = palette.accent)
+            AetherIconButton(Icons.Outlined.DeleteForever, "Delete forever", onDelete, tint = palette.destructive)
+        },
+    )
 }

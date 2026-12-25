@@ -1,131 +1,83 @@
 package app.aetherfiles.feature.transfers
 
-import app.aetherfiles.core.designsystem.components.AetherButton
-import app.aetherfiles.core.designsystem.components.AetherOutlinedButton
-import app.aetherfiles.core.designsystem.components.AetherTextButton
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Cancel
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SwapHoriz
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.aetherfiles.core.designsystem.components.AetherBanner
+import app.aetherfiles.core.designsystem.components.AetherButton
 import app.aetherfiles.core.designsystem.components.AetherCard
 import app.aetherfiles.core.designsystem.components.AetherEmptyState
+import app.aetherfiles.core.designsystem.components.AetherIconButton
+import app.aetherfiles.core.designsystem.components.AetherOutlinedButton
+import app.aetherfiles.core.designsystem.components.AetherProgressBar
+import app.aetherfiles.core.designsystem.components.AetherTabPage
 import app.aetherfiles.core.designsystem.components.AetherSectionHeader
+import app.aetherfiles.core.designsystem.components.AetherStatusChip
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.OperationJournalRecord
 import app.aetherfiles.core.model.OperationProgress
 import app.aetherfiles.core.model.OperationStatus
+import app.aetherfiles.core.nearby.NearbyState
+import app.aetherfiles.core.nearby.endedLine
+import app.aetherfiles.core.nearby.note
+import app.aetherfiles.feature.transfers.nearby.NearbyEntry
 
 @Composable
 fun TransfersScreen(
     onOpenDrawer: () -> Unit,
+    onOpenNearby: (NearbyEntry) -> Unit,
     modifier: Modifier = Modifier,
     viewModel: TransfersViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val palette = AetherTheme.palette
 
-    LazyColumn(
-        modifier = modifier
-            .fillMaxSize()
-            .background(palette.canvas),
-        contentPadding = PaddingValues(
-            start = AetherSpacing.md,
-            end = AetherSpacing.md,
-            top = AetherSpacing.md,
-            bottom = AetherSpacing.xl,
-        ),
-        verticalArrangement = Arrangement.spacedBy(AetherSpacing.md),
+    AetherTabPage(
+        title = "Transfers",
+        subtitle = "Send nearby, copy, move and resume",
+        onOpenMenu = onOpenDrawer,
+        modifier = modifier,
     ) {
-        item(key = "header") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onOpenDrawer) {
-                    Icon(
-                        imageVector = Icons.Outlined.Menu,
-                        contentDescription = "Open navigation menu",
-                        tint = palette.inkPrimary,
-                    )
-                }
-                Spacer(modifier = Modifier.width(4.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Transfers",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = palette.inkPrimary,
-                    )
-                    Text(
-                        text = "Live copy, move, and paused operations",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.inkSecondary,
-                    )
-                }
-            }
+        item(key = "nearby") {
+            NearbyCard(state = state.nearby, onOpen = onOpenNearby)
         }
 
         if (state.recoveredCount > 0) {
             item(key = "recovery_banner") {
-                AetherCard(elevated = true) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "${state.recoveredCount} interrupted transfer(s) paused",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = palette.inkPrimary,
-                            )
-                            Text(
-                                text = "Tap Resume below to continue from where it stopped.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.inkSecondary,
-                            )
-                        }
-                        AetherTextButton(onClick = viewModel::dismissRecoveryBanner) {
-                            Text("OK", color = palette.accent)
-                        }
-                    }
-                }
+                val count = state.recoveredCount
+                AetherBanner(
+                    title = if (count == 1) "1 interrupted transfer was paused" else "$count interrupted transfers were paused",
+                    message = "Tap Resume below to continue from where it stopped.",
+                    onDismiss = viewModel::dismissRecoveryBanner,
+                )
             }
         }
 
@@ -159,11 +111,68 @@ fun TransfersScreen(
         if (state.activeOperations.isEmpty() && state.pendingOperations.isEmpty()) {
             item(key = "empty") {
                 AetherEmptyState(
-                    title = "No active transfers",
-                    subtitle = "Running or paused copy and move operations will appear here while in progress.",
+                    title = "No copy or move running",
+                    subtitle = "Running or paused copy and move operations appear here while in progress.",
                     icon = Icons.Outlined.SwapHoriz,
                 )
             }
+        }
+    }
+}
+
+/** Send and Receive with a nearby device; while a connection is open, a live summary that opens it. */
+@Composable
+private fun NearbyCard(state: NearbyState, onOpen: (NearbyEntry) -> Unit) {
+    val palette = AetherTheme.palette
+    if (state.role == null) {
+        AetherCard {
+            Text("Send to a nearby device", style = MaterialTheme.typography.titleMedium, color = palette.inkPrimary)
+            Text(
+                text = "Phone to phone over Wi-Fi, no internet needed. Works with Aether Files and Nearvolt.",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.inkSecondary,
+            )
+            Spacer(modifier = Modifier.height(AetherSpacing.sm))
+            Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+                AetherButton(onClick = { onOpen(NearbyEntry.SEND) }) {
+                    Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(AetherSpacing.xxs))
+                    Text("Send")
+                }
+                AetherOutlinedButton(onClick = { onOpen(NearbyEntry.RECEIVE) }) {
+                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp), tint = palette.accent)
+                    Spacer(modifier = Modifier.width(AetherSpacing.xxs))
+                    Text("Receive", color = palette.accent)
+                }
+            }
+        }
+        return
+    }
+    val note = state.note()
+    AetherCard(elevated = true, onClick = { onOpen(NearbyEntry.VIEW) }) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (state.phase.isOpen) note.title else if (state.isSending) "Sending ended" else "Receiving ended",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (state.phase.isOpen) note.text else state.error ?: state.endedLine(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = "Open", tint = palette.inkSecondary)
+        }
+        val percent = note.percent
+        if (state.phase.isOpen && percent != null) {
+            Spacer(modifier = Modifier.height(AetherSpacing.xs))
+            AetherProgressBar(fraction = if (percent < 0) null else percent / 100f)
         }
     }
 }
@@ -197,32 +206,12 @@ private fun ActiveTransferCard(
                 )
             }
             if (progress.canPause && progress.status == OperationStatus.RUNNING) {
-                IconButton(onClick = onPause) {
-                    Icon(
-                        imageVector = Icons.Outlined.Pause,
-                        contentDescription = "Pause transfer",
-                        tint = palette.accent,
-                    )
-                }
+                AetherIconButton(Icons.Outlined.Pause, "Pause transfer", onPause, tint = palette.accent)
             }
-            IconButton(onClick = onCancel) {
-                Icon(
-                    imageVector = Icons.Outlined.Cancel,
-                    contentDescription = "Cancel operation",
-                    tint = palette.destructive,
-                )
-            }
+            AetherIconButton(Icons.Outlined.Cancel, "Cancel operation", onCancel, tint = palette.destructive)
         }
         Spacer(modifier = Modifier.height(AetherSpacing.xs))
-        LinearProgressIndicator(
-            progress = { progress.fraction },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(6.dp)
-                .clip(RoundedCornerShape(4.dp)),
-            color = palette.accent,
-            trackColor = palette.surfaceSecondary,
-        )
+        AetherProgressBar(fraction = progress.fraction)
         Spacer(modifier = Modifier.height(AetherSpacing.xs))
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -286,19 +275,9 @@ private fun ActionableTransferCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = statusBg,
-            ) {
-                Text(
-                    text = statusLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = statusTint,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-            }
+            AetherStatusChip(label = statusLabel, tint = statusTint, container = statusBg)
         }
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(AetherSpacing.xxs))
         Text(
             text = "${record.completedItems}/${record.totalItems} items" +
                 if (record.totalBytes > 0L) " · ${FileFormatters.formatBytes(record.completedBytes)}" else "",
@@ -324,37 +303,21 @@ private fun ActionableTransferCard(
             )
         }
         Spacer(modifier = Modifier.height(AetherSpacing.xs))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
             if (record.isResumable) {
-                AetherButton(
-                    onClick = onResume,
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.accent,
-                        contentColor = palette.accentOn,
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Icon(Icons.Outlined.PlayArrow, null)
-                    Spacer(modifier = Modifier.width(4.dp))
+                AetherButton(onClick = onResume) {
+                    Icon(Icons.Outlined.PlayArrow, null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(AetherSpacing.xxs))
                     Text("Resume")
                 }
             } else if (record.isRetryable) {
-                AetherOutlinedButton(
-                    onClick = onRetry,
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Icon(Icons.Outlined.Refresh, null, tint = palette.accent)
-                    Spacer(modifier = Modifier.width(4.dp))
+                AetherOutlinedButton(onClick = onRetry) {
+                    Icon(Icons.Outlined.Refresh, null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(AetherSpacing.xxs))
                     Text("Retry", color = palette.accent)
                 }
             }
-            AetherOutlinedButton(
-                onClick = onDismiss,
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            ) {
+            AetherOutlinedButton(onClick = onDismiss) {
                 Text("Dismiss", color = palette.inkSecondary)
             }
         }

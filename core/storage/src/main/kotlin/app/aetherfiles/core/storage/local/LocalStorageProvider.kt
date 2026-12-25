@@ -6,6 +6,9 @@ import android.os.Environment
 import android.os.StatFs
 import android.os.storage.StorageManager
 import android.webkit.MimeTypeMap
+import app.aetherfiles.core.database.dao.FileIndexDao
+import app.aetherfiles.core.database.entity.FileIndexEntity
+import app.aetherfiles.core.database.entity.IndexedSubfolder
 import app.aetherfiles.core.model.BreadcrumbSegment
 import app.aetherfiles.core.model.FileCapabilities
 import app.aetherfiles.core.model.FileEntry
@@ -20,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -118,6 +122,7 @@ class AndroidLocalRootDiscoverer @Inject constructor(
 @Singleton
 class LocalStorageProvider @Inject constructor(
     private val rootDiscoverer: LocalRootDiscoverer,
+    private val index: FileIndexDao? = null,
 ) : StorageProvider {
 
     override val providerId: String = PROVIDER_ID
@@ -154,22 +159,65 @@ class LocalStorageProvider @Inject constructor(
             if (!dir.isDirectory) throw IOException("Not a directory: ${dir.path}")
             if (!dir.canRead()) throw SecurityException("Permission denied reading ${dir.path}")
 
-            val children = dir.listFiles()
+            val names = dir.list()
                 ?: throw SecurityException("Cannot enumerate directory: ${dir.path}")
 
-            val visible = children.filter { showHidden || !it.name.startsWith('.') }
+            val visible = if (showHidden) names.asList() else names.filterNot { it.startsWith('.') }
             val parentWritable = dir.canWrite()
             val parentRef = referenceFor(dir)
-            if (visible.size < PARALLEL_LISTING_THRESHOLD) {
-                visible.map { toFileEntry(it, parentWritable, parentRef) }
+            val entries = visible.mapBounded { toFileEntry(File(dir, it), parentWritable, parentRef) }
+            withChildCounts(dir, entries, showHidden)
+        }
+    }
+
+    /**
+     * Fills in folder item counts. The index answers for every subfolder whose listing it still has;
+     * the rest are read live only when there are few of them, so opening a folder never costs a
+     * directory read per subfolder.
+     */
+    private suspend fun withChildCounts(dir: File, entries: List<FileEntry>, showHidden: Boolean): List<FileEntry> {
+        if (entries.none { it.isDirectory }) return entries
+        val indexed = indexedSubfolders(dir, showHidden)
+        val counts = HashMap<String, Int>()
+        val unknown = ArrayList<String>()
+        for (entry in entries) {
+            if (!entry.isDirectory) continue
+            val path = entry.reference.id
+            val row = indexed[path]
+            if (row != null && FileIndexEntity.isListingCurrent(row.syncedMtimeMs, entry.lastModifiedEpochMs)) {
+                counts[path] = row.childCount
             } else {
-                coroutineScope {
-                    visible.chunked(LISTING_CHUNK)
-                        .map { chunk -> async { chunk.map { toFileEntry(it, parentWritable, parentRef) } } }
-                        .awaitAll()
-                        .flatten()
-                }
+                unknown += path
             }
+        }
+        if (unknown.size <= LIVE_COUNT_LIMIT) {
+            unknown.mapBounded { it to countChildren(File(it), showHidden) }
+                .forEach { (path, count) -> if (count != null) counts[path] = count }
+        }
+        return entries.map { entry -> counts[entry.reference.id]?.let { entry.copy(childCount = it) } ?: entry }
+    }
+
+    private suspend fun indexedSubfolders(dir: File, showHidden: Boolean): Map<String, IndexedSubfolder> {
+        val dao = index ?: return emptyMap()
+        // Everything below a hidden folder is indexed as hidden, so there the index can't count what a listing shows.
+        if (!showHidden && dir.absolutePath.split(File.separatorChar).any { it.startsWith('.') }) return emptyMap()
+        return runCatching { dao.subfolders(dir.absolutePath, showHidden) }
+            .getOrDefault(emptyList())
+            .associateBy { it.path }
+    }
+
+    private fun countChildren(dir: File, showHidden: Boolean): Int? =
+        runCatching { dir.list()?.count { showHidden || !it.startsWith('.') } }.getOrNull()
+
+    /** Maps on a few IO threads when the list is long enough to benefit, stopping promptly on cancellation. */
+    private suspend fun <T, R> List<T>.mapBounded(transform: (T) -> R): List<R> {
+        if (size < PARALLEL_LISTING_THRESHOLD) return map(transform)
+        val chunkSize = (size + LISTING_PARALLELISM - 1) / LISTING_PARALLELISM
+        return coroutineScope {
+            chunked(chunkSize)
+                .map { chunk -> async(listingDispatcher) { chunk.map { ensureActive(); transform(it) } } }
+                .awaitAll()
+                .flatten()
         }
     }
 
@@ -406,33 +454,33 @@ class LocalStorageProvider @Inject constructor(
         Files.deleteIfExists(path)
     }
 
-    private fun toFileEntry(
-        file: File,
-        parentWritable: Boolean? = null,
-        parentRef: StorageReference? = null,
-    ): FileEntry {
-        val attrs = runCatching { Files.readAttributes(file.toPath(), BasicFileAttributes::class.java) }.getOrNull()
-        val isDir = attrs?.isDirectory ?: file.isDirectory
+    /** A single item, with its live child count when it is a folder. */
+    private fun toFileEntry(file: File): FileEntry {
+        val writable = file.canWrite() || (file.parentFile?.canWrite() == true)
+        val entry = toFileEntry(file, writable, file.parentFile?.let(::referenceFor))
+        return if (entry.isDirectory) entry.copy(childCount = runCatching { file.list()?.size }.getOrNull()) else entry
+    }
+
+    private fun toFileEntry(file: File, writable: Boolean, parentRef: StorageReference?): FileEntry {
+        val attrs = file.readAttributesOrNull()
+        val isDir = attrs?.isDirectory == true
         val ext = FileFormatters.extractExtension(file.name, isDir)
         val mime = if (isDir) {
             null
         } else {
             runCatching { MimeTypeMap.getSingleton()?.getMimeTypeFromExtension(ext) }.getOrNull()
         }
-        val childCount = if (isDir) runCatching { file.list()?.size }.getOrNull() else null
-        val writable = parentWritable ?: (file.canWrite() || (file.parentFile?.canWrite() == true))
         return FileEntry(
             reference = referenceFor(file),
             name = file.name.ifBlank { file.path },
-            parentReference = parentRef ?: file.parentFile?.let(::referenceFor),
+            parentReference = parentRef,
             isDirectory = isDir,
-            sizeBytes = if (isDir) 0L else (attrs?.size() ?: file.length()).coerceAtLeast(0L),
-            lastModifiedEpochMs = attrs?.lastModifiedTime()?.toMillis() ?: file.lastModified(),
+            sizeBytes = if (isDir) 0L else (attrs?.size() ?: 0L).coerceAtLeast(0L),
+            lastModifiedEpochMs = attrs?.modifiedMs ?: 0L,
             mimeType = mime,
             extension = ext,
             category = FileFormatters.classifyCategory(isDir, ext, mime),
             isHidden = file.name.startsWith('.'),
-            childCount = childCount,
             capabilities = if (writable) FileCapabilities.FULL_LOCAL else FileCapabilities.READ_ONLY,
         )
     }
@@ -456,7 +504,9 @@ class LocalStorageProvider @Inject constructor(
 
     companion object {
         const val PROVIDER_ID = "local"
-        private const val PARALLEL_LISTING_THRESHOLD = 16
-        private const val LISTING_CHUNK = 12
+        private const val PARALLEL_LISTING_THRESHOLD = 256
+        private const val LISTING_PARALLELISM = 4
+        private const val LIVE_COUNT_LIMIT = 128
+        private val listingDispatcher = Dispatchers.IO.limitedParallelism(LISTING_PARALLELISM)
     }
 }

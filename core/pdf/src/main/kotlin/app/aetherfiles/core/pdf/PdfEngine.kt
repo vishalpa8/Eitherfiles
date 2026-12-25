@@ -3,6 +3,9 @@ package app.aetherfiles.core.pdf
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
+import app.aetherfiles.core.model.AtomicFileWriter
 import app.aetherfiles.core.model.FileFormatters
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
@@ -16,12 +19,15 @@ import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -47,12 +53,47 @@ class PdfEngine @Inject constructor(
         }
     }
 
+    private val inspections = object : LinkedHashMap<String, CachedInspection>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedInspection>): Boolean =
+            size > MAX_CACHED_INSPECTIONS
+    }
+    private val viewCopies = LinkedHashMap<String, ViewCopy>(8, 0.75f, true)
+    private val viewCacheSwept = AtomicBoolean(false)
+    private val viewCacheDir: File get() = File(context.cacheDir, VIEW_CACHE_DIR)
+
     private fun tempMem(): MemoryUsageSetting =
         MemoryUsageSetting.setupTempFileOnly().apply { tempDir = context.cacheDir }
 
+    /**
+     * Reports encryption and page count. Unencrypted files are answered from the trailer and
+     * PdfRenderer without a PdfBox parse; results are cached by path, modification time and size.
+     */
     suspend fun inspect(file: File): PdfInspection = withContext(Dispatchers.IO) {
+        val stamp = FileStamp.of(file)
+        synchronized(inspections) { inspections[file.absolutePath] }
+            ?.takeIf { it.stamp == stamp }
+            ?.let { return@withContext it.inspection }
+        val result = when (PdfTrailerInspector.isEncrypted(file)) {
+            false -> rendererPageCount(file)?.let { pages ->
+                PdfInspection(file = file, isEncrypted = false, requiresPassword = false, pageCount = pages)
+            }
+            else -> null
+        } ?: inspectWithPdfBox(file)
+        synchronized(inspections) { inspections[file.absolutePath] = CachedInspection(stamp, result) }
+        result
+    }
+
+    private fun rendererPageCount(file: File): Int? = try {
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            PdfRenderer(pfd).use { it.pageCount }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun inspectWithPdfBox(file: File): PdfInspection {
         ensureInit()
-        try {
+        return try {
             PDDocument.load(file, "", tempMem()).use { doc ->
                 PdfInspection(
                     file = file,
@@ -71,6 +112,10 @@ class PdfEngine @Inject constructor(
         } catch (e: Exception) {
             throw PdfException("Couldn't read PDF: ${e.message ?: "corrupted file"}", e)
         }
+    }
+
+    private fun forgetInspection(file: File) {
+        synchronized(inspections) { inspections.remove(file.absolutePath) }
     }
 
     /**
@@ -103,7 +148,7 @@ class PdfEngine @Inject constructor(
         } catch (_: InvalidPasswordException) {
             throw PdfException.AlreadyLocked()
         } catch (e: Exception) {
-            throw PdfException("Couldn't lock PDF: ${e.message ?: "error"}", e)
+            throw failure(e, "Couldn't lock PDF")
         }
     }
 
@@ -130,7 +175,7 @@ class PdfEngine @Inject constructor(
         } catch (_: InvalidPasswordException) {
             throw PdfException.WrongPassword()
         } catch (e: Exception) {
-            throw PdfException("Couldn't unlock PDF: ${e.message ?: "error"}", e)
+            throw failure(e, "Couldn't unlock PDF")
         }
     }
 
@@ -145,30 +190,68 @@ class PdfEngine @Inject constructor(
         } catch (_: InvalidPasswordException) {
             throw PdfException.WrongPassword()
         } catch (e: Exception) {
-            throw PdfException("Couldn't open PDF: ${e.message ?: "error"}", e)
+            throw failure(e, "Couldn't open PDF")
         }
     }
+
+    /**
+     * Returns a decrypted copy of [source] for display, reusing the one made earlier in this process
+     * while [source] is unchanged and the same password is given. Copies live in `cacheDir/pdf_view`
+     * and are owned by the engine: callers must not delete them.
+     */
+    suspend fun decryptedViewCopy(source: File, password: String): File = withContext(Dispatchers.IO) {
+        if (viewCacheSwept.compareAndSet(false, true)) sweepViewCache()
+        val stamp = FileStamp.of(source)
+        val digest = passwordDigest(password)
+        synchronized(viewCopies) { viewCopies[source.absolutePath] }
+            ?.takeIf { it.stamp == stamp && MessageDigest.isEqual(it.passwordDigest, digest) && it.file.isFile }
+            ?.let { return@withContext it.file }
+
+        val target = File(viewCacheDir.apply { mkdirs() }, "view_${System.nanoTime()}.pdf")
+        decryptToTempFile(source, password, target)
+        val evicted = synchronized(viewCopies) {
+            val replaced = viewCopies.put(source.absolutePath, ViewCopy(target, stamp, digest))
+            val overflow = viewCopies.keys.take((viewCopies.size - MAX_VIEW_COPIES).coerceAtLeast(0))
+            listOfNotNull(replaced?.file) + overflow.mapNotNull { viewCopies.remove(it)?.file }
+        }
+        evicted.forEach { it.delete() }
+        target
+    }
+
+    /** Deletes decrypted view copies left behind by earlier processes. Call once at app start, off the main thread. */
+    fun clearViewCache() {
+        viewCacheSwept.set(true)
+        sweepViewCache()
+    }
+
+    private fun sweepViewCache() {
+        val keep = synchronized(viewCopies) { viewCopies.values.mapTo(HashSet()) { it.file.name } }
+        viewCacheDir.listFiles()?.forEach { if (it.name !in keep) it.deleteRecursively() }
+    }
+
+    private fun passwordDigest(password: String): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(password.toByteArray(Charsets.UTF_8))
 
     suspend fun mergePdfs(sources: List<File>, destination: File): File = withContext(Dispatchers.IO) {
         ensureInit()
         if (sources.size < 2) throw PdfException("Select at least 2 PDF files to merge.")
-        val part = partFileFor(destination)
         try {
-            val merger = PDFMergerUtility().apply {
-                destinationFileName = part.absolutePath
-            }
-            sources.forEach { file ->
-                currentCoroutineContext().ensureActive()
-                merger.addSource(file)
-            }
-            merger.mergeDocuments(tempMem())
-            commitPart(part, destination)
+            AtomicFileWriter.write(destination) { part ->
+                val merger = PDFMergerUtility().apply {
+                    destinationFileName = part.absolutePath
+                }
+                sources.forEach { file ->
+                    currentCoroutineContext().ensureActive()
+                    merger.addSource(file)
+                }
+                merger.mergeDocuments(tempMem())
+            }.also(::forgetInspection)
         } catch (e: InvalidPasswordException) {
-            part.delete()
             throw PdfException("One of the selected PDFs is password-protected. Unlock it first.", e)
-        } catch (t: Throwable) {
-            part.delete()
-            throw if (t is PdfException) t else PdfException("Couldn't merge PDFs: ${t.message ?: "error"}", t)
+        } catch (e: PdfException) {
+            throw e
+        } catch (e: Exception) {
+            throw failure(e, "Couldn't merge PDFs")
         }
     }
 
@@ -195,7 +278,7 @@ class PdfEngine @Inject constructor(
         } catch (_: InvalidPasswordException) {
             throw if (password.isEmpty()) PdfException.PasswordRequired() else PdfException.WrongPassword()
         } catch (e: Exception) {
-            throw PdfException("Couldn't extract pages: ${e.message ?: "error"}", e)
+            throw failure(e, "Couldn't extract pages")
         }
     }
 
@@ -226,7 +309,7 @@ class PdfEngine @Inject constructor(
         } catch (_: InvalidPasswordException) {
             throw if (password.isEmpty()) PdfException.PasswordRequired() else PdfException.WrongPassword()
         } catch (e: Exception) {
-            throw PdfException("Couldn't rotate pages: ${e.message ?: "error"}", e)
+            throw failure(e, "Couldn't rotate pages")
         }
     }
 
@@ -258,7 +341,7 @@ class PdfEngine @Inject constructor(
         } catch (_: InvalidPasswordException) {
             throw if (password.isEmpty()) PdfException.PasswordRequired() else PdfException.WrongPassword()
         } catch (e: Exception) {
-            throw PdfException("Couldn't reorder pages: ${e.message ?: "error"}", e)
+            throw failure(e, "Couldn't reorder pages")
         }
     }
 
@@ -309,53 +392,30 @@ class PdfEngine @Inject constructor(
 
     private fun siblingCopyFile(source: File, tag: String): File {
         val parent = source.parentFile ?: throw IOException("Unknown folder for ${source.name}")
-        val existing = parent.list()?.toSet().orEmpty()
         val stem = source.name.removeSuffix(".pdf").removeSuffix(".PDF")
-        val desired = "$stem ($tag).pdf"
-        val unique = FileFormatters.generateUniqueName(desired, isDirectory = false, existingNames = existing)
-        return File(parent, unique)
+        return FileFormatters.uniqueSibling(parent, "$stem ($tag).pdf", isDirectory = false)
     }
 
-    private fun partFileFor(target: File): File {
-        target.parentFile?.mkdirs()
-        return File(target.parentFile, ".${target.name}.${System.nanoTime()}.aetherpart")
-    }
+    private fun saveAtomically(doc: PDDocument, target: File): File =
+        AtomicFileWriter.write(target) { part -> doc.save(part) }.also(::forgetInspection)
 
-    private fun saveAtomically(doc: PDDocument, target: File): File {
-        val part = partFileFor(target)
-        return try {
-            doc.save(part)
-            commitPart(part, target)
-        } catch (t: Throwable) {
-            part.delete()
-            throw t
+    private fun failure(e: Exception, action: String): Exception =
+        if (e is CancellationException) e else PdfException("$action: ${e.message ?: "error"}", e)
+
+    private data class FileStamp(val lastModified: Long, val length: Long) {
+        companion object {
+            fun of(file: File) = FileStamp(file.lastModified(), file.length())
         }
     }
 
-    private fun commitPart(part: File, target: File): File {
-        if (target.exists() && !part.renameTo(target)) {
-            val backup = File(target.parentFile, ".${target.name}.bak")
-            if (backup.exists()) backup.delete()
-            if (!target.renameTo(backup)) {
-                part.delete()
-                throw IOException("Couldn't replace ${target.name}.")
-            }
-            if (!part.renameTo(target)) {
-                backup.renameTo(target)
-                part.delete()
-                throw IOException("Couldn't finalize ${target.name}.")
-            }
-            backup.delete()
-        } else if (!target.exists()) {
-            if (!part.renameTo(target)) {
-                part.delete()
-                throw IOException("Couldn't write ${target.name}.")
-            }
-        }
-        return target
-    }
+    private class CachedInspection(val stamp: FileStamp, val inspection: PdfInspection)
+
+    private class ViewCopy(val file: File, val stamp: FileStamp, val passwordDigest: ByteArray)
 
     companion object {
         private const val MAX_IMAGE_DIM = 2480
+        private const val MAX_CACHED_INSPECTIONS = 64
+        private const val MAX_VIEW_COPIES = 4
+        private const val VIEW_CACHE_DIR = "pdf_view"
     }
 }

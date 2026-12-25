@@ -1,5 +1,6 @@
 package app.aetherfiles.core.database.entity
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -11,10 +12,11 @@ import androidx.room.PrimaryKey
 @Entity(
     tableName = "file_index",
     indices = [
-        Index(value = ["parentPath"]),
-        Index(value = ["rootPath"]),
-        Index(value = ["sizeBytes"]),
-        Index(value = ["category"]),
+        Index(value = ["parentPath", "sizeBytes", "isHidden"]),
+        Index(value = ["rootPath", "isDirectory", "sizeBytes"]),
+        Index(value = ["rootPath", "isDirectory", "category", "sizeBytes"]),
+        Index(value = ["isDirectory", "sizeBytes", "isHidden"]),
+        Index(value = ["nameLower", "category", "isHidden", "modifiedEpochMs"]),
     ],
 )
 data class FileIndexEntity(
@@ -31,7 +33,31 @@ data class FileIndexEntity(
     val itemCount: Int,
     val modifiedEpochMs: Long,
     val generation: Long,
-)
+    /**
+     * Folders only: the folder's mtime when its children were last read into the index, or
+     * [UNSYNCED] when that read may have raced a change. While a folder's mtime still equals this,
+     * its direct children are exactly the indexed ones.
+     */
+    @ColumnInfo(defaultValue = "0") val syncedMtimeMs: Long = UNSYNCED,
+) {
+    companion object {
+        const val UNSYNCED = 0L
+
+        /** Covers the coarsest common timestamp granularity (FAT's 2 s) plus clock jitter. */
+        private const val SETTLE_MS = 3_000L
+
+        /**
+         * The [syncedMtimeMs] to record for a folder whose mtime was [mtimeMs] before it was listed
+         * at [listedAtMs]. A change right after a listing can keep the same coarse mtime, so a folder
+         * modified too recently is recorded as unsynced.
+         */
+        fun syncedMtime(mtimeMs: Long, listedAtMs: Long): Long =
+            if (listedAtMs - mtimeMs >= SETTLE_MS) mtimeMs else UNSYNCED
+
+        fun isListingCurrent(syncedMtimeMs: Long, mtimeMs: Long): Boolean =
+            syncedMtimeMs != UNSYNCED && syncedMtimeMs == mtimeMs
+    }
+}
 
 data class CategoryUsage(
     val category: String,
@@ -39,7 +65,13 @@ data class CategoryUsage(
     val fileCount: Int,
 )
 
-data class DirectChildCount(
-    val parentPath: String,
+data class IndexedFolder(
+    val path: String,
+    val syncedMtimeMs: Long,
+)
+
+data class IndexedSubfolder(
+    val path: String,
+    val syncedMtimeMs: Long,
     val childCount: Int,
 )

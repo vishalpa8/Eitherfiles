@@ -7,13 +7,18 @@ import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.RECYCLE_BIN_FOLDER_NAME
 import app.aetherfiles.core.storage.local.LocalRootDiscoverer
 import app.aetherfiles.core.storage.local.LocalStorageProvider
+import app.aetherfiles.core.storage.local.modifiedMs
+import app.aetherfiles.core.storage.local.readAttributesOrNull
 import app.aetherfiles.core.storage.permissions.PermissionCoordinator
 import android.util.Log
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,7 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
-import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -41,6 +46,7 @@ data class IndexState(
 /**
  * Keeps a metadata index of every local file. A full scan runs in the background when the index
  * is missing or stale; folders the user opens are re-synced shallowly so changes show up quickly.
+ * Both only write rows that differ from disk.
  */
 @Singleton
 class FileIndexer @Inject constructor(
@@ -55,28 +61,31 @@ class FileIndexer @Inject constructor(
             _state.update { it.copy(isIndexing = false) }
         },
     )
+
+    /** Scans and folder syncs both rewrite folder totals, so they never interleave. */
     private val mutex = Mutex()
     private val _state = MutableStateFlow(IndexState())
     val state: StateFlow<IndexState> = _state.asStateFlow()
 
+    private val restored: Deferred<Unit> = scope.async(start = CoroutineStart.LAZY) { restoreState() }
+    private val refreshes = RefreshQueue()
     private var fullScanJob: Job? = null
-    private var restored = false
-    private var scannedSinceStart = 0
 
     init {
         scope.launch {
             changeNotifier.changes.collect { change ->
                 change.directories
                     .filter { it.providerId == LocalStorageProvider.PROVIDER_ID }
-                    .forEach { refreshDirectory(it.id) }
+                    .forEach { refreshes.offer(it.id, force = true) }
             }
         }
+        scope.launch { syncRequestedFolders() }
     }
 
     /** Starts a background full scan if the index is empty or older than [maxAgeMs]. */
     fun ensureFresh(maxAgeMs: Long = DEFAULT_MAX_AGE_MS) {
         scope.launch {
-            restoreState()
+            restored.await()
             val current = _state.value
             val stale = !current.isReady ||
                 System.currentTimeMillis() - current.lastIndexedEpochMs > maxAgeMs
@@ -86,236 +95,338 @@ class FileIndexer @Inject constructor(
 
     fun rebuild() {
         scope.launch {
-            restoreState()
+            restored.await()
             startFullScan()
         }
     }
 
     /**
-     * Re-syncs one folder's direct children; new subfolders are scanned fully. During a full scan the
-     * request waits for it to finish rather than being dropped, so a delete made mid-scan still lands.
+     * Re-syncs one folder's direct children; new subfolders are scanned fully. Skipped when the
+     * folder's mtime shows nothing was added, removed or renamed since the index listed it. Requests
+     * are merged per folder, and during a full scan they wait for it rather than being dropped.
      */
     fun refreshDirectory(path: String) {
-        scope.launch {
-            restoreState()
-            if (!_state.value.isReady) return@launch
+        refreshes.offer(path, force = false)
+    }
+
+    /**
+     * Drops rows whose file is gone. A folder whose listing the index still has vouches for all of
+     * its rows with one stat; rows in folders that changed are checked one by one, and those folders
+     * are queued for a sync.
+     */
+    internal suspend fun withoutVanished(rows: List<FileIndexEntity>): List<FileIndexEntity> {
+        if (rows.isEmpty()) return rows
+        val parents = rows.mapTo(HashSet()) { it.parentPath }
+        val synced = HashMap<String, Long>(parents.size)
+        parents.chunked(SQL_CHUNK).forEach { chunk ->
+            dao.folders(chunk).forEach { synced[it.path] = it.syncedMtimeMs }
+        }
+        val current = parents.filterTo(HashSet()) { parent ->
+            val mtime = File(parent).readAttributesOrNull()?.modifiedMs
+            mtime != null && FileIndexEntity.isListingCurrent(synced[parent] ?: FileIndexEntity.UNSYNCED, mtime)
+        }
+        return rows.filter { row ->
+            row.parentPath in current ||
+                File(row.path).exists().also { exists -> if (!exists) refreshDirectory(row.parentPath) }
+        }
+    }
+
+    private suspend fun syncRequestedFolders() {
+        while (true) {
+            val batch = refreshes.awaitBatch(REFRESH_SETTLE_MS)
+            restored.await()
+            if (batch.isEmpty() || !_state.value.isReady) continue
             mutex.withLock {
-                runCatching { nearestIndexedFolder(File(path))?.let { syncDirectory(it) } }
+                batch.forEach { (path, force) ->
+                    runCatching { refresh(path, force) }.onFailure { Log.w(TAG, "Folder sync failed: $path", it) }
+                }
             }
         }
     }
 
     /** A restored item may recreate missing parents; sync from the closest folder the index knows. */
-    private suspend fun nearestIndexedFolder(start: File): File? {
-        var cursor: File? = start
-        while (cursor != null) {
-            if (dao.get(cursor.absolutePath)?.isDirectory == true) return cursor
-            cursor = cursor.parentFile
-        }
-        return null
+    private suspend fun refresh(path: String, force: Boolean) {
+        val chain = pathAndAncestors(path)
+        if (chain.isEmpty()) return
+        val folder = dao.deepestFolderAmong(chain) ?: return
+        val attrs = File(folder.path).readAttributesOrNull(followLinks = folder.parentPath.isEmpty())
+        val unchanged = attrs != null && attrs.isDirectory &&
+            FileIndexEntity.isListingCurrent(folder.syncedMtimeMs, attrs.modifiedMs)
+        if (!force && unchanged) return
+        syncDirectory(folder, attrs)
     }
 
     private suspend fun restoreState() {
-        if (restored) return
-        restored = true
         val count = runCatching { dao.count() }.getOrDefault(0)
-        val last = runCatching { dao.latestGeneration() ?: 0L }.getOrDefault(0L)
+        val last = runCatching { dao.lastFullScanEpochMs() ?: 0L }.getOrDefault(0L)
         _state.update { it.copy(isReady = count > 0, indexedCount = count, lastIndexedEpochMs = last) }
     }
 
+    @Synchronized
     private fun startFullScan() {
         if (fullScanJob?.isActive == true) return
         if (!permissionCoordinator.refresh().canBrowseLocalDirectly) return
-        fullScanJob = scope.launch {
-            mutex.withLock {
-                scannedSinceStart = 0
-                _state.update { it.copy(isIndexing = true, scannedCount = 0) }
-                try {
-                    val generation = System.currentTimeMillis()
-                    val roots = rootDiscoverer.discoverRoots().map { it.directory }.filter { it.canRead() }
-                    roots.forEach { root -> scanRoot(root, generation) }
-                    if (roots.isNotEmpty()) dao.deleteRootsNotIn(roots.map { it.absolutePath })
-                    val count = dao.count()
-                    _state.update {
-                        it.copy(isReady = count > 0, indexedCount = count, lastIndexedEpochMs = generation)
-                    }
-                } finally {
-                    _state.update { it.copy(isIndexing = false) }
-                }
+        fullScanJob = scope.launch { mutex.withLock { fullScan() } }
+    }
+
+    private suspend fun fullScan() {
+        _state.update { it.copy(isIndexing = true, scannedCount = 0) }
+        try {
+            val generation = System.currentTimeMillis()
+            val roots = rootDiscoverer.discoverRoots().map { it.directory }.filter { it.canRead() }
+            val walk = IndexWalk(generation, deep = true) { scanned -> _state.update { it.copy(scannedCount = scanned) } }
+            roots.forEach { root ->
+                val attrs = root.readAttributesOrNull()?.takeIf { it.isDirectory } ?: return@forEach
+                val path = root.absolutePath
+                walk.run(root, rootPath = path, parentPath = "", hidden = false, known = dao.get(path), attrs = attrs)
             }
+            if (roots.isNotEmpty()) dao.deleteRootsNotIn(roots.map { it.absolutePath })
+            val count = dao.count()
+            _state.update {
+                it.copy(isReady = count > 0, indexedCount = count, lastIndexedEpochMs = generation)
+            }
+        } finally {
+            _state.update { it.copy(isIndexing = false) }
         }
     }
 
-    private suspend fun scanRoot(root: File, generation: Long) {
-        val rootPath = root.absolutePath
-        val batch = ArrayList<FileIndexEntity>(BATCH_SIZE)
-        val rootTotals = scanTree(root, rootPath, parentHidden = false, generation = generation, batch = batch)
-        batch += row(root, rootPath, parentPath = "", hidden = false, size = rootTotals.first, items = rootTotals.second, generation = generation)
-        dao.upsertAll(batch)
-        batch.clear()
-        dao.deleteStaleForRoot(rootPath, generation)
+    private suspend fun syncDirectory(folder: FileIndexEntity, attrs: BasicFileAttributes?) {
+        if (attrs == null || !attrs.isDirectory) {
+            val removed = dao.deleteSubtree(folder.path)
+            addToAncestors(folder.parentPath, folder.rootPath, -folder.sizeBytes, -(folder.itemCount + 1))
+            publishChange(-removed)
+            return
+        }
+        val walk = IndexWalk(folder.generation, deep = false)
+        val row = walk.run(File(folder.path), folder.rootPath, folder.parentPath, folder.isHidden, folder, attrs)
+        addToAncestors(folder.parentPath, folder.rootPath, row.sizeBytes - folder.sizeBytes, row.itemCount - folder.itemCount)
+        if (walk.childrenChanged) publishChange(walk.added - walk.removed)
+    }
+
+    private suspend fun addToAncestors(startPath: String, rootPath: String, sizeDelta: Long, itemDelta: Int) {
+        if (sizeDelta == 0L && itemDelta == 0) return
+        val chain = folderChain(startPath, rootPath)
+        if (chain.isNotEmpty()) dao.addToTotals(chain, sizeDelta, itemDelta)
+    }
+
+    private fun publishChange(rowDelta: Int) {
+        _state.update {
+            it.copy(indexedCount = (it.indexedCount + rowDelta).coerceAtLeast(0), revision = it.revision + 1)
+        }
     }
 
     /**
-     * Iterative post-order walk of [dir]'s contents. Rows are flushed in batches; returns the
-     * recursive (bytes, items) totals of [dir]. The row for [dir] itself is left to the caller.
+     * Brings one folder's subtree in line with disk in an iterative post-order walk, with one stat
+     * per entry and writes only for rows that changed. A [deep] walk re-reads every folder below;
+     * a shallow one lists only the top folder and subfolders the index doesn't have yet, taking the
+     * totals of known subfolders from their rows.
      */
-    private suspend fun scanTree(
-        dir: File,
-        rootPath: String,
-        parentHidden: Boolean,
-        generation: Long,
-        batch: ArrayList<FileIndexEntity>,
-    ): Pair<Long, Int> {
-        class Frame(val dir: File, val hidden: Boolean, val children: Array<File>) {
+    private inner class IndexWalk(
+        private val generation: Long,
+        private val deep: Boolean,
+        private val onProgress: ((Int) -> Unit)? = null,
+    ) {
+        private val batch = ArrayList<FileIndexEntity>(BATCH_SIZE)
+        private var scanned = 0
+        var added = 0
+            private set
+        var removed = 0
+            private set
+        var childrenChanged = false
+            private set
+
+        private inner class Frame(
+            val dir: File,
+            val path: String,
+            val parentPath: String,
+            val hidden: Boolean,
+            val known: FileIndexEntity?,
+            val mtimeMs: Long,
+            val listedAtMs: Long,
+            /** Null when the folder couldn't be read; its indexed contents are then left alone. */
+            val names: List<String>?,
+            val knownChildren: Map<String, FileIndexEntity>,
+        ) {
             var index = 0
             var size = 0L
             var items = 0
+
+            fun add(child: FileIndexEntity) {
+                size += child.sizeBytes
+                items += if (child.isDirectory) child.itemCount + 1 else 1
+            }
         }
 
-        val stack = ArrayDeque<Frame>()
-        stack.addLast(Frame(dir, parentHidden, dir.listFiles() ?: emptyArray()))
-        var result = 0L to 0
-
-        while (stack.isNotEmpty()) {
-            val frame = stack.last()
-            if (frame.index < frame.children.size) {
-                val child = frame.children[frame.index++]
-                val hidden = frame.hidden || child.name.startsWith('.')
-                val isLink = runCatching { Files.isSymbolicLink(child.toPath()) }.getOrDefault(false)
-                if (child.name == RECYCLE_BIN_FOLDER_NAME) {
-                    // Binned items are not part of the user's storage view.
-                } else if (child.isDirectory && !isLink) {
-                    stack.addLast(Frame(child, hidden, child.listFiles() ?: emptyArray()))
-                } else if (!isLink) {
-                    val size = child.length().coerceAtLeast(0L)
-                    frame.size += size
-                    frame.items += 1
-                    batch += row(child, rootPath, frame.dir.absolutePath, hidden, size, 0, generation)
-                    countScanned()
-                }
-            } else {
-                stack.removeLast()
-                val parent = stack.lastOrNull()
-                if (parent == null) {
-                    result = frame.size to frame.items
-                } else {
-                    parent.size += frame.size
-                    parent.items += frame.items + 1
-                    batch += row(frame.dir, rootPath, parent.dir.absolutePath, frame.hidden, frame.size, frame.items, generation)
-                    countScanned()
-                }
-            }
-            if (batch.size >= BATCH_SIZE) {
+        /** Syncs [dir]'s subtree and returns [dir]'s up-to-date row, which is always written. */
+        suspend fun run(
+            dir: File,
+            rootPath: String,
+            parentPath: String,
+            hidden: Boolean,
+            known: FileIndexEntity?,
+            attrs: BasicFileAttributes,
+        ): FileIndexEntity {
+            val stack = ArrayDeque<Frame>()
+            stack.addLast(open(dir, parentPath, hidden, known, attrs.modifiedMs))
+            lateinit var result: FileIndexEntity
+            while (stack.isNotEmpty()) {
                 currentCoroutineContext().ensureActive()
-                dao.upsertAll(batch.toList())
-                batch.clear()
-            }
-        }
-        return result
-    }
-
-    private suspend fun syncDirectory(dir: File) {
-        val path = dir.absolutePath
-        val existing = dao.get(path)
-        if (existing == null || !existing.isDirectory) return
-        if (!dir.isDirectory) {
-            dao.deleteSubtree(path)
-            updateAncestorTotals(existing.parentPath, existing.rootPath)
-            _state.update { it.copy(indexedCount = dao.count(), revision = it.revision + 1) }
-            return
-        }
-
-        val indexed = dao.childrenBySize(path, includeHidden = true).associateBy { it.name }
-        val onDisk = (dir.listFiles() ?: emptyArray())
-            .filter { it.name != RECYCLE_BIN_FOLDER_NAME }
-            .associateBy { it.name }
-        var changed = false
-
-        indexed.values.filter { it.name !in onDisk }.forEach {
-            dao.deleteSubtree(it.path)
-            changed = true
-        }
-
-        val batch = ArrayList<FileIndexEntity>()
-        for ((name, file) in onDisk) {
-            val known = indexed[name]
-            val hidden = existing.isHidden || name.startsWith('.')
-            val isLink = runCatching { Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
-            if (isLink) continue
-            if (file.isDirectory) {
-                if (known == null || !known.isDirectory) {
-                    if (known != null) dao.deleteSubtree(known.path)
-                    val totals = scanTree(file, existing.rootPath, hidden, existing.generation, batch)
-                    batch += row(file, existing.rootPath, path, hidden, totals.first, totals.second, existing.generation)
-                    changed = true
+                val frame = stack.last()
+                val names = frame.names.orEmpty()
+                if (frame.index < names.size) {
+                    visit(frame, names[frame.index++], rootPath)?.let(stack::addLast)
+                } else {
+                    stack.removeLast()
+                    val row = finish(frame, rootPath, isTop = stack.isEmpty())
+                    val parent = stack.lastOrNull()
+                    if (parent != null) parent.add(row) else result = row
                 }
+                if (batch.size >= BATCH_SIZE) flush()
+            }
+            flush()
+            return result
+        }
+
+        private suspend fun open(
+            dir: File,
+            parentPath: String,
+            hidden: Boolean,
+            known: FileIndexEntity?,
+            mtimeMs: Long,
+        ): Frame {
+            val path = dir.absolutePath
+            val knownChildren = if (known == null) {
+                emptyMap()
             } else {
-                val size = file.length().coerceAtLeast(0L)
-                val modified = file.lastModified()
-                if (known == null || known.isDirectory || known.sizeBytes != size || known.modifiedEpochMs != modified) {
-                    if (known?.isDirectory == true) dao.deleteSubtree(known.path)
-                    batch += row(file, existing.rootPath, path, hidden, size, 0, existing.generation)
-                    changed = true
-                }
+                dao.childrenBySize(path, includeHidden = true).associateBy { it.name }
             }
+            val listedAtMs = System.currentTimeMillis()
+            val names = runCatching { dir.list() }.getOrNull()?.filter { it != RECYCLE_BIN_FOLDER_NAME }
+            if (names != null) {
+                val onDisk = names.toHashSet()
+                knownChildren.values.forEach { if (it.name !in onDisk) remove(it) }
+            }
+            return Frame(dir, path, parentPath, hidden, known, mtimeMs, listedAtMs, names, knownChildren)
         }
-        if (batch.isNotEmpty()) dao.upsertAll(batch)
-        if (changed) {
-            updateAncestorTotals(path, existing.rootPath)
-            _state.update { it.copy(indexedCount = dao.count(), revision = it.revision + 1) }
-        }
-    }
 
-    private suspend fun updateAncestorTotals(startPath: String, rootPath: String) {
-        var cursor: String? = startPath
-        while (cursor != null && cursor.isNotEmpty()) {
-            dao.updateTotals(cursor, dao.sumChildrenSize(cursor), dao.sumChildrenItems(cursor))
-            if (cursor == rootPath) break
-            cursor = File(cursor).parent
+        /** Indexes one child of [frame]; returns the frame to descend into when it is a folder to read. */
+        private suspend fun visit(frame: Frame, name: String, rootPath: String): Frame? {
+            val file = File(frame.dir, name)
+            val attrs = file.readAttributesOrNull(followLinks = false)
+            var known = frame.knownChildren[name]
+            if (attrs == null || attrs.isSymbolicLink) {
+                known?.let { remove(it) }
+                return null
+            }
+            if (known != null && known.isDirectory != attrs.isDirectory) {
+                remove(known)
+                known = null
+            }
+            val hidden = frame.hidden || name.startsWith('.')
+            if (attrs.isDirectory) {
+                if (deep || known == null) return open(file, frame.path, hidden, known, attrs.modifiedMs)
+                frame.add(known)
+                return null
+            }
+            val row = indexRow(
+                path = file.absolutePath,
+                name = name,
+                parentPath = frame.path,
+                rootPath = rootPath,
+                isDirectory = false,
+                hidden = hidden,
+                sizeBytes = attrs.size().coerceAtLeast(0L),
+                itemCount = 0,
+                modifiedMs = attrs.modifiedMs,
+                syncedMtimeMs = FileIndexEntity.UNSYNCED,
+            )
+            write(row, known, isTop = false)
+            frame.add(row)
+            return null
         }
-    }
 
-    private fun countScanned() {
-        scannedSinceStart++
-        if (scannedSinceStart % PROGRESS_STEP == 0) {
-            _state.update { it.copy(scannedCount = scannedSinceStart) }
+        private fun finish(frame: Frame, rootPath: String, isTop: Boolean): FileIndexEntity {
+            val unreadable = frame.names == null
+            if (unreadable && frame.known != null) return frame.known
+            val row = indexRow(
+                path = frame.path,
+                name = frame.dir.name.ifBlank { frame.path },
+                parentPath = frame.parentPath,
+                rootPath = rootPath,
+                isDirectory = true,
+                hidden = frame.hidden,
+                sizeBytes = frame.size,
+                itemCount = frame.items,
+                modifiedMs = frame.mtimeMs,
+                syncedMtimeMs = if (unreadable) {
+                    FileIndexEntity.UNSYNCED
+                } else {
+                    FileIndexEntity.syncedMtime(frame.mtimeMs, frame.listedAtMs)
+                },
+            )
+            write(row, frame.known, isTop)
+            return row
         }
-    }
 
-    private fun row(
-        file: File,
-        rootPath: String,
-        parentPath: String,
-        hidden: Boolean,
-        size: Long,
-        items: Int,
-        generation: Long,
-    ): FileIndexEntity {
-        val isDir = file.isDirectory
-        val name = file.name.ifBlank { file.absolutePath }
-        val ext = FileFormatters.extractExtension(name, isDir)
-        return FileIndexEntity(
-            path = file.absolutePath,
-            parentPath = parentPath,
-            rootPath = rootPath,
-            name = name,
-            nameLower = name.lowercase(),
-            extension = ext,
-            category = FileFormatters.classifyCategory(isDir, ext, null).name,
-            isDirectory = isDir,
-            isHidden = hidden,
-            sizeBytes = size,
-            itemCount = items,
-            modifiedEpochMs = file.lastModified(),
-            generation = generation,
-        )
+        private fun write(row: FileIndexEntity, known: FileIndexEntity?, isTop: Boolean) {
+            if (known == null) added++
+            if (isTop || known == null || row != known.copy(generation = row.generation)) {
+                batch += row
+                if (!isTop) childrenChanged = true
+            }
+            scanned++
+            if (onProgress != null && scanned % PROGRESS_STEP == 0) onProgress(scanned)
+        }
+
+        private suspend fun remove(row: FileIndexEntity) {
+            removed += dao.deleteSubtree(row.path)
+            childrenChanged = true
+        }
+
+        private suspend fun flush() {
+            if (batch.isEmpty()) return
+            dao.upsertAll(batch)
+            batch.clear()
+        }
+
+        private fun indexRow(
+            path: String,
+            name: String,
+            parentPath: String,
+            rootPath: String,
+            isDirectory: Boolean,
+            hidden: Boolean,
+            sizeBytes: Long,
+            itemCount: Int,
+            modifiedMs: Long,
+            syncedMtimeMs: Long,
+        ): FileIndexEntity {
+            val ext = FileFormatters.extractExtension(name, isDirectory)
+            return FileIndexEntity(
+                path = path,
+                parentPath = parentPath,
+                rootPath = rootPath,
+                name = name,
+                nameLower = name.lowercase(),
+                extension = ext,
+                category = FileFormatters.classifyCategory(isDirectory, ext, null).name,
+                isDirectory = isDirectory,
+                isHidden = hidden,
+                sizeBytes = sizeBytes,
+                itemCount = itemCount,
+                modifiedEpochMs = modifiedMs,
+                generation = generation,
+                syncedMtimeMs = syncedMtimeMs,
+            )
+        }
     }
 
     companion object {
         const val DEFAULT_MAX_AGE_MS = 6L * 60 * 60 * 1000
         private const val TAG = "FileIndexer"
-        private const val BATCH_SIZE = 500
+        private const val BATCH_SIZE = 2000
         private const val PROGRESS_STEP = 250
+        private const val REFRESH_SETTLE_MS = 150L
+        private const val SQL_CHUNK = 500
     }
 }

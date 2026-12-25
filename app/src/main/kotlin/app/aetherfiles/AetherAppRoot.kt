@@ -1,9 +1,11 @@
 package app.aetherfiles
 
-import app.aetherfiles.core.designsystem.components.AetherTextButton
+import app.aetherfiles.core.designsystem.components.AetherButton
+import app.aetherfiles.core.designsystem.components.AetherCancelButton
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -76,6 +78,8 @@ import app.aetherfiles.feature.storage.StorageAnalyzerScreen
 import app.aetherfiles.feature.transfers.RecycleBinScreen
 import app.aetherfiles.feature.transfers.RecycleProgressOverlay
 import app.aetherfiles.feature.transfers.TransfersScreen
+import app.aetherfiles.feature.transfers.nearby.NearbyEntry
+import app.aetherfiles.feature.transfers.nearby.NearbyScreen
 import app.aetherfiles.feature.viewer.ArchiveViewerScreen
 import app.aetherfiles.feature.viewer.ImageViewerScreen
 import app.aetherfiles.feature.viewer.PdfViewerScreen
@@ -94,6 +98,7 @@ private enum class AppRoute {
     STORAGE_ANALYZER,
     DUPLICATES,
     VIEWER,
+    NEARBY,
 }
 
 private val fullScreenRoutes = setOf(
@@ -102,7 +107,24 @@ private val fullScreenRoutes = setOf(
     AppRoute.STORAGE_ANALYZER,
     AppRoute.DUPLICATES,
     AppRoute.VIEWER,
+    AppRoute.NEARBY,
 )
+
+/** A page inside the safe area, centred and no wider than [AetherLayout.MaxContentWidth] unless [fullWidth]. */
+@Composable
+private fun PageFrame(fullWidth: Boolean, content: @Composable () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(AetherTheme.palette.canvas)
+            .safeDrawingPadding(),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Box(modifier = if (fullWidth) Modifier.fillMaxSize() else Modifier.widthIn(max = AetherLayout.MaxContentWidth).fillMaxSize()) {
+            content()
+        }
+    }
+}
 
 private enum class TopBarTab(
     val route: AppRoute,
@@ -132,6 +154,7 @@ fun AetherAppRoot(
     var pendingBrowseTarget by remember { mutableStateOf<StorageReference?>(null) }
     var browseRequestId by remember { mutableIntStateOf(0) }
     var viewedEntry by remember { mutableStateOf<FileEntry?>(null) }
+    var nearbyEntry by remember { mutableStateOf(NearbyEntry.VIEW) }
 
     fun navigateTo(route: AppRoute) {
         if (backStack.lastOrNull() == route) return
@@ -168,6 +191,11 @@ fun AetherAppRoot(
         navigateTo(AppRoute.BROWSE)
     }
 
+    val openNearby: (NearbyEntry) -> Unit = { entry ->
+        nearbyEntry = entry
+        navigateTo(AppRoute.NEARBY)
+    }
+
     val openFile: (FileEntry) -> Unit = { entry ->
         if (ViewerRouter.classify(entry) != ViewerKind.EXTERNAL) {
             navViewModel.recordRecentOpen(entry)
@@ -194,7 +222,6 @@ fun AetherAppRoot(
     if (showAccessPrompt) {
         AetherDialog(
             onDismissRequest = navViewModel::markAccessPrompted,
-            containerColor = palette.surfaceElevated,
             icon = { Icon(Icons.Outlined.FolderOpen, contentDescription = null, tint = palette.accent) },
             title = { Text("Allow access to your files", color = palette.inkPrimary) },
             text = {
@@ -205,7 +232,7 @@ fun AetherAppRoot(
                 )
             },
             confirmButton = {
-                AetherTextButton(
+                AetherButton(
                     onClick = {
                         navViewModel.markAccessPrompted()
                         val intent = navViewModel.buildAllFilesIntent()
@@ -215,13 +242,9 @@ fun AetherAppRoot(
                             mediaPermLauncher.launch(navViewModel.runtimeMediaPermissions())
                         }
                     },
-                ) { Text("Allow", color = palette.accent) }
+                ) { Text("Allow access") }
             },
-            dismissButton = {
-                AetherTextButton(onClick = navViewModel::markAccessPrompted) {
-                    Text("Not now", color = palette.inkSecondary)
-                }
-            },
+            dismissButton = { AetherCancelButton(onClick = navViewModel::markAccessPrompted, label = "Not now") },
         )
     }
 
@@ -377,89 +400,51 @@ fun AetherAppRoot(
                 }
             },
         ) {
-            when (currentRoute) {
-                AppRoute.SEARCH -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .safeDrawingPadding(),
-                    ) {
-                        SearchScreen(
+            when {
+                currentRoute in fullScreenRoutes -> PageFrame(fullWidth = currentRoute == AppRoute.VIEWER) {
+                    when (currentRoute) {
+                        AppRoute.SEARCH -> SearchScreen(
                             onBack = ::navigateBack,
                             onOpenDirectory = navigateToLocation,
                             onOpenFile = openFile,
                         )
-                    }
-                }
-                AppRoute.RECYCLE_BIN -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .safeDrawingPadding(),
-                    ) {
-                        RecycleBinScreen(
-                            onBack = ::navigateBack,
-                        )
-                    }
-                }
-                AppRoute.STORAGE_ANALYZER -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .safeDrawingPadding(),
-                    ) {
-                        StorageAnalyzerScreen(
+                        AppRoute.RECYCLE_BIN -> RecycleBinScreen(onBack = ::navigateBack)
+                        AppRoute.STORAGE_ANALYZER -> StorageAnalyzerScreen(
                             onBack = ::navigateBack,
                             onOpenFile = openFile,
                         )
-                    }
-                }
-                AppRoute.DUPLICATES -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .safeDrawingPadding(),
-                    ) {
-                        DuplicatesScreen(
+                        AppRoute.DUPLICATES -> DuplicatesScreen(
                             onBack = ::navigateBack,
                             onOpenFile = openFile,
                         )
-                    }
-                }
-                AppRoute.VIEWER -> {
-                    val entry = viewedEntry
-                    if (entry == null) {
-                        navigateBack()
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .safeDrawingPadding(),
-                        ) {
-                            when (ViewerRouter.classify(entry)) {
-                                ViewerKind.PDF -> PdfViewerScreen(
-                                    entry = entry,
-                                    onBack = ::navigateBack,
-                                )
-                                ViewerKind.ARCHIVE -> ArchiveViewerScreen(
-                                    entry = entry,
-                                    onBack = ::navigateBack,
-                                    onOpenExtractedFolder = navigateToLocation,
-                                )
-                                ViewerKind.TEXT -> TextViewerScreen(
-                                    entry = entry,
-                                    onBack = ::navigateBack,
-                                )
-                                ViewerKind.IMAGE -> ImageViewerScreen(
-                                    entry = entry,
-                                    onBack = ::navigateBack,
-                                )
-                                ViewerKind.EXTERNAL -> {
-                                    onOpenFileExternal(entry)
-                                    navigateBack()
+                        AppRoute.NEARBY -> NearbyScreen(
+                            entry = nearbyEntry,
+                            onEntryHandled = { nearbyEntry = NearbyEntry.VIEW },
+                            onBack = ::navigateBack,
+                            onPickFiles = { navigateTo(AppRoute.BROWSE) },
+                            onOpenFolder = navigateToLocation,
+                        )
+                        AppRoute.VIEWER -> {
+                            val entry = viewedEntry
+                            when {
+                                entry == null -> navigateBack()
+                                else -> when (ViewerRouter.classify(entry)) {
+                                    ViewerKind.PDF -> PdfViewerScreen(entry = entry, onBack = ::navigateBack)
+                                    ViewerKind.ARCHIVE -> ArchiveViewerScreen(
+                                        entry = entry,
+                                        onBack = ::navigateBack,
+                                        onOpenExtractedFolder = navigateToLocation,
+                                    )
+                                    ViewerKind.TEXT -> TextViewerScreen(entry = entry, onBack = ::navigateBack)
+                                    ViewerKind.IMAGE -> ImageViewerScreen(entry = entry, onBack = ::navigateBack)
+                                    ViewerKind.EXTERNAL -> {
+                                        onOpenFileExternal(entry)
+                                        navigateBack()
+                                    }
                                 }
                             }
                         }
+                        else -> Unit
                     }
                 }
                 else -> {
@@ -510,11 +495,7 @@ fun AetherAppRoot(
                             }
                         },
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .safeDrawingPadding(),
-                        ) {
+                        PageFrame(fullWidth = currentRoute == AppRoute.BROWSE && isWideScreen) {
                             when (currentRoute) {
                                 AppRoute.HOME -> HomeScreen(
                                     onOpenDrawer = openDrawer,
@@ -530,9 +511,14 @@ fun AetherAppRoot(
                                     onOpenDrawer = openDrawer,
                                     onOpenTransfers = { navigateTo(AppRoute.TRANSFERS) },
                                     onOpenFileExternal = openFile,
+                                    onSend = { entries ->
+                                        navViewModel.sendNearby(entries)
+                                        openNearby(NearbyEntry.VIEW)
+                                    },
                                 )
                                 AppRoute.TRANSFERS -> TransfersScreen(
                                     onOpenDrawer = openDrawer,
+                                    onOpenNearby = openNearby,
                                 )
                                 AppRoute.TOOLS -> ToolsAndSettingsScreen(
                                     appVersionName = appVersionName,
@@ -543,6 +529,7 @@ fun AetherAppRoot(
                                     onOpenDuplicates = { navigateTo(AppRoute.DUPLICATES) },
                                     onOpenLocation = navigateToLocation,
                                 )
+                                else -> Unit
                             }
                         }
                     }

@@ -1,0 +1,659 @@
+//! Nearvolt's transfer engine for Aether Files.
+//!
+//! Kotlin calls [call] with a command name and JSON arguments and gets JSON back,
+//! `{"error": "..."}` when the command failed. Connection events wait in one queue
+//! that Kotlin drains with [next_event]. Every event names the session it belongs
+//! to, so a closing session's last events can't be taken for the next one's.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use futures::FutureExt;
+use jni::objects::{JClass, JString};
+use jni::sys::jstring;
+use jni::JNIEnv;
+use nearvolt_core::protocol::{FileEntry, SKIP_VERSION};
+use nearvolt_core::transfer as core_kind;
+use nearvolt_core::util::AbortOnDrop;
+use nearvolt_core::{
+    connect as connect_peer, plan_batches, Approver, Command, Event, EventSender, FileSet,
+    Identity, Peer, Progress, ReceiveOptions, Receiver, Request, SendOptions, SourceOpener, Stats,
+    Summary, TcpLink, Ticket, WifiDirect, MAX_FILES_PER_BATCH,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, oneshot};
+
+/// The UI never needs progress more often than this.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+
+/// A dropped link is retried this long, then the connection ends with a message.
+const RECONNECT_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// Arriving batches up to this many files have their paths sent to the app.
+const MAX_LISTED_PATHS: usize = 2_000;
+
+struct Engine {
+    identity: Identity,
+    device_name: String,
+    runtime: Runtime,
+    receiving: Mutex<Option<Receiving>>,
+    sending: Mutex<Option<Sending>>,
+}
+
+/// Questions put to the user and not yet answered, by request id.
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<bool>>>>;
+
+struct Receiving {
+    receiver: Arc<Receiver>,
+    pending: Pending,
+    _task: AbortOnDrop<()>,
+}
+
+struct Sending {
+    commands: mpsc::UnboundedSender<Command>,
+    stats: Arc<Stats>,
+    _task: AbortOnDrop<()>,
+}
+
+static ENGINE: OnceLock<Engine> = OnceLock::new();
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+struct Queue {
+    tx: std_mpsc::Sender<String>,
+    rx: Mutex<std_mpsc::Receiver<String>>,
+}
+
+fn queue() -> &'static Queue {
+    static QUEUE: OnceLock<Queue> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (tx, rx) = std_mpsc::channel();
+        Queue {
+            tx,
+            rx: Mutex::new(rx),
+        }
+    })
+}
+
+fn engine() -> Result<&'static Engine> {
+    ENGINE.get().context("the engine has not started")
+}
+
+/// One event for the app. Only the fields that apply to `kind` are present.
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Out {
+    session: u64,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch: Option<u32>,
+    done_bytes: u64,
+    total_bytes: u64,
+    done_files: u64,
+    total_files: u64,
+    /// For `listing`: the arriving files' paths, so the app can index them; empty for huge batches.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    paths: Vec<String>,
+}
+
+impl Out {
+    fn new(session: u64, kind: &'static str) -> Self {
+        Self {
+            session,
+            kind,
+            ..Default::default()
+        }
+    }
+
+    fn batch(session: u64, kind: &'static str, batch: u32, files: u64, bytes: u64) -> Self {
+        Self {
+            batch: Some(batch),
+            total_files: files,
+            total_bytes: bytes,
+            ..Self::new(session, kind)
+        }
+    }
+
+    fn progress(mut self, p: Progress) -> Self {
+        self.done_bytes = p.done_bytes;
+        self.total_bytes = p.total_bytes;
+        self.done_files = p.done_files;
+        self.total_files = p.total_files;
+        self
+    }
+
+    fn send(self) {
+        if let Ok(text) = serde_json::to_string(&self) {
+            let _ = queue().tx.send(text);
+        }
+    }
+}
+
+fn failure_name(kind: core_kind::FailureKind) -> &'static str {
+    use core_kind::FailureKind as K;
+    match kind {
+        K::DiskFull => "diskFull",
+        K::CannotSaveFile => "cannotSaveFile",
+        K::CannotReadFile => "cannotReadFile",
+        K::FileDamaged => "fileDamaged",
+        K::Declined => "declined",
+        K::Busy => "busy",
+        K::OtherPhoneGone => "otherPhoneGone",
+        K::CannotReach => "cannotReach",
+        K::OldVersion => "oldVersion",
+        K::TooBig => "tooBig",
+        K::Cancelled => "cancelled",
+        K::Other => "other",
+    }
+}
+
+#[derive(Deserialize)]
+struct WifiArgs {
+    ssid: String,
+    passphrase: String,
+    frequency: u16,
+}
+
+fn arg<T: for<'de> Deserialize<'de>>(args: &Value, name: &str) -> Result<T> {
+    serde_json::from_value(args.get(name).cloned().unwrap_or(Value::Null))
+        .with_context(|| format!("bad argument {name}"))
+}
+
+fn dispatch(method: &str, args: &Value) -> Result<Value> {
+    match method {
+        "start" => start(arg(args, "dataDir")?, arg(args, "name")?),
+        "readTicket" => read_ticket(&arg::<String>(args, "ticket")?),
+        "receive" => receive(arg(args, "destDir")?, arg(args, "journalDir")?),
+        "receiveTickets" => receive_tickets(arg(args, "wifi")?),
+        "answer" => Ok(json!({ "delivered": answer(arg(args, "request")?, arg(args, "accept")?) })),
+        "disconnectReceiving" => with_receiver(|r| r.receiver.disconnect()),
+        "stopReceiving" => stop_receiving(),
+        "connect" => connect(&arg::<String>(args, "ticket")?, arg(args, "directAddress")?),
+        "queue" => queue_paths(arg(args, "paths")?),
+        "disconnect" => with_sender(|s| s.commands.send(Command::Disconnect).is_ok()),
+        "cancelBatch" => cancel_batch(arg(args, "batch")?, arg(args, "sending")?),
+        "skipFile" => skip_file(
+            arg(args, "batch")?,
+            arg(args, "file")?,
+            arg(args, "sending")?,
+        ),
+        _ => bail!("unknown command {method}"),
+    }
+}
+
+/// Loads or creates this device's identity in `data_dir`. Safe to call again.
+fn start(data_dir: String, name: String) -> Result<Value> {
+    if ENGINE.get().is_none() {
+        let identity = Identity::load_or_create(&Path::new(&data_dir).join("identity.bin"))?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("nearby")
+            .build()?;
+        let _ = ENGINE.set(Engine {
+            identity,
+            device_name: name,
+            runtime,
+            receiving: Mutex::new(None),
+            sending: Mutex::new(None),
+        });
+    }
+    Ok(json!({}))
+}
+
+fn read_ticket(text: &str) -> Result<Value> {
+    let ticket = Ticket::decode(text.trim())?;
+    Ok(json!({
+        "name": ticket.name,
+        "hasSecret": ticket.secret.is_some(),
+        "wifi": ticket.wifi.map(|w| json!({ "ssid": w.ssid, "passphrase": w.passphrase, "frequency": w.frequency })),
+    }))
+}
+
+/// Opens Receive: waits for one device to connect, then receives its batches until
+/// either side disconnects.
+fn receive(dest_dir: String, journal_dir: String) -> Result<Value> {
+    let engine = engine()?;
+    let _context = engine.runtime.enter();
+    let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+    let options = ReceiveOptions {
+        dir: dest_dir.into(),
+        journal_dir: Some(journal_dir.into()),
+        device_name: engine.device_name.clone(),
+        allow_code_pairing: true,
+    };
+    let receiver = Arc::new(Receiver::bind(
+        &engine.identity,
+        SocketAddr::from(([0, 0, 0, 0], 0)),
+        options,
+    )?);
+    let pending: Pending = Arc::default();
+    let approve: Approver = {
+        let pending = pending.clone();
+        Arc::new(move |request: Request| {
+            let (tx, rx) = oneshot::channel();
+            let id = request.id;
+            pending.lock().unwrap().insert(id, tx);
+            Out {
+                text: Some(request.sender_name),
+                code: request.code,
+                request: Some(id),
+                ..Out::new(session, "request")
+            }
+            .send();
+            let pending = pending.clone();
+            async move {
+                let answer = rx.await.unwrap_or(false);
+                pending.lock().unwrap().remove(&id);
+                answer
+            }
+            .boxed()
+        })
+    };
+    let running = receiver.clone();
+    let task = engine.runtime.spawn(drive(
+        session,
+        Arc::default(),
+        move |stats, events| async move { running.run(approve, stats, Some(events)).await },
+    ));
+    let previous = engine.receiving.lock().unwrap().replace(Receiving {
+        receiver,
+        pending,
+        _task: AbortOnDrop(task),
+    });
+    drop(previous);
+    Ok(json!({ "session": session }))
+}
+
+/// Tickets for the open Receive. Asked again once a Wi-Fi Direct group is up, so
+/// the tickets carry its details.
+fn receive_tickets(wifi: Option<WifiArgs>) -> Result<Value> {
+    let receiving = engine()?.receiving.lock().unwrap();
+    let receiver = &receiving.as_ref().context("Receive is not open")?.receiver;
+    let wifi = wifi.map(|w| WifiDirect {
+        ssid: w.ssid,
+        passphrase: w.passphrase,
+        frequency: w.frequency,
+    });
+    Ok(json!({
+        "ticket": Ticket { wifi: wifi.clone(), ..receiver.ticket() }.encode(),
+        "tapTicket": Ticket { wifi, ..receiver.tap_ticket() }.encode(),
+        "port": receiver.local_addr().port(),
+    }))
+}
+
+fn answer(request: u64, accept: bool) -> bool {
+    let Ok(engine) = engine() else { return false };
+    let receiving = engine.receiving.lock().unwrap();
+    let Some(receiving) = receiving.as_ref() else {
+        return false;
+    };
+    let answer = receiving.pending.lock().unwrap().remove(&request);
+    answer.is_some_and(|answer| answer.send(accept).is_ok())
+}
+
+fn with_receiver(action: impl FnOnce(&Receiving)) -> Result<Value> {
+    if let Some(receiving) = engine()?.receiving.lock().unwrap().as_ref() {
+        action(receiving);
+    }
+    Ok(json!({}))
+}
+
+fn with_sender(action: impl FnOnce(&Sending) -> bool) -> Result<Value> {
+    let done = engine()?
+        .sending
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(action);
+    Ok(json!({ "done": done }))
+}
+
+/// Closes Receive. A connected sender is told goodbye first; dropping everything at
+/// once would look like a broken link and leave it reconnecting for minutes.
+fn stop_receiving() -> Result<Value> {
+    let engine = engine()?;
+    if let Some(receiving) = engine.receiving.lock().unwrap().take() {
+        receiving.receiver.disconnect();
+        engine.runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            drop(receiving);
+        });
+    }
+    Ok(json!({}))
+}
+
+/// Connects to the receiver in `ticket` and keeps the connection, reconnecting when
+/// the link drops, until `disconnect`. With `direct_address`, the receiver's address
+/// in a Wi-Fi Direct group this device joined is tried first.
+fn connect(ticket: &str, direct_address: Option<String>) -> Result<Value> {
+    let engine = engine()?;
+    let ticket = Ticket::decode(ticket.trim())?;
+    let mut peer = Peer::from_ticket(&ticket);
+    if let Some(ip) = direct_address {
+        let ip: IpAddr = ip.parse().context("the Wi-Fi Direct address isn't valid")?;
+        let port = ticket
+            .addrs
+            .first()
+            .context("the code has no addresses")?
+            .port();
+        peer.link = TcpLink::preferring(SocketAddr::new(ip, port), ticket.addrs.clone());
+    }
+    let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+    let options = SendOptions {
+        device_name: engine.device_name.clone(),
+        reconnect_for: RECONNECT_FOR,
+        ..Default::default()
+    };
+    let (commands, queue) = mpsc::unbounded_channel();
+    let stats: Arc<Stats> = Arc::default();
+    let task = engine.runtime.spawn(drive(
+        session,
+        stats.clone(),
+        move |stats, events| async move {
+            connect_peer(
+                &engine.identity,
+                &peer,
+                &options,
+                queue,
+                stats,
+                Some(events),
+            )
+            .await
+        },
+    ));
+    let previous = engine.sending.lock().unwrap().replace(Sending {
+        commands,
+        stats,
+        _task: AbortOnDrop(task),
+    });
+    drop(previous);
+    Ok(json!({ "session": session }))
+}
+
+/// Opens queued files by their place in the selection, only when the engine reaches
+/// each one, so huge selections never run into the open-file limit.
+struct PathOpener(Vec<PathBuf>);
+
+impl SourceOpener for PathOpener {
+    fn open(&self, index: u32) -> std::io::Result<File> {
+        File::open(&self.0[index as usize])
+    }
+}
+
+/// Queues files and folders on the open connection. Folders keep their name as the
+/// top folder on the other side. Returns the batches the selection was cut into,
+/// and how many items couldn't be read.
+fn queue_paths(paths: Vec<String>) -> Result<Value> {
+    let (files, sources, skipped) = walk(&paths);
+    if files.is_empty() {
+        bail!("there are no files to send");
+    }
+    let mut start = 0;
+    let batches: Vec<Value> = plan_batches(&files, MAX_FILES_PER_BATCH)
+        .into_iter()
+        .map(|count| {
+            let bytes: u64 = files[start..start + count].iter().map(|f| f.size).sum();
+            start += count;
+            json!({ "files": count, "bytes": bytes })
+        })
+        .collect();
+    let set = FileSet::Opened {
+        files,
+        opener: Arc::new(PathOpener(sources)),
+    };
+    let sending = engine()?.sending.lock().unwrap();
+    let sending = sending.as_ref().context("not connected")?;
+    sending
+        .commands
+        .send(Command::Send(set))
+        .ok()
+        .context("the connection has ended")?;
+    Ok(json!({ "batches": batches, "skipped": skipped }))
+}
+
+/// Every file under `paths`, depth first and in name order, without following links.
+fn walk(paths: &[String]) -> (Vec<FileEntry>, Vec<PathBuf>, u64) {
+    let mut files = Vec::new();
+    let mut sources = Vec::new();
+    let mut skipped = 0;
+    for path in paths {
+        let path = PathBuf::from(path);
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            skipped += 1;
+            continue;
+        };
+        let mut stack = vec![(path, name)];
+        while let Some((path, rel)) = stack.pop() {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                skipped += 1;
+                continue;
+            };
+            if meta.is_file() {
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                files.push(FileEntry {
+                    path: rel,
+                    size: meta.len(),
+                    modified: modified.map(|d| d.as_millis() as u64),
+                });
+                sources.push(path);
+            } else if meta.is_dir() {
+                let Ok(entries) = fs::read_dir(&path) else {
+                    skipped += 1;
+                    continue;
+                };
+                let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+                entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+                for entry in entries {
+                    stack.push((
+                        entry.path(),
+                        format!("{rel}/{}", entry.file_name().to_string_lossy()),
+                    ));
+                }
+            }
+        }
+    }
+    (files, sources, skipped)
+}
+
+fn cancel_batch(batch: u32, sending: bool) -> Result<Value> {
+    if sending {
+        return with_sender(|s| s.commands.send(Command::CancelBatch(batch)).is_ok());
+    }
+    let done = engine()?
+        .receiving
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|r| r.receiver.cancel_batch(batch))
+        .is_some();
+    Ok(json!({ "done": done }))
+}
+
+fn skip_file(batch: u32, file: u32, sending: bool) -> Result<Value> {
+    if sending {
+        return with_sender(|s| {
+            s.stats.peer_version() >= SKIP_VERSION
+                && s.commands.send(Command::SkipFile { batch, file }).is_ok()
+        });
+    }
+    let done = engine()?
+        .receiving
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|r| r.receiver.skip_file(batch, file));
+    Ok(json!({ "done": done }))
+}
+
+/// Runs a connection and queues its events, with progress throttled to
+/// `PROGRESS_INTERVAL` and a final `disconnected` or `failed`.
+async fn drive<W, F>(session: u64, stats: Arc<Stats>, work: W)
+where
+    W: FnOnce(Arc<Stats>, EventSender) -> F,
+    F: Future<Output = Result<Summary>>,
+{
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let work = work(stats.clone(), events_tx);
+    tokio::pin!(work);
+    let mut tick = tokio::time::interval(PROGRESS_INTERVAL);
+    let mut last = None;
+    let result = loop {
+        tokio::select! {
+            result = &mut work => break result,
+            Some(event) = events_rx.recv() => forward(session, event),
+            _ = tick.tick() => {
+                let progress = stats.snapshot();
+                if last != Some(progress) {
+                    last = Some(progress);
+                    Out::new(session, "progress").progress(progress).send();
+                }
+            }
+        }
+    };
+    while let Ok(event) = events_rx.try_recv() {
+        forward(session, event);
+    }
+    match result {
+        Ok(total) => Out {
+            done_files: total.files,
+            done_bytes: total.bytes,
+            ..Out::new(session, "disconnected")
+        }
+        .send(),
+        Err(e) => Out {
+            text: Some(format!("{e:#}")),
+            failure: Some(failure_name(core_kind::classify(&e))),
+            ..Out::new(session, "failed")
+        }
+        .send(),
+    }
+}
+
+fn forward(session: u64, event: Event) {
+    let out = match event {
+        Event::Connected { peer, route } => Out {
+            text: Some(peer),
+            route: Some(route).filter(|r| !r.is_empty()),
+            ..Out::new(session, "connected")
+        },
+        Event::Code { code } => Out {
+            code: Some(code),
+            ..Out::new(session, "code")
+        },
+        Event::Waiting => Out::new(session, "waiting"),
+        Event::Started {
+            batch,
+            files,
+            bytes,
+        }
+        | Event::Incoming {
+            batch,
+            files,
+            bytes,
+        } => Out::batch(session, "started", batch, files, bytes),
+        Event::Completed { batch, summary } => {
+            Out::batch(session, "completed", batch, summary.files, summary.bytes)
+        }
+        Event::BatchFailed {
+            batch,
+            reason,
+            kind,
+        } => Out {
+            text: Some(reason),
+            failure: Some(failure_name(kind)),
+            ..Out::batch(session, "batchFailed", batch, 0, 0)
+        },
+        Event::ConnectionLost { reason, kind } => Out {
+            text: Some(reason),
+            failure: Some(failure_name(kind)),
+            ..Out::new(session, "connectionLost")
+        },
+        Event::PeerLeft => Out::new(session, "peerLeft"),
+        Event::RequestWithdrawn { id } => Out {
+            request: Some(id),
+            ..Out::new(session, "requestWithdrawn")
+        },
+        Event::Listing { batch, files } => {
+            let bytes = files.iter().map(|(_, size)| size).sum();
+            let first = files
+                .first()
+                .map(|(path, _)| path.split('/').next().unwrap_or(path).to_owned());
+            let paths = if files.len() <= MAX_LISTED_PATHS {
+                files.iter().map(|(path, _)| path.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            Out {
+                text: first,
+                paths,
+                ..Out::batch(session, "listing", batch, files.len() as u64, bytes)
+            }
+        }
+        // Per-file rows and log lines aren't shown; batches and totals are.
+        Event::Files { .. } | Event::Note { .. } => return,
+    };
+    out.send();
+}
+
+fn to_jstring(env: &mut JNIEnv, text: &str) -> jstring {
+    env.new_string(text)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// `call(method, argsJson): String`, always a JSON object.
+#[no_mangle]
+pub extern "system" fn Java_app_aetherfiles_core_nearby_NearbyNative_call<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    method: JString<'local>,
+    args: JString<'local>,
+) -> jstring {
+    let method: String = env.get_string(&method).map(Into::into).unwrap_or_default();
+    let args: String = env.get_string(&args).map(Into::into).unwrap_or_default();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+        dispatch(&method, &args)
+    }));
+    let value = match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(e)) => json!({ "error": format!("{e:#}") }),
+        Err(_) => json!({ "error": format!("the engine stopped unexpectedly in {method}") }),
+    };
+    to_jstring(&mut env, &value.to_string())
+}
+
+/// `nextEvent(): String`: blocks until the next event and returns it as JSON.
+#[no_mangle]
+pub extern "system" fn Java_app_aetherfiles_core_nearby_NearbyNative_nextEvent<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let next = queue().rx.lock().map(|rx| rx.recv().ok()).ok().flatten();
+    match next {
+        Some(text) => to_jstring(&mut env, &text),
+        None => std::ptr::null_mut(),
+    }
+}

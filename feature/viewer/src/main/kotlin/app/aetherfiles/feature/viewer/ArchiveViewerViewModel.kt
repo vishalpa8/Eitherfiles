@@ -11,10 +11,13 @@ import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.storage.local.LocalStorageProvider
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import javax.inject.Inject
@@ -28,6 +31,10 @@ data class ArchiveViewerUiState(
     val needsPassword: Boolean = false,
     val passwordError: String? = null,
     val isLoading: Boolean = true,
+    val isListing: Boolean = false,
+    val listingBytesRead: Long = 0L,
+    val listingTotalBytes: Long = 0L,
+    val isTruncated: Boolean = false,
     val isExtracting: Boolean = false,
     val extractProgressText: String? = null,
     val extractedDestination: StorageReference? = null,
@@ -46,6 +53,7 @@ class ArchiveViewerViewModel @Inject constructor(
 
     private var archiveFile: File? = null
     private var currentPassword: String? = null
+    private var inspectJob: Job? = null
 
     fun load(file: File) {
         if (archiveFile?.absolutePath == file.absolutePath && _uiState.value.entries.isNotEmpty()) return
@@ -71,13 +79,7 @@ class ArchiveViewerViewModel @Inject constructor(
             return
         }
         val destDir = if (toSubfolder) {
-            val existing = parent.list()?.toSet().orEmpty()
-            val folderName = FileFormatters.generateUniqueName(
-                archiveEngine.defaultExtractFolderName(file.name),
-                isDirectory = true,
-                existingNames = existing,
-            )
-            File(parent, folderName)
+            FileFormatters.uniqueSibling(parent, archiveEngine.defaultExtractFolderName(file.name), isDirectory = true)
         } else {
             parent
         }
@@ -105,7 +107,7 @@ class ArchiveViewerViewModel @Inject constructor(
                         isExtracting = false,
                         extractProgressText = null,
                         extractedDestination = ref,
-                        message = "Extracted $count file(s) to ${destDir.name}.",
+                        message = "Extracted ${FileFormatters.count(count, "file")} to ${destDir.name}.",
                     )
                 }
             }.onFailure { err ->
@@ -134,23 +136,39 @@ class ArchiveViewerViewModel @Inject constructor(
 
     private fun inspectInternal(password: String?) {
         val file = archiveFile ?: return
-        viewModelScope.launch {
-            runCatching {
-                archiveEngine.inspect(file, password)
-            }.onSuccess { info ->
+        inspectJob?.cancel()
+        inspectJob = viewModelScope.launch {
+            _uiState.update { it.copy(isListing = true, listingBytesRead = 0L, listingTotalBytes = file.length()) }
+            try {
+                val info = archiveEngine.inspect(file, password, maxEntries = MAX_LISTED_ENTRIES) { partial ->
+                    if (!isActive) return@inspect
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            entries = partial.entries,
+                            listingBytesRead = partial.bytesRead,
+                            listingTotalBytes = partial.totalBytes,
+                        )
+                    }
+                }
                 _uiState.update {
                     it.copy(
                         isLoading = false,
+                        isListing = false,
                         format = info.format,
                         entries = info.entries,
                         totalUncompressedBytes = info.totalUncompressedBytes,
+                        isTruncated = info.isTruncated,
                         isEncrypted = info.isEncrypted,
                         needsPassword = false,
                         passwordError = null,
                         error = null,
                     )
                 }
-            }.onFailure { err ->
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: Exception) {
+                _uiState.update { it.copy(isListing = false) }
                 when (err) {
                     is ArchiveException.PasswordRequired -> _uiState.update {
                         it.copy(isLoading = false, isEncrypted = true, needsPassword = true, passwordError = null)
@@ -164,5 +182,9 @@ class ArchiveViewerViewModel @Inject constructor(
                 }
             }
         }
+    }
+
+    companion object {
+        const val MAX_LISTED_ENTRIES = 20_000
     }
 }

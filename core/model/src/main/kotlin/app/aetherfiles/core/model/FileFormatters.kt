@@ -1,16 +1,24 @@
 package app.aetherfiles.core.model
 
-import java.text.DecimalFormat
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.text.DecimalFormatSymbols
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import kotlin.math.log10
-import kotlin.math.pow
 
 object FileFormatters {
     private val sizeUnits = arrayOf("B", "KB", "MB", "GB", "TB")
-    private val sizeFormat = DecimalFormat("#,##0.#")
+    private val decimalSeparator: Char
+    private val groupingSeparator: Char
+
+    init {
+        val symbols = DecimalFormatSymbols.getInstance()
+        decimalSeparator = symbols.decimalSeparator
+        groupingSeparator = symbols.groupingSeparator
+    }
     private val dateTimeFormatter = DateTimeFormatter.ofPattern("MMM d, yyyy · HH:mm", Locale.getDefault())
     private val shortDateFormatter = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.getDefault())
 
@@ -27,11 +35,34 @@ object FileFormatters {
     fun formatBytes(bytes: Long): String {
         if (bytes < 0L) return "—"
         if (bytes < 1024L) return "$bytes B"
-        val digitGroups = (log10(bytes.toDouble()) / log10(1024.0)).toInt()
-            .coerceIn(0, sizeUnits.lastIndex)
-        val value = bytes / 1024.0.pow(digitGroups.toDouble())
-        return "${sizeFormat.format(value)} ${sizeUnits[digitGroups]}"
+        val unit = ((63 - java.lang.Long.numberOfLeadingZeros(bytes)) / 10).coerceAtMost(sizeUnits.lastIndex)
+        val shift = unit * 10
+        var whole = bytes ushr shift
+        var tenths = ((bytes - (whole shl shift)) * 10L + (1L shl (shift - 1))) ushr shift
+        if (tenths == 10L) {
+            whole++
+            tenths = 0L
+        }
+        return buildString(16) {
+            appendGrouped(whole)
+            if (tenths != 0L) append(decimalSeparator).append(tenths)
+            append(' ').append(sizeUnits[unit])
+        }
     }
+
+    private fun StringBuilder.appendGrouped(value: Long) {
+        val digits = value.toString()
+        val lead = digits.length % 3
+        digits.forEachIndexed { i, c ->
+            if (i > 0 && (i - lead) % 3 == 0) append(groupingSeparator)
+            append(c)
+        }
+    }
+
+    /** "1 item", "12 items": [noun] is singular and takes a plain "s" for any other count. */
+    fun count(count: Long, noun: String): String = if (count == 1L) "1 $noun" else "$count ${noun}s"
+
+    fun count(count: Int, noun: String): String = count(count.toLong(), noun)
 
     fun formatTimestamp(epochMs: Long, includeTime: Boolean = false): String {
         if (epochMs <= 0L) return "Unknown"
@@ -78,21 +109,29 @@ object FileFormatters {
     /**
      * Generates a collision-free name such as `report (1).pdf` or `Photos (2)`.
      */
-    fun generateUniqueName(baseName: String, isDirectory: Boolean, existingNames: Set<String>): String {
-        if (baseName !in existingNames) return baseName
-        val (stem, ext) = if (!isDirectory && baseName.contains('.') && baseName.lastIndexOf('.') > 0) {
-            val idx = baseName.lastIndexOf('.')
-            baseName.substring(0, idx) to baseName.substring(idx)
-        } else {
-            baseName to ""
-        }
+    fun generateUniqueName(baseName: String, isDirectory: Boolean, existingNames: Set<String>): String =
+        generateUniqueName(baseName, isDirectory, existingNames::contains)
+
+    inline fun generateUniqueName(baseName: String, isDirectory: Boolean, isTaken: (String) -> Boolean): String {
+        if (!isTaken(baseName)) return baseName
+        val dot = if (isDirectory) -1 else baseName.lastIndexOf('.')
+        val stem = if (dot > 0) baseName.substring(0, dot) else baseName
+        val ext = if (dot > 0) baseName.substring(dot) else ""
         var counter = 1
         while (true) {
             val candidate = "$stem ($counter)$ext"
-            if (candidate !in existingNames) return candidate
+            if (!isTaken(candidate)) return candidate
             counter++
         }
     }
+
+    /**
+     * Returns a child of [parent] named [baseName], or `name (n).ext` when that name is taken.
+     * Probes the file system directly (no directory listing), so it respects case-insensitive
+     * volumes and treats dangling symlinks as taken.
+     */
+    fun uniqueSibling(parent: File, baseName: String, isDirectory: Boolean): File =
+        File(parent, generateUniqueName(baseName, isDirectory) { Files.exists(File(parent, it).toPath(), LinkOption.NOFOLLOW_LINKS) })
 
     fun sortEntries(entries: List<FileEntry>, sortSpec: SortSpec): List<FileEntry> {
         val comparator = Comparator<FileEntry> { a, b ->

@@ -117,6 +117,7 @@ dependencies {
     implementation(project(":core:indexing"))
     implementation(project(":core:archive"))
     implementation(project(":core:pdf"))
+    implementation(project(":core:nearby"))
     implementation(project(":feature:home"))
     implementation(project(":feature:storage"))
     implementation(project(":feature:viewer"))

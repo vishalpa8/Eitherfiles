@@ -3,6 +3,7 @@ package app.aetherfiles.core.operations
 import android.content.Context
 import app.aetherfiles.core.model.FileChangeNotifier
 import app.aetherfiles.core.model.FileEntry
+import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.OperationItemFailure
 import app.aetherfiles.core.model.OperationResult
 import app.aetherfiles.core.model.OperationStatus
@@ -280,7 +281,7 @@ class RecycleBinManager(
             withProgress(UUID.randomUUID().toString(), RecycleProgress.Kind.DELETE, "Deleting \"${item.originalName}\" permanently") { tracker ->
                 tracker.addTotals(LocalMeasure(item.sizeBytes.coerceAtLeast(0L), 0))
                 val left = purgeContainers(listOf(containerOf(item)), tracker)
-                if (left > 0) throw IOException("$left file(s) of '${item.originalName}' couldn't be deleted.")
+                if (left > 0) throw IOException("${FileFormatters.count(left, "file")} of '${item.originalName}' couldn't be deleted.")
             }
         }
     }

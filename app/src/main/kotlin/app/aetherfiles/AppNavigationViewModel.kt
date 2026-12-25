@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import app.aetherfiles.core.database.preferences.AppPreferencesRepository
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.StorageLocation
+import app.aetherfiles.core.nearby.NearbyController
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.operations.RecycleBinManager
 import app.aetherfiles.core.storage.StorageRegistry
@@ -30,6 +31,7 @@ class AppNavigationViewModel @Inject constructor(
     private val storageRegistry: StorageRegistry,
     private val permissionCoordinator: PermissionCoordinator,
     private val preferencesRepository: AppPreferencesRepository,
+    private val nearby: NearbyController,
     recycleBinManager: RecycleBinManager,
     operationEngine: FileOperationEngine,
 ) : ViewModel() {
@@ -40,11 +42,12 @@ class AppNavigationViewModel @Inject constructor(
         _storageLocations,
         recycleBinManager.observeTrashCount(),
         operationEngine.activeOperations,
-    ) { locations, trashCount, activeOps ->
+        nearby.state,
+    ) { locations, trashCount, activeOps, nearbyState ->
         DrawerUiState(
             storageLocations = locations,
             trashCount = trashCount,
-            activeTransferCount = activeOps.size,
+            activeTransferCount = activeOps.size + if (nearbyState.phase.isOpen) 1 else 0,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -89,5 +92,9 @@ class AppNavigationViewModel @Inject constructor(
 
     fun recordRecentOpen(entry: FileEntry) {
         viewModelScope.launch { storageRegistry.recordRecentAccess(entry) }
+    }
+
+    fun sendNearby(entries: List<FileEntry>) {
+        nearby.send(entries)
     }
 }

@@ -183,6 +183,15 @@ class StorageRegistry @Inject constructor(
             }
         }.flowOn(Dispatchers.IO)
 
+    /** The item's path on this device, for tools that read files directly; null when it has none. */
+    suspend fun localPathOf(reference: StorageReference): String? = withContext(Dispatchers.IO) {
+        when (reference.providerId) {
+            LocalStorageProvider.PROVIDER_ID -> reference.id
+            MediaStoreStorageProvider.PROVIDER_ID -> mediaStoreProvider.filePath(reference)
+            else -> null
+        }
+    }
+
     fun resolveShareableUri(reference: StorageReference): Uri? = runCatching {
         when (reference.providerId) {
             LocalStorageProvider.PROVIDER_ID -> FileProvider.getUriForFile(
@@ -200,3 +209,11 @@ class StorageRegistry @Inject constructor(
         const val MAX_RECENT_FILES = 5
     }
 }
+
+/** The path of a plain local file, which thumbnails can read directly; null for media and SAF items. */
+val FileEntry.localFilePath: String?
+    get() = reference.id.takeIf { reference.providerId == LocalStorageProvider.PROVIDER_ID }
+
+/** True for items with a file path on this device ([StorageRegistry.localPathOf]); SAF documents have none. */
+val StorageReference.hasFilePath: Boolean
+    get() = providerId == LocalStorageProvider.PROVIDER_ID || providerId == MediaStoreStorageProvider.PROVIDER_ID

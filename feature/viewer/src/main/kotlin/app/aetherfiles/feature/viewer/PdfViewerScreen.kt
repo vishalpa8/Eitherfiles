@@ -1,10 +1,6 @@
 package app.aetherfiles.feature.viewer
 
-import app.aetherfiles.core.designsystem.components.AetherButton
-import app.aetherfiles.core.designsystem.components.AetherPasswordField
-import app.aetherfiles.core.designsystem.components.AetherTextButton
 import android.graphics.Bitmap
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -19,27 +15,21 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.RotateRight
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.MoreVert
-import androidx.compose.material.icons.automirrored.outlined.RotateRight
 import androidx.compose.material.icons.outlined.SwapVert
-import app.aetherfiles.core.designsystem.components.AetherDialog
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -55,6 +45,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,16 +55,34 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.aetherfiles.core.designsystem.components.AetherButton
+import app.aetherfiles.core.designsystem.components.AetherCancelButton
 import app.aetherfiles.core.designsystem.components.AetherCard
+import app.aetherfiles.core.designsystem.components.AetherDialog
 import app.aetherfiles.core.designsystem.components.AetherErrorState
+import app.aetherfiles.core.designsystem.components.AetherIconButton
+import app.aetherfiles.core.designsystem.components.AetherPasswordField
+import app.aetherfiles.core.designsystem.components.AetherProgressBar
+import app.aetherfiles.core.designsystem.components.AetherTextField
+import app.aetherfiles.core.designsystem.components.AetherTopBar
+import app.aetherfiles.core.designsystem.theme.AetherShapes
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.FileEntry
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import java.io.File
+import kotlin.math.ceil
+import kotlin.math.roundToInt
+
+private const val ZOOM_SETTLE_MS = 250L
+private const val PREFETCH_PAGES = 2
 
 @Composable
 fun PdfViewerScreen(
@@ -92,8 +101,12 @@ fun PdfViewerScreen(
     var showSplitDialog by remember { mutableStateOf(false) }
     var showReorderDialog by remember { mutableStateOf(false) }
     var zoom by remember { mutableFloatStateOf(1f) }
+    var renderZoom by remember { mutableFloatStateOf(1f) }
 
-    BackHandler { onBack() }
+    LaunchedEffect(zoom) {
+        delay(ZOOM_SETTLE_MS)
+        renderZoom = ceil(zoom * 2f) / 2f
+    }
 
     LaunchedEffect(entry.reference.id) {
         viewModel.load(File(entry.reference.id))
@@ -114,44 +127,19 @@ fun PdfViewerScreen(
         containerColor = palette.canvas,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            Surface(color = palette.surfacePrimary) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = AetherSpacing.xs, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", tint = palette.inkPrimary)
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = state.fileName.ifBlank { entry.name },
-                            style = MaterialTheme.typography.titleMedium,
-                            color = palette.inkPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (state.pageCount > 0) {
-                            Text(
-                                text = "Page $currentPage of ${state.pageCount}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.inkSecondary,
-                            )
-                        }
-                    }
+            AetherTopBar(
+                title = state.fileName.ifBlank { entry.name },
+                subtitle = if (state.pageCount > 0) "Page $currentPage of ${state.pageCount}" else null,
+                onBack = onBack,
+                actions = {
                     if (!state.isLoading && state.error == null && !state.needsPassword) {
-                        IconButton(onClick = { showLockDialog = true }) {
-                            Icon(
-                                imageVector = if (state.isEncrypted) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
-                                contentDescription = if (state.isEncrypted) "Unlock PDF" else "Lock PDF",
-                                tint = palette.inkPrimary,
-                            )
-                        }
+                        AetherIconButton(
+                            if (state.isEncrypted) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
+                            if (state.isEncrypted) "Unlock PDF" else "Lock PDF",
+                            { showLockDialog = true },
+                        )
                         Box {
-                            IconButton(onClick = { showMenu = true }) {
-                                Icon(Icons.Outlined.MoreVert, "More", tint = palette.inkPrimary)
-                            }
+                            AetherIconButton(Icons.Outlined.MoreVert, "More PDF actions", { showMenu = true })
                             DropdownMenu(
                                 expanded = showMenu,
                                 onDismissRequest = { showMenu = false },
@@ -186,8 +174,8 @@ fun PdfViewerScreen(
                             }
                         }
                     }
-                }
-            }
+                },
+            )
         },
     ) { innerPadding ->
         Column(
@@ -196,13 +184,7 @@ fun PdfViewerScreen(
                 .padding(innerPadding)
                 .background(palette.canvas),
         ) {
-            if (state.isBusy) {
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth().height(3.dp),
-                    color = palette.accent,
-                    trackColor = palette.surfaceSecondary,
-                )
-            }
+            if (state.isBusy) AetherProgressBar(fraction = null, height = 3.dp)
             when {
                 state.isLoading -> Unit
                 state.needsPassword -> {
@@ -221,6 +203,14 @@ fun PdfViewerScreen(
                     val density = LocalDensity.current
                     val containerWidthPx = LocalWindowInfo.current.containerSize.width
                     val widthPx = containerWidthPx - with(density) { 24.dp.roundToPx() }
+                    LaunchedEffect(listState, state.renderVersion, widthPx) {
+                        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index }
+                            .filterNotNull()
+                            .distinctUntilChanged()
+                            .collect { last ->
+                                viewModel.prefetch(last + 1..minOf(last + PREFETCH_PAGES, state.pageCount - 1), widthPx)
+                            }
+                    }
                     LazyColumn(
                         state = listState,
                         modifier = Modifier
@@ -241,6 +231,8 @@ fun PdfViewerScreen(
                                 renderVersion = state.renderVersion,
                                 widthPx = widthPx,
                                 zoom = zoom,
+                                renderZoom = renderZoom,
+                                cached = viewModel::cachedPage,
                                 render = viewModel::renderPage,
                             )
                         }
@@ -296,15 +288,28 @@ private fun PdfPageItem(
     renderVersion: Int,
     widthPx: Int,
     zoom: Float,
+    renderZoom: Float,
+    cached: (Int, Int) -> Bitmap?,
     render: suspend (Int, Int) -> Bitmap?,
 ) {
     val palette = AetherTheme.palette
-    val bitmap by produceState<Bitmap?>(initialValue = null, index, renderVersion, widthPx) {
-        value = render(index, widthPx)
+    val targetWidth = (widthPx * renderZoom).roundToInt()
+    val bitmap by produceState(
+        initialValue = cached(index, targetWidth) ?: cached(index, widthPx),
+        index,
+        renderVersion,
+        targetWidth,
+    ) {
+        cached(index, targetWidth)?.let {
+            value = it
+            return@produceState
+        }
+        if (value == null && targetWidth != widthPx) value = render(index, widthPx)
+        value = render(index, targetWidth) ?: value
     }
 
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = AetherShapes.small,
         color = palette.surfaceElevated,
         shadowElevation = 1.dp,
         modifier = Modifier
@@ -322,7 +327,7 @@ private fun PdfPageItem(
                 contentScale = ContentScale.FillWidth,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp)),
+                    .clip(AetherShapes.small),
             )
         } else {
             Box(
@@ -350,7 +355,7 @@ private fun PdfPasswordPromptCard(
     ) {
         AetherCard(elevated = true) {
             Text("Password required", style = MaterialTheme.typography.titleMedium, color = palette.inkPrimary)
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(AetherSpacing.xxs))
             Text("Enter the password to view this PDF.", style = MaterialTheme.typography.bodySmall, color = palette.inkSecondary)
             Spacer(modifier = Modifier.height(AetherSpacing.sm))
             AetherPasswordField(
@@ -359,13 +364,11 @@ private fun PdfPasswordPromptCard(
                 label = "Password",
                 isError = error != null,
                 supportingText = error,
-                modifier = Modifier.fillMaxWidth(),
             )
             Spacer(modifier = Modifier.height(AetherSpacing.sm))
             AetherButton(
                 enabled = password.isNotEmpty(),
                 onClick = { onSubmit(password) },
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("Open")
@@ -396,7 +399,6 @@ fun PdfLockUnlockDialog(
 
     AetherDialog(
         onDismissRequest = onDismiss,
-        containerColor = palette.surfaceElevated,
         title = { Text(if (isLocked) "Unlock PDF" else "Lock PDF", color = palette.inkPrimary) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
@@ -407,12 +409,7 @@ fun PdfLockUnlockDialog(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                AetherPasswordField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = "Password",
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                AetherPasswordField(value = password, onValueChange = { password = it }, label = "Password")
                 if (!isLocked) {
                     AetherPasswordField(
                         value = confirmPassword,
@@ -420,45 +417,35 @@ fun PdfLockUnlockDialog(
                         label = "Confirm password",
                         isError = mismatch,
                         supportingText = if (mismatch) "Passwords don't match" else null,
-                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                Spacer(modifier = Modifier.height(2.dp))
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    RadioButton(selected = inPlace, onClick = { inPlace = true })
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = if (isLocked) "Unlock this file" else "Lock this file",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.inkPrimary,
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    RadioButton(selected = !inPlace, onClick = { inPlace = false })
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = if (isLocked) "Save unlocked copy" else "Save locked copy",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.inkPrimary,
-                    )
+                Column(modifier = Modifier.selectableGroup()) {
+                    RadioRow(if (isLocked) "Unlock this file" else "Lock this file", selected = inPlace) { inPlace = true }
+                    RadioRow(if (isLocked) "Save unlocked copy" else "Save locked copy", selected = !inPlace) { inPlace = false }
                 }
             }
         },
         confirmButton = {
-            AetherButton(
-                enabled = canSubmit,
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
-                onClick = { onConfirm(password, inPlace) },
-            ) {
+            AetherButton(enabled = canSubmit, onClick = { onConfirm(password, inPlace) }) {
                 Text(if (isLocked) "Unlock" else "Lock")
             }
         },
-        dismissButton = {
-            AetherTextButton(onClick = onDismiss) {
-                Text("Cancel", color = palette.inkSecondary)
-            }
-        },
+        dismissButton = { AetherCancelButton(onClick = onDismiss) },
     )
+}
+
+@Composable
+private fun RadioRow(label: String, selected: Boolean, onSelect: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AetherShapes.extraSmall)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onSelect),
+    ) {
+        RadioButton(selected = selected, onClick = null, modifier = Modifier.padding(AetherSpacing.xs))
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = AetherTheme.palette.inkPrimary)
+    }
 }
 
 @Composable
@@ -473,33 +460,18 @@ private fun PageSpecDialog(
     var spec by remember { mutableStateOf("") }
     AetherDialog(
         onDismissRequest = onDismiss,
-        containerColor = palette.surfaceElevated,
         title = { Text(title, color = palette.inkPrimary) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
                 Text(hint, style = MaterialTheme.typography.bodySmall, color = palette.inkSecondary)
-                OutlinedTextField(
-                    value = spec,
-                    onValueChange = { spec = it },
-                    singleLine = true,
-                    label = { Text("Pages") },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                AetherTextField(value = spec, onValueChange = { spec = it }, label = "Pages")
             }
         },
         confirmButton = {
-            AetherButton(
-                enabled = spec.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
-                onClick = { onConfirm(spec.trim()) },
-            ) {
+            AetherButton(enabled = spec.isNotBlank(), onClick = { onConfirm(spec.trim()) }) {
                 Text(actionLabel)
             }
         },
-        dismissButton = {
-            AetherTextButton(onClick = onDismiss) {
-                Text("Cancel", color = palette.inkSecondary)
-            }
-        },
+        dismissButton = { AetherCancelButton(onClick = onDismiss) },
     )
 }

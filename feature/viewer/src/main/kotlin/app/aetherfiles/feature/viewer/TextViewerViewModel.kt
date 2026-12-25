@@ -2,6 +2,7 @@ package app.aetherfiles.feature.viewer
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.aetherfiles.core.model.AtomicFileWriter
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,6 +14,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.charset.Charset
 import java.util.Locale
 import javax.inject.Inject
 
@@ -55,6 +57,8 @@ class TextViewerViewModel @Inject constructor() : ViewModel() {
     val uiState: StateFlow<TextViewerUiState> = _uiState.asStateFlow()
 
     private var currentFile: File? = null
+    private var charset: Charset = Charsets.UTF_8
+    private var bom: ByteArray = ByteArray(0)
 
     fun load(file: File) {
         if (currentFile?.absolutePath == file.absolutePath && !_uiState.value.isLoading) return
@@ -64,8 +68,15 @@ class TextViewerViewModel @Inject constructor() : ViewModel() {
         viewModelScope.launch {
             runCatching {
                 readBounded(file)
-            }.onSuccess { (text, truncated) ->
-                val formattedJson = if (ext == "json") formatJsonOrNull(text) else null
+            }.onSuccess { (decoded, truncated) ->
+                val text = decoded.text
+                charset = decoded.charset
+                bom = decoded.bom
+                val formattedJson = if (ext == "json" && !truncated) {
+                    withContext(Dispatchers.Default) { formatJsonOrNull(text) }
+                } else {
+                    null
+                }
                 _uiState.update {
                     it.copy(
                         content = text,
@@ -103,18 +114,24 @@ class TextViewerViewModel @Inject constructor() : ViewModel() {
     fun save() {
         val file = currentFile ?: return
         val text = _uiState.value.content
+        val saveCharset = charset
+        val saveBom = bom
         viewModelScope.launch {
             runCatching {
                 withContext(Dispatchers.IO) {
-                    val part = File(file.parentFile, ".${file.name}.aetherpart")
-                    part.writeText(text, Charsets.UTF_8)
-                    if (!part.renameTo(file)) {
-                        file.writeText(text, Charsets.UTF_8)
-                        part.delete()
+                    AtomicFileWriter.write(file) { part ->
+                        part.outputStream().use { out ->
+                            out.write(saveBom)
+                            out.write(text.toByteArray(saveCharset))
+                        }
                     }
                 }
             }.onSuccess {
-                val formattedJson = if (_uiState.value.isJson) formatJsonOrNull(text) else null
+                val formattedJson = if (_uiState.value.isJson) {
+                    withContext(Dispatchers.Default) { formatJsonOrNull(text) }
+                } else {
+                    null
+                }
                 _uiState.update {
                     it.copy(
                         prettyJson = formattedJson,
@@ -133,20 +150,20 @@ class TextViewerViewModel @Inject constructor() : ViewModel() {
         _uiState.update { it.copy(message = null) }
     }
 
-    private suspend fun readBounded(file: File): Pair<String, Boolean> = withContext(Dispatchers.IO) {
-        val truncated = file.length() > MAX_READ_BYTES
-        val bytes = file.inputStream().use { input ->
-            val target = minOf(file.length(), MAX_READ_BYTES.toLong()).toInt().coerceAtLeast(0)
-            val buf = ByteArray(target)
-            var off = 0
+    private suspend fun readBounded(file: File): Pair<DecodedText, Boolean> = withContext(Dispatchers.IO) {
+        val length = file.length()
+        val truncated = length > MAX_READ_BYTES
+        val target = minOf(length, MAX_READ_BYTES.toLong()).toInt().coerceAtLeast(0)
+        val buf = ByteArray(target)
+        var off = 0
+        file.inputStream().use { input ->
             while (off < target) {
                 val n = input.read(buf, off, target - off)
                 if (n < 0) break
                 off += n
             }
-            if (off == target) buf else buf.copyOf(off)
         }
-        String(bytes, Charsets.UTF_8) to truncated
+        TextDecoding.decode(buf, off, truncated) to truncated
     }
 
     private fun formatJsonOrNull(raw: String): String? = runCatching {

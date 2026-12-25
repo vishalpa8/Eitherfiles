@@ -2,7 +2,10 @@ package app.aetherfiles.core.storage.saf
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
 import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
 import app.aetherfiles.core.database.dao.SafGrantDao
@@ -107,14 +110,76 @@ class SafStorageProvider @Inject constructor(
             val doc = resolveDocument(directory)
                 ?: throw SecurityException("Folder access was revoked or unavailable.")
             if (!doc.canRead()) throw SecurityException("Permission denied for ${directory.displayPath}")
-            val treePrefix = extractTreeUri(directory.id)
-
-            doc.listFiles().mapNotNull { child ->
-                val name = child.name ?: return@mapNotNull null
-                if (!showHidden && name.startsWith('.')) return@mapNotNull null
-                toFileEntry(child, treePrefix, directory)
-            }
+            queryChildren(doc.uri, extractTreeUri(directory.id), directory, showHidden)
         }
+    }
+
+    /**
+     * Lists a folder with one provider query. DocumentFile would make several more per child (name,
+     * type, size, date and write flags each cost a round trip to the provider).
+     */
+    private fun queryChildren(
+        parentUri: Uri,
+        treeUri: String,
+        parent: StorageReference,
+        showHidden: Boolean,
+    ): List<FileEntry> {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+            parentUri,
+            DocumentsContract.getDocumentId(parentUri),
+        )
+        val grantAllowsWrite = context.checkCallingOrSelfUriPermission(
+            parentUri,
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+        ) == PackageManager.PERMISSION_GRANTED
+        val projection = arrayOf(
+            Document.COLUMN_DOCUMENT_ID,
+            Document.COLUMN_DISPLAY_NAME,
+            Document.COLUMN_MIME_TYPE,
+            Document.COLUMN_SIZE,
+            Document.COLUMN_LAST_MODIFIED,
+            Document.COLUMN_FLAGS,
+        )
+        val entries = mutableListOf<FileEntry>()
+        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val documentId = cursor.getString(0) ?: continue
+                val name = cursor.getString(1) ?: continue
+                if (!showHidden && name.startsWith('.')) continue
+                val rawType = cursor.getString(2)
+                val isDir = rawType == Document.MIME_TYPE_DIR
+                val mime = if (isDir) null else rawType
+                val writable = grantAllowsWrite && isWritable(rawType, cursor.getInt(5))
+                val ext = FileFormatters.extractExtension(name, isDir)
+                val displayPath = "${parent.displayPath}/$name"
+                entries += FileEntry(
+                    reference = encodeReference(
+                        treeUri,
+                        DocumentsContract.buildDocumentUriUsingTree(parentUri, documentId),
+                        displayPath,
+                    ),
+                    name = name,
+                    parentReference = parent,
+                    isDirectory = isDir,
+                    sizeBytes = if (isDir) 0L else cursor.getLong(3).coerceAtLeast(0L),
+                    lastModifiedEpochMs = cursor.getLong(4),
+                    mimeType = mime,
+                    extension = ext,
+                    category = FileFormatters.classifyCategory(isDir, ext, mime),
+                    isHidden = name.startsWith('.'),
+                    capabilities = if (writable) FileCapabilities.SAF_TREE else FileCapabilities.READ_ONLY,
+                )
+            }
+        } ?: throw IOException("Storage provider could not list ${parent.displayPath}.")
+        return entries
+    }
+
+    /** DocumentFile.canWrite's rule for a document the tree grant lets us write to. */
+    private fun isWritable(rawType: String?, flags: Int): Boolean {
+        if (rawType.isNullOrEmpty()) return false
+        return (flags and Document.FLAG_SUPPORTS_DELETE) != 0 ||
+            (rawType == Document.MIME_TYPE_DIR && (flags and Document.FLAG_DIR_SUPPORTS_CREATE) != 0) ||
+            (flags and Document.FLAG_SUPPORTS_WRITE) != 0
     }
 
     override suspend fun stat(reference: StorageReference): Result<FileMetadata> = withContext(Dispatchers.IO) {

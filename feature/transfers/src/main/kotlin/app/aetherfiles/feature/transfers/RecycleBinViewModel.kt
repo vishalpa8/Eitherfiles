@@ -2,6 +2,7 @@ package app.aetherfiles.feature.transfers
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.TrashItem
 import app.aetherfiles.core.operations.RecycleBinManager
 import app.aetherfiles.core.operations.RestoreConflictException
@@ -118,7 +119,7 @@ class RecycleBinViewModel @Inject constructor(
         viewModelScope.launch {
             val count = withContext(NonCancellable) { recycleBinManager.emptyTrash() }
             pageLimit.value = PAGE_SIZE
-            _message.value = "Recycle Bin emptied ($count item(s))."
+            _message.value = "Recycle Bin emptied (${FileFormatters.count(count, "item")})."
         }
     }
 

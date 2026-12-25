@@ -1,9 +1,12 @@
 package app.aetherfiles.core.designsystem.components
 
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.OutlinedSecureTextField
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -33,7 +36,27 @@ fun rememberSyncedTextFieldState(value: String, onValueChange: (String) -> Unit)
     return state
 }
 
-/** Masked password input. */
+/** Full-width single-line input with a label and an optional error line. */
+@Composable
+fun AetherTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier,
+    isError: Boolean = false,
+    supportingText: String? = null,
+) {
+    OutlinedTextField(
+        state = rememberSyncedTextFieldState(value, onValueChange),
+        label = { Text(label) },
+        isError = isError,
+        supportingText = supportingText?.let { message -> { Text(message) } },
+        lineLimits = TextFieldLineLimits.SingleLine,
+        modifier = modifier.fillMaxWidth(),
+    )
+}
+
+/** Masked password input, laid out like [AetherTextField]. */
 @Composable
 fun AetherPasswordField(
     value: String,
@@ -48,6 +71,6 @@ fun AetherPasswordField(
         label = { Text(label) },
         isError = isError,
         supportingText = supportingText?.let { message -> { Text(message) } },
-        modifier = modifier,
+        modifier = modifier.fillMaxWidth(),
     )
 }

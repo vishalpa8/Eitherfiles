@@ -1,6 +1,10 @@
 package app.aetherfiles.core.storage.local
 
+import app.aetherfiles.core.database.dao.FileIndexDao
+import app.aetherfiles.core.database.entity.IndexedSubfolder
 import app.aetherfiles.core.model.StorageReference
+import io.mockk.coEvery
+import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,27 +21,77 @@ class LocalStorageProviderTest {
     val tempFolder = TemporaryFolder()
 
     private lateinit var rootDir: File
+    private lateinit var rootDiscoverer: LocalRootDiscoverer
     private lateinit var provider: LocalStorageProvider
     private lateinit var rootRef: StorageReference
 
     @Before
     fun setUp() {
         rootDir = tempFolder.newFolder("internal")
-        provider = LocalStorageProvider(
-            rootDiscoverer = LocalRootDiscoverer {
-                listOf(
-                    LocalRootInfo(
-                        id = "test_internal",
-                        label = "Test Storage",
-                        subtitle = rootDir.absolutePath,
-                        directory = rootDir,
-                        isPrimary = true,
-                        isRemovable = false,
-                    ),
-                )
-            },
-        )
+        rootDiscoverer = LocalRootDiscoverer {
+            listOf(
+                LocalRootInfo(
+                    id = "test_internal",
+                    label = "Test Storage",
+                    subtitle = rootDir.absolutePath,
+                    directory = rootDir,
+                    isPrimary = true,
+                    isRemovable = false,
+                ),
+            )
+        }
+        provider = LocalStorageProvider(rootDiscoverer = rootDiscoverer)
         rootRef = StorageReference(LocalStorageProvider.PROVIDER_ID, rootDir.absolutePath, rootDir.absolutePath)
+    }
+
+    @Test
+    fun listChildren_countsFolderItemsLive_honouringHiddenFiles() = runTest {
+        val docs = File(rootDir, "Docs").apply { mkdir() }
+        File(docs, "a.txt").writeText("a")
+        File(docs, ".secret").writeText("s")
+        File(docs, "Sub").mkdir()
+
+        val withoutHidden = provider.listChildren(rootRef, showHidden = false).getOrThrow().single()
+        val withHidden = provider.listChildren(rootRef, showHidden = true).getOrThrow().single()
+
+        assertEquals(2, withoutHidden.childCount)
+        assertEquals(3, withHidden.childCount)
+    }
+
+    @Test
+    fun listChildren_takesCountsFromTheIndexOnlyWhileItsListingIsCurrent() = runTest {
+        val settled = File(rootDir, "Settled").apply { mkdir() }
+        File(settled, "x.txt").writeText("x")
+        val changed = File(rootDir, "Changed").apply { mkdir() }
+        File(changed, "y.txt").writeText("y")
+        settled.setLastModified(1_000_000L)
+        changed.setLastModified(2_000_000L)
+        val index = mockk<FileIndexDao> {
+            coEvery { subfolders(rootDir.absolutePath, false) } returns listOf(
+                IndexedSubfolder(settled.absolutePath, syncedMtimeMs = 1_000_000L, childCount = 42),
+                IndexedSubfolder(changed.absolutePath, syncedMtimeMs = 1_500_000L, childCount = 42),
+            )
+        }
+
+        val entries = LocalStorageProvider(rootDiscoverer, index)
+            .listChildren(rootRef, showHidden = false)
+            .getOrThrow()
+            .associateBy { it.name }
+
+        assertEquals(42, entries.getValue("Settled").childCount)
+        assertEquals(1, entries.getValue("Changed").childCount)
+    }
+
+    @Test
+    fun listChildren_listsLargeFoldersFully_withoutReadingEverySubfolder() = runTest {
+        repeat(300) { File(rootDir, "dir$it").mkdir() }
+        File(rootDir, "dir7/inner.txt").writeText("i")
+
+        val entries = provider.listChildren(rootRef, showHidden = false).getOrThrow()
+
+        assertEquals(300, entries.size)
+        assertEquals((0 until 300).map { "dir$it" }.toSet(), entries.map { it.name }.toSet())
+        assertTrue(entries.all { it.isDirectory && it.childCount == null })
     }
 
     @Test

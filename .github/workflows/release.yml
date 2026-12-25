@@ -50,16 +50,7 @@ jobs:
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-          cache: gradle
-
-      - name: Ensure Android SDK 37
-        run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.2" "build-tools;37.0.0" > /dev/null
+      - uses: ./.github/actions/setup-build
 
       # Without the signing secrets the tested build is kept but nothing is signed or published,
       # so the run stays green; add AETHER_KEYSTORE_BASE64, AETHER_KEYSTORE_PASSWORD,

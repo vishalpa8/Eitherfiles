@@ -44,7 +44,7 @@ abstract class AetherDatabase : RoomDatabase() {
          * Bump on every entity change and add a migration to [ALL_MIGRATIONS]: an updated app that
          * can't migrate the existing database crashes on launch. MigrationCoverageTest and CI check both.
          */
-        const val VERSION = 3
+        const val VERSION = 4
 
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -113,6 +113,36 @@ abstract class AetherDatabase : RoomDatabase() {
             }
         }
 
-        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE file_index ADD COLUMN syncedMtimeMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("DROP INDEX IF EXISTS `index_file_index_parentPath`")
+                db.execSQL("DROP INDEX IF EXISTS `index_file_index_rootPath`")
+                db.execSQL("DROP INDEX IF EXISTS `index_file_index_sizeBytes`")
+                db.execSQL("DROP INDEX IF EXISTS `index_file_index_category`")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_file_index_parentPath_sizeBytes_isHidden` " +
+                        "ON `file_index` (`parentPath`, `sizeBytes`, `isHidden`)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_file_index_rootPath_isDirectory_sizeBytes` " +
+                        "ON `file_index` (`rootPath`, `isDirectory`, `sizeBytes`)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_file_index_rootPath_isDirectory_category_sizeBytes` " +
+                        "ON `file_index` (`rootPath`, `isDirectory`, `category`, `sizeBytes`)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_file_index_isDirectory_sizeBytes_isHidden` " +
+                        "ON `file_index` (`isDirectory`, `sizeBytes`, `isHidden`)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_file_index_nameLower_category_isHidden_modifiedEpochMs` " +
+                        "ON `file_index` (`nameLower`, `category`, `isHidden`, `modifiedEpochMs`)",
+                )
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
     }
 }

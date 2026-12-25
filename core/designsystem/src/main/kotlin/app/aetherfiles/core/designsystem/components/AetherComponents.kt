@@ -10,9 +10,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,14 +34,17 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.VideoFile
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,10 +52,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.aetherfiles.core.designsystem.theme.AetherShapes
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.BreadcrumbSegment
@@ -60,9 +68,9 @@ import app.aetherfiles.core.model.FileCategory
 fun AetherCard(
     modifier: Modifier = Modifier,
     elevated: Boolean = false,
-    shape: Shape = RoundedCornerShape(18.dp),
+    shape: Shape = AetherShapes.medium,
     onClick: (() -> Unit)? = null,
-    contentPadding: PaddingValues = PaddingValues(AetherSpacing.md),
+    contentPadding: PaddingValues = PaddingValues(AetherSpacing.sm),
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = AetherTheme.palette
@@ -186,6 +194,212 @@ fun AetherStorageMeter(
         color = indicatorColor,
         trackColor = palette.surfaceSecondary,
     )
+}
+
+/** A small rounded label for an item's state, such as Paused or Failed. */
+@Composable
+fun AetherStatusChip(label: String, tint: Color, container: Color, modifier: Modifier = Modifier) {
+    Surface(shape = RoundedCornerShape(8.dp), color = container, modifier = modifier) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = tint,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+        )
+    }
+}
+
+/** A message at the top of a page that stays until it's dismissed, such as "2 transfers were paused". */
+@Composable
+fun AetherBanner(
+    message: String,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    title: String? = null,
+    dismissLabel: String = "Dismiss",
+) {
+    val palette = AetherTheme.palette
+    AetherCard(elevated = true, modifier = modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                if (title != null) {
+                    Text(title, style = MaterialTheme.typography.titleMedium, color = palette.inkPrimary)
+                }
+                Text(
+                    text = message,
+                    style = if (title != null) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+                    color = if (title != null) palette.inkSecondary else palette.inkPrimary,
+                )
+            }
+            AetherTextButton(onClick = onDismiss) { Text(dismissLabel, color = palette.accent) }
+        }
+    }
+}
+
+/** A tappable shortcut with an icon and a label, such as a category or a favourite folder. */
+@Composable
+fun AetherPill(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    detail: String? = null,
+    iconTint: Color = AetherTheme.palette.accent,
+) {
+    val palette = AetherTheme.palette
+    Surface(
+        onClick = onClick,
+        shape = AetherShapes.small,
+        color = palette.surfacePrimary,
+        border = BorderStroke(1.dp, palette.border),
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier.heightIn(min = 40.dp).padding(horizontal = AetherSpacing.sm, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(imageVector = icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(AetherSpacing.xs))
+            Column {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = palette.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (detail != null) {
+                    Text(detail, style = MaterialTheme.typography.labelSmall, color = palette.inkSecondary, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+/** A compact filter chip; every chip group in the app uses this so they look and space alike. */
+@Composable
+fun AetherChip(label: String, selected: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val palette = AetherTheme.palette
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
+        FilterChip(
+            selected = selected,
+            onClick = onClick,
+            label = { Text(label, maxLines = 1) },
+            modifier = modifier,
+            shape = AetherButtonDefaults.Shape,
+            colors = FilterChipDefaults.filterChipColors(
+                containerColor = palette.surfacePrimary,
+                labelColor = palette.inkSecondary,
+                selectedContainerColor = palette.accentSubtle,
+                selectedLabelColor = palette.accent,
+            ),
+            border = FilterChipDefaults.filterChipBorder(
+                enabled = true,
+                selected = selected,
+                borderColor = palette.borderSubtle,
+                selectedBorderColor = palette.accent,
+            ),
+        )
+    }
+}
+
+/**
+ * One row of a file-style list: a leading picture, the name and a detail line, then trailing actions.
+ * [onLongClick] is offered to accessibility services; lists add the long-press gesture themselves.
+ */
+@Composable
+fun AetherListRow(
+    title: String,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    selected: Boolean = false,
+    onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
+    leading: (@Composable () -> Unit)? = null,
+    titleBadge: (@Composable () -> Unit)? = null,
+    trailing: (@Composable RowScope.() -> Unit)? = null,
+) {
+    val palette = AetherTheme.palette
+    val select = onLongClick
+    Surface(
+        shape = AetherShapes.small,
+        color = if (selected) palette.accentSubtle else palette.surfacePrimary,
+        border = BorderStroke(1.dp, if (selected) palette.accent else palette.borderSubtle),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(AetherShapes.small)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .then(
+                if (select != null) {
+                    Modifier.semantics { onLongClick(label = "Select") { select(); true } }
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp)
+                .padding(start = AetherSpacing.sm, end = if (trailing != null) AetherSpacing.xxs else AetherSpacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (leading != null) {
+                leading()
+                Spacer(modifier = Modifier.width(AetherSpacing.sm))
+            }
+            Column(modifier = Modifier.weight(1f).padding(vertical = AetherSpacing.xs)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = palette.inkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    titleBadge?.invoke()
+                }
+                if (subtitle != null) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            trailing?.invoke(this)
+        }
+    }
+}
+
+/** The app's progress bar; a null [fraction] runs indeterminate while the total is still unknown. */
+@Composable
+fun AetherProgressBar(
+    fraction: Float?,
+    modifier: Modifier = Modifier,
+    height: Dp = 4.dp,
+) {
+    val palette = AetherTheme.palette
+    val shaped = modifier
+        .fillMaxWidth()
+        .height(height)
+        .clip(RoundedCornerShape(height / 2))
+    if (fraction == null) {
+        LinearProgressIndicator(modifier = shaped, color = palette.accent, trackColor = palette.surfaceSecondary)
+    } else {
+        LinearProgressIndicator(
+            progress = { fraction.coerceIn(0f, 1f) },
+            modifier = shaped,
+            color = palette.accent,
+            trackColor = palette.surfaceSecondary,
+            gapSize = 0.dp,
+            drawStopIndicator = {},
+        )
+    }
 }
 
 @Composable
@@ -345,14 +559,14 @@ fun AetherEmptyState(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(AetherSpacing.xl),
+            .padding(AetherSpacing.lg),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
         Box(
             modifier = Modifier
-                .size(56.dp)
-                .clip(RoundedCornerShape(16.dp))
+                .size(44.dp)
+                .clip(AetherShapes.small)
                 .background(palette.surfaceSecondary),
             contentAlignment = Alignment.Center,
         ) {
@@ -360,10 +574,10 @@ fun AetherEmptyState(
                 imageVector = icon,
                 contentDescription = null,
                 tint = palette.inkSecondary,
-                modifier = Modifier.size(28.dp),
+                modifier = Modifier.size(24.dp),
             )
         }
-        Spacer(modifier = Modifier.height(AetherSpacing.md))
+        Spacer(modifier = Modifier.height(AetherSpacing.sm))
         Text(
             text = title,
             style = MaterialTheme.typography.titleMedium,
@@ -378,17 +592,8 @@ fun AetherEmptyState(
             textAlign = TextAlign.Center,
         )
         if (actionLabel != null && onActionClick != null) {
-            Spacer(modifier = Modifier.height(AetherSpacing.md))
-            AetherButton(
-                onClick = onActionClick,
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.accent,
-                    contentColor = palette.accentOn,
-                ),
-            ) {
-                Text(text = actionLabel)
-            }
+            Spacer(modifier = Modifier.height(AetherSpacing.sm))
+            AetherButton(onClick = onActionClick) { Text(text = actionLabel) }
         }
     }
 }
@@ -457,16 +662,7 @@ fun AetherPermissionCard(
             horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            AetherButton(
-                onClick = onPrimaryAction,
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.accent,
-                    contentColor = palette.accentOn,
-                ),
-            ) {
-                Text(text = primaryActionLabel)
-            }
+            AetherButton(onClick = onPrimaryAction) { Text(text = primaryActionLabel) }
             if (secondaryActionLabel != null && onSecondaryAction != null) {
                 AetherTextButton(onClick = onSecondaryAction) {
                     Text(text = secondaryActionLabel, color = palette.accent)

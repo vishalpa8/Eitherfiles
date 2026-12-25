@@ -4,18 +4,25 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonColors
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
+import app.aetherfiles.core.designsystem.theme.AetherSizes
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 
 /**
@@ -28,6 +35,12 @@ object AetherButtonDefaults {
     val Shape: Shape = RoundedCornerShape(8.dp)
     val ContentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
     val TextContentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+
+    @Composable
+    fun destructiveColors(): ButtonColors = ButtonDefaults.buttonColors(
+        containerColor = AetherTheme.palette.destructive,
+        contentColor = AetherTheme.palette.destructiveOn,
+    )
 }
 
 @Composable
@@ -83,6 +96,29 @@ fun AetherOutlinedButton(
             contentPadding = contentPadding,
             content = content,
         )
+    }
+}
+
+/** The quiet button that closes a popup without doing anything. */
+@Composable
+fun AetherCancelButton(onClick: () -> Unit, label: String = "Cancel") {
+    AetherTextButton(onClick = onClick) { Text(label, color = AetherTheme.palette.inkSecondary) }
+}
+
+/** An icon button [AetherSizes.IconButton] wide, so bars and rows stay compact. */
+@Composable
+fun AetherIconButton(
+    icon: ImageVector,
+    contentDescription: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    tint: Color = AetherTheme.palette.inkPrimary,
+    enabled: Boolean = true,
+) {
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides AetherSizes.IconButton) {
+        IconButton(onClick = onClick, modifier = modifier.size(AetherSizes.IconButton), enabled = enabled) {
+            Icon(icon, contentDescription, tint = if (enabled) tint else tint.copy(alpha = 0.38f))
+        }
     }
 }
 

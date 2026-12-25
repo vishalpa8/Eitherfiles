@@ -1,0 +1,25 @@
+[package]
+name = "aether-nearby"
+description = "Nearvolt's transfer engine for Aether Files, through JNI"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+futures = "0.3"
+jni = { version = "0.21", default-features = false }
+# Pinned to a Nearvolt commit, so Aether and Nearvolt phones speak the same protocol.
+nearvolt-core = { git = "https://github.com/vishalpa8/Nearvolt", rev = "04deba27ce5517e14a694c0e381c541eece187bc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

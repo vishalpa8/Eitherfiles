@@ -17,6 +17,7 @@ import app.aetherfiles.MainActivity
 import app.aetherfiles.core.model.AppUpdateInfo
 import app.aetherfiles.core.model.AppUpdateManager
 import app.aetherfiles.core.model.AppUpdateState
+import app.aetherfiles.core.nearby.NearbyService
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.operations.RecycleBinManager
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -180,9 +181,11 @@ class AppUpdater @Inject constructor(
         )
     }
 
-    /** Installing restarts the app, which would cut a copy, restore or purge off halfway. */
+    /** Installing restarts the app, which would cut a copy, restore, purge or nearby transfer off halfway. */
     private fun isBusy(): Boolean =
-        operationEngine.activeOperations.value.isNotEmpty() || recycleBin.progress.value.isNotEmpty()
+        operationEngine.activeOperations.value.isNotEmpty() ||
+            recycleBin.progress.value.isNotEmpty() ||
+            NearbyService.active
 
     /**
      * Android already refuses a different signing key, but only after the session starts. Checking

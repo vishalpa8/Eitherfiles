@@ -23,5 +23,6 @@ Thumbs.db
 
 # Toolchain / temporary
 .toolchain/
+core/nearby/rust/target/
 dist/
 *.log

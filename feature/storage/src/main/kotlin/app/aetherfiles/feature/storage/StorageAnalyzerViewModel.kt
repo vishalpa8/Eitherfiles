@@ -104,7 +104,6 @@ class StorageAnalyzerViewModel @Inject constructor(
             val files = withContext(Dispatchers.IO) {
                 runCatching { indexedSearch.filesInCategory(root, category, includeHidden) }
                     .getOrDefault(emptyList())
-                    .filter { File(it.reference.id).exists() }
                     .map { SizedEntry(it, it.sizeBytes, 0) }
             }
             _uiState.update { if (it.openCategory == category) it.copy(categoryFiles = files) else it }

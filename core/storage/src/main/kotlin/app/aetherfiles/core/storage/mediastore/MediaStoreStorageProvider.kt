@@ -1,9 +1,12 @@
 package app.aetherfiles.core.storage.mediastore
 
+import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
+import android.database.Cursor
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.MediaStore
 import androidx.core.net.toUri
 import app.aetherfiles.core.model.BreadcrumbSegment
@@ -174,6 +177,13 @@ class MediaStoreStorageProvider @Inject constructor(
         return listOf(BreadcrumbSegment(label = label, reference = reference))
     }
 
+    /** The item's file path, for readers that open files directly; null for category roots. */
+    @Suppress("DEPRECATION") // DATA is the only column holding the path, and it is still filled in.
+    fun filePath(reference: StorageReference): String? = runCatching {
+        context.contentResolver.query(reference.id.toUri(), arrayOf(MediaStore.MediaColumns.DATA), null, null, null)
+            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+    }.getOrNull()
+
     fun rootReference(root: MediaCategoryRoot): StorageReference = StorageReference(
         providerId = providerId,
         id = root.id,
@@ -249,14 +259,14 @@ class MediaStoreStorageProvider @Inject constructor(
             MediaStore.MediaColumns.DATE_MODIFIED,
             MediaStore.MediaColumns.MIME_TYPE,
         )
+        val visibleSelection = if (showHidden) {
+            selection
+        } else {
+            listOfNotNull(selection?.let { "($it)" }, "${MediaStore.MediaColumns.DISPLAY_NAME} NOT LIKE '.%'")
+                .joinToString(" AND ")
+        }
         val entries = mutableListOf<FileEntry>()
-        context.contentResolver.query(
-            collection,
-            projection,
-            selection,
-            selectionArgs,
-            "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
-        )?.use { cursor ->
+        queryNewest(collection, projection, visibleSelection, selectionArgs, limit)?.use { cursor ->
             val idIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
             val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
             val sizeIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
@@ -292,6 +302,29 @@ class MediaStoreStorageProvider @Inject constructor(
             }
         }
         return entries
+    }
+
+    /** Newest first, capped inside MediaStore so only [limit] rows are read and sent across. */
+    private fun queryNewest(
+        collection: Uri,
+        projection: Array<String>,
+        selection: String?,
+        selectionArgs: Array<String>?,
+        limit: Int,
+    ): Cursor? {
+        val sortOrder = "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val args = Bundle().apply {
+                putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+                putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, sortOrder)
+                putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
+            }
+            context.contentResolver.query(collection, projection, args, null)
+        } else {
+            // Before Android 11 MediaStore ignores QUERY_ARG_LIMIT but accepts LIMIT in the sort order.
+            context.contentResolver.query(collection, projection, selection, selectionArgs, "$sortOrder LIMIT $limit")
+        }
     }
 
     companion object {

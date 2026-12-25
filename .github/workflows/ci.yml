@@ -18,19 +18,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-          cache: gradle
+      - uses: ./.github/actions/setup-build
 
-      - name: Ensure Android SDK 37
+      - name: Nearby engine bridge (format and lint)
+        working-directory: core/nearby/rust
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.2" "build-tools;37.0.0" > /dev/null
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
 
       - name: Unit tests, Lint, and Debug APK
-        run: ./gradlew :core:model:test testDebugUnitTest lintDebug assembleDebug --no-daemon --stacktrace
+        run: >-
+          ./gradlew :core:model:test testDebugUnitTest lintDebug assembleDebug --no-daemon --stacktrace
+          -Paether.abis=arm64-v8a
 
       # The build regenerates the Room schema. Any difference means an entity changed without a
       # version bump, migration and committed schema, which would crash updated installs on launch.

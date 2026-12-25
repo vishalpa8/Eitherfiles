@@ -1,0 +1,100 @@
+package app.aetherfiles.feature.viewer
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TextContentTest {
+
+    @Test
+    fun `utf8 cut inside a multibyte character drops the partial character`() {
+        val full = "abc€".toByteArray(Charsets.UTF_8)
+        for (cut in 4 until full.size) {
+            val decoded = TextDecoding.decode(full, cut, truncated = true)
+            assertEquals("abc", decoded.text)
+            assertFalse(decoded.text.contains('\uFFFD'))
+        }
+        assertEquals("abc€", TextDecoding.decode(full, full.size, truncated = true).text)
+    }
+
+    @Test
+    fun `utf8 cut inside a four byte emoji keeps preceding text`() {
+        val full = "hi😀".toByteArray(Charsets.UTF_8)
+        assertEquals("hi", TextDecoding.decode(full, full.size - 1, truncated = true).text)
+        assertEquals("hi😀", TextDecoding.decode(full).text)
+    }
+
+    @Test
+    fun `boms select the charset and are stripped`() {
+        val utf8 = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + "héllo".toByteArray(Charsets.UTF_8)
+        TextDecoding.decode(utf8).let {
+            assertEquals("héllo", it.text)
+            assertEquals(Charsets.UTF_8, it.charset)
+            assertEquals(3, it.bom.size)
+        }
+
+        val le = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + "Grüße".toByteArray(Charsets.UTF_16LE)
+        TextDecoding.decode(le).let {
+            assertEquals("Grüße", it.text)
+            assertEquals(Charsets.UTF_16LE, it.charset)
+            assertArrayEquals(byteArrayOf(0xFF.toByte(), 0xFE.toByte()), it.bom)
+        }
+
+        val be = byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + "Grüße".toByteArray(Charsets.UTF_16BE)
+        assertEquals("Grüße", TextDecoding.decode(be).text)
+    }
+
+    @Test
+    fun `bomless utf16 is detected and cuts keep code units and surrogates whole`() {
+        val text = "plain ascii log line 😀"
+        val le = text.toByteArray(Charsets.UTF_16LE)
+        assertEquals(Charsets.UTF_16LE, TextDecoding.decode(le).charset)
+        assertEquals(text, TextDecoding.decode(le).text)
+
+        assertEquals(text.dropLast(2), TextDecoding.decode(le, le.size - 1, truncated = true).text)
+        assertEquals(text.dropLast(2), TextDecoding.decode(le, le.size - 2, truncated = true).text)
+    }
+
+    @Test
+    fun `plain utf8 stays utf8`() {
+        val decoded = TextDecoding.decode("{\"ok\": true}".toByteArray())
+        assertEquals(Charsets.UTF_8, decoded.charset)
+        assertEquals(0, decoded.bom.size)
+    }
+
+    @Test
+    fun `lines split on lf and crlf and very long lines are chunked`() {
+        assertEquals(listOf("a", "b", "", "c"), TextLines.splitForDisplay("a\r\nb\n\nc"))
+        assertEquals(listOf("x", ""), TextLines.splitForDisplay("x\n"))
+        assertEquals(listOf(""), TextLines.splitForDisplay(""))
+
+        val long = "y".repeat(10_001)
+        val chunks = TextLines.splitForDisplay(long, maxLineChars = 4_000)
+        assertEquals(listOf(4_000, 4_000, 2_001), chunks.map { it.length })
+        assertEquals(long, chunks.joinToString(""))
+    }
+
+    @Test
+    fun `chunking never splits a surrogate pair`() {
+        val text = "a".repeat(3) + "😀" + "b"
+        val chunks = TextLines.splitForDisplay(text, maxLineChars = 4)
+        assertEquals(text, chunks.joinToString(""))
+        assertTrue(chunks.none { it.isNotEmpty() && it.last().isHighSurrogate() })
+    }
+
+    @Test
+    fun `find is case insensitive per line and capped`() {
+        val lines = listOf("Foo foo", "bar", "FOO")
+        val matches = TextLines.findMatches(lines, "foo")
+        assertArrayEquals(intArrayOf(0, 4), matches[0])
+        assertEquals(null, matches[1])
+        assertArrayEquals(intArrayOf(0), matches[2])
+
+        val many = List(100) { "aaaa" }
+        val capped = TextLines.findMatches(many, "a", maxMatches = 10)
+        assertEquals(10, capped.values.sumOf { it.size })
+        assertTrue(TextLines.findMatches(lines, "").isEmpty())
+    }
+}

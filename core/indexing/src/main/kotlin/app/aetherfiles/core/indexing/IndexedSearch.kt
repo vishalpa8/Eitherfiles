@@ -5,7 +5,6 @@ import app.aetherfiles.core.model.FileCategory
 import app.aetherfiles.core.model.FileEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -24,15 +23,14 @@ class IndexedSearch @Inject constructor(
     ): List<FileEntry>? = withContext(Dispatchers.IO) {
         if (!indexer.state.value.isReady) return@withContext null
         if (query.isBlank() && category == null) return@withContext emptyList()
-        dao.search(
-            query = escapeLike(query.trim().lowercase()),
-            category = category?.name,
-            includeHidden = includeHidden,
-            scopePath = scopePath?.trimEnd('/'),
-            limit = limit,
-        )
-            .filter { File(it.path).exists() }
-            .map { it.toFileEntry() }
+        val pattern = escapeLike(query.trim().lowercase())
+        val scope = scopePath?.trimEnd('/')
+        val rows = if (scope == null) {
+            dao.search(pattern, category?.name, includeHidden, limit)
+        } else {
+            dao.searchSubtree(pattern, category?.name, includeHidden, scope, limit)
+        }
+        indexer.withoutVanished(rows).map { it.toFileEntry() }
     }
 
     /**
@@ -44,10 +42,10 @@ class IndexedSearch @Inject constructor(
         val folder = dao.get(path) ?: return@withContext null
         if (!folder.isDirectory) return@withContext null
         val rows = dao.childrenBySize(path, includeHidden)
-        val dirPaths = rows.filter { it.isDirectory }.map { it.path }
-        val counts = HashMap<String, Int>(dirPaths.size)
-        dirPaths.chunked(SQL_CHUNK).forEach { chunk ->
-            dao.directChildCounts(chunk, includeHidden).forEach { counts[it.parentPath] = it.childCount }
+        val counts = if (rows.any { it.isDirectory }) {
+            dao.subfolders(path, includeHidden).associate { it.path to it.childCount }
+        } else {
+            emptyMap()
         }
         rows.map { row ->
             val entry = row.toFileEntry()
@@ -62,12 +60,11 @@ class IndexedSearch @Inject constructor(
         includeHidden: Boolean,
         limit: Int = CATEGORY_LIMIT,
     ): List<FileEntry> = withContext(Dispatchers.IO) {
-        dao.filesInCategory(rootPath, category.name, includeHidden, limit).map { it.toFileEntry() }
+        indexer.withoutVanished(dao.filesInCategory(rootPath, category.name, includeHidden, limit)).map { it.toFileEntry() }
     }
 
     companion object {
         const val DEFAULT_LIMIT = 500
         private const val CATEGORY_LIMIT = 2000
-        private const val SQL_CHUNK = 500
     }
 }

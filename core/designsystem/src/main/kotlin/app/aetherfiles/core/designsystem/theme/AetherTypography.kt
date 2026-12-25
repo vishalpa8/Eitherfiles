@@ -23,6 +23,15 @@ object AetherLayout {
     val MaxActionWidth = 480.dp
     val MaxCardWidth = 560.dp
     val MaxSheetWidth = 640.dp
+    val MaxContentWidth = 840.dp
+}
+
+/** Sizes every bar, row and list shares, so they line up on every screen. */
+object AetherSizes {
+    /** Touch size of icon buttons; bars are this plus [AetherSpacing.xxs] above and below. */
+    val IconButton = 40.dp
+    val Thumbnail = 40.dp
+    val ListGap = 6.dp
 }
 
 val AetherShapes = Shapes(

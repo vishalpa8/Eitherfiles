@@ -16,6 +16,67 @@ class FileFormattersTest {
     }
 
     @Test
+    fun formatBytes_roundsToOneDecimalAcrossUnitsAndExtremes() {
+        val sep = java.text.DecimalFormatSymbols.getInstance().decimalSeparator
+        val group = java.text.DecimalFormatSymbols.getInstance().groupingSeparator
+        assertEquals("—", FileFormatters.formatBytes(-1L))
+        assertEquals("1023 B", FileFormatters.formatBytes(1023L))
+        assertEquals("1${sep}1 KB", FileFormatters.formatBytes(1126L))
+        assertEquals("2 KB", FileFormatters.formatBytes(2047L))
+        assertEquals("1${group}000 KB", FileFormatters.formatBytes(1000L * 1024L))
+        assertEquals("1${group}024 KB", FileFormatters.formatBytes(1024L * 1024L - 1L))
+        assertEquals("3${sep}7 GB", FileFormatters.formatBytes(3_972_844_749L))
+        assertEquals("2 TB", FileFormatters.formatBytes(2L shl 40))
+        assertEquals("8${group}388${group}608 TB", FileFormatters.formatBytes(Long.MAX_VALUE))
+    }
+
+    @Test
+    fun formatBytes_isSafeAcrossThreads() {
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
+        try {
+            val symbols = java.text.DecimalFormatSymbols.getInstance()
+            val results = (0 until 4_000).map { n ->
+                val i = n % 1023 + 1
+                pool.submit<Boolean> {
+                    val whole = if (i >= 1000) "1${symbols.groupingSeparator}${"%03d".format(i % 1000)}" else "$i"
+                    FileFormatters.formatBytes(i * 1_048_576L + 524_288L) == "$whole${symbols.decimalSeparator}5 MB"
+                }
+            }
+            assertTrue(results.all { it.get() })
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun generateUniqueName_predicateOverloadMatchesSetOverload() {
+        val existing = setOf("a.txt", "a (1).txt", "a (2).txt")
+        assertEquals("a (3).txt", FileFormatters.generateUniqueName("a.txt", false) { it in existing })
+        assertEquals(
+            FileFormatters.generateUniqueName("a.txt", false, existing),
+            FileFormatters.generateUniqueName("a.txt", false) { it in existing },
+        )
+        assertEquals("v1.0 (1)", FileFormatters.generateUniqueName("v1.0", true) { it == "v1.0" })
+        assertEquals(".env (1)", FileFormatters.generateUniqueName(".env", false) { it == ".env" })
+    }
+
+    @Test
+    fun uniqueSibling_probesDiskWithoutListing() {
+        val dir = java.nio.file.Files.createTempDirectory("unique").toFile()
+        try {
+            assertEquals("new.pdf", FileFormatters.uniqueSibling(dir, "new.pdf", isDirectory = false).name)
+            java.io.File(dir, "new.pdf").writeText("x")
+            java.io.File(dir, "new (1).pdf").writeText("x")
+            java.io.File(dir, "Folder").mkdirs()
+            assertEquals("new (2).pdf", FileFormatters.uniqueSibling(dir, "new.pdf", isDirectory = false).name)
+            assertEquals("Folder (1)", FileFormatters.uniqueSibling(dir, "Folder", isDirectory = true).name)
+            assertEquals(dir, FileFormatters.uniqueSibling(dir, "Folder", isDirectory = true).parentFile)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun validateFileName_rejectsTraversalAndControlCharacters() {
         assertTrue(FileFormatters.validateFileName("").isFailure)
         assertTrue(FileFormatters.validateFileName("   ").isFailure)

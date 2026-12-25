@@ -8,6 +8,8 @@ import app.aetherfiles.core.model.OperationJournalRecord
 import app.aetherfiles.core.model.OperationProgress
 import app.aetherfiles.core.model.OperationStatus
 import app.aetherfiles.core.model.OperationType
+import app.aetherfiles.core.nearby.NearbyController
+import app.aetherfiles.core.nearby.NearbyState
 import app.aetherfiles.core.operations.FileOperationEngine
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
@@ -21,11 +23,13 @@ data class TransfersUiState(
     val pendingOperations: List<OperationJournalRecord> = emptyList(),
     val pendingConflict: ConflictPrompt? = null,
     val recoveredCount: Int = 0,
+    val nearby: NearbyState = NearbyState(),
 )
 
 @HiltViewModel
 class TransfersViewModel @Inject constructor(
     private val operationEngine: FileOperationEngine,
+    nearbyController: NearbyController,
 ) : ViewModel() {
 
     val uiState: StateFlow<TransfersUiState> = combine(
@@ -33,7 +37,8 @@ class TransfersViewModel @Inject constructor(
         operationEngine.observeHistory(100),
         operationEngine.pendingConflict,
         operationEngine.recoveredCount,
-    ) { active, records, conflict, recovered ->
+        nearbyController.state,
+    ) { active, records, conflict, recovered, nearby ->
         val visibleActive = active.filter { it.type != OperationType.TRASH }
         val activeIds = active.map { it.operationId }.toSet()
         // Only show paused / failed / partial-failure transfers that can be resumed, retried, or dismissed.
@@ -50,6 +55,7 @@ class TransfersViewModel @Inject constructor(
             pendingOperations = actionable,
             pendingConflict = conflict,
             recoveredCount = recovered,
+            nearby = nearby,
         )
     }.stateIn(
         scope = viewModelScope,

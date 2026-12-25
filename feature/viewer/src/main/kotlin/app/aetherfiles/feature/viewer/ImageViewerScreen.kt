@@ -1,11 +1,6 @@
 package app.aetherfiles.feature.viewer
 
-import app.aetherfiles.core.designsystem.components.AetherTextButton
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
-import android.os.Build
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -13,22 +8,16 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Info
-import app.aetherfiles.core.designsystem.components.AetherDialog
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,10 +31,15 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.style.TextAlign
 import androidx.exifinterface.media.ExifInterface
+import app.aetherfiles.core.designsystem.components.AetherCancelButton
+import app.aetherfiles.core.designsystem.components.AetherDialog
 import app.aetherfiles.core.designsystem.components.AetherErrorState
+import app.aetherfiles.core.designsystem.components.AetherIconButton
+import app.aetherfiles.core.designsystem.components.AetherTopBar
+import app.aetherfiles.core.designsystem.components.decodeBoundedImage
+import app.aetherfiles.core.designsystem.components.peekCachedThumbnail
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.FileEntry
@@ -54,11 +48,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
+private const val MAX_DECODE_SIDE_PX = 2048
+
 private data class LoadedImage(
     val bitmap: Bitmap?,
     val width: Int,
     val height: Int,
-    val exifRows: List<Pair<String, String>>,
 )
 
 @Composable
@@ -72,47 +67,32 @@ fun ImageViewerScreen(
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
 
-    BackHandler { onBack() }
-
+    val preview = remember(entry.reference.id) { peekCachedThumbnail(entry.reference.id) }
     val loaded by produceState<LoadedImage?>(initialValue = null, entry.reference.id) {
-        value = withContext(Dispatchers.IO) { loadImageAndExif(File(entry.reference.id), entry) }
+        value = withContext(Dispatchers.IO) { loadImage(File(entry.reference.id)) }
+    }
+    var exifRows by remember(entry.reference.id) { mutableStateOf<List<Pair<String, String>>?>(null) }
+    LaunchedEffect(showExif, entry.reference.id) {
+        if (showExif && exifRows == null) {
+            exifRows = withContext(Dispatchers.IO) { readExifRows(File(entry.reference.id)) }
+        }
     }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = palette.canvas,
         topBar = {
-            Surface(color = palette.surfacePrimary) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = AetherSpacing.xs, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", tint = palette.inkPrimary)
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = entry.name,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = palette.inkPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        val info = loaded
-                        val sub = if (info != null && info.width > 0 && info.height > 0) {
-                            "${info.width} × ${info.height} · ${FileFormatters.formatBytes(entry.sizeBytes)}"
-                        } else {
-                            FileFormatters.formatBytes(entry.sizeBytes)
-                        }
-                        Text(text = sub, style = MaterialTheme.typography.bodySmall, color = palette.inkSecondary)
-                    }
-                    IconButton(onClick = { showExif = true }) {
-                        Icon(Icons.Outlined.Info, "Image info & EXIF", tint = palette.inkPrimary)
-                    }
-                }
-            }
+            val info = loaded
+            AetherTopBar(
+                title = entry.name,
+                subtitle = if (info != null && info.width > 0 && info.height > 0) {
+                    "${info.width} × ${info.height} · ${FileFormatters.formatBytes(entry.sizeBytes)}"
+                } else {
+                    FileFormatters.formatBytes(entry.sizeBytes)
+                },
+                onBack = onBack,
+                actions = { AetherIconButton(Icons.Outlined.Info, "Image info", { showExif = true }) },
+            )
         },
     ) { innerPadding ->
         Box(
@@ -122,13 +102,12 @@ fun ImageViewerScreen(
                 .background(palette.canvas),
             contentAlignment = Alignment.Center,
         ) {
-            when (val img = loaded) {
-                null -> Unit
-                else -> if (img.bitmap == null) {
-                    AetherErrorState(title = "Couldn't load image", message = "This image format may not be supported.")
-                } else {
+            val img = loaded
+            val shown = img?.bitmap ?: preview
+            when {
+                shown != null -> {
                     Image(
-                        bitmap = img.bitmap.asImageBitmap(),
+                        bitmap = shown.asImageBitmap(),
                         contentDescription = entry.name,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
@@ -148,66 +127,52 @@ fun ImageViewerScreen(
                             },
                     )
                 }
+                img != null -> {
+                    AetherErrorState(title = "Couldn't load image", message = "This image format may not be supported.")
+                }
             }
         }
     }
 
-    if (showExif && loaded != null) {
+    val info = loaded
+    if (showExif && info != null) {
+        val rows = buildList {
+            add("Size" to FileFormatters.formatBytes(entry.sizeBytes))
+            if (info.width > 0 && info.height > 0) add("Resolution" to "${info.width} × ${info.height}")
+            add("Modified" to FileFormatters.formatTimestamp(entry.lastModifiedEpochMs, includeTime = true))
+            addAll(exifRows.orEmpty())
+        }
         AetherDialog(
             onDismissRequest = { showExif = false },
-            containerColor = palette.surfaceElevated,
             title = { Text("Image Info", color = palette.inkPrimary) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    loaded?.exifRows.orEmpty().forEach { (label, value) ->
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+                    rows.forEach { (label, value) ->
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AetherSpacing.md)) {
                             Text(label, style = MaterialTheme.typography.bodySmall, color = palette.inkSecondary)
-                            Spacer(modifier = Modifier.height(1.dp))
-                            Text(value, style = MaterialTheme.typography.bodySmall, color = palette.inkPrimary)
+                            Text(
+                                value,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.inkPrimary,
+                                textAlign = TextAlign.End,
+                                modifier = Modifier.weight(1f),
+                            )
                         }
                     }
                 }
             },
-            confirmButton = {
-                AetherTextButton(onClick = { showExif = false }) {
-                    Text("Close", color = palette.accent)
-                }
-            },
+            confirmButton = { AetherCancelButton(onClick = { showExif = false }, label = "Close") },
         )
     }
 }
 
-private fun loadImageAndExif(file: File, entry: FileEntry): LoadedImage {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(file.absolutePath, bounds)
-    val origW = bounds.outWidth
-    val origH = bounds.outHeight
+private fun loadImage(file: File): LoadedImage {
+    val decoded = decodeBoundedImage(file, MAX_DECODE_SIDE_PX)
+    return LoadedImage(bitmap = decoded?.bitmap, width = decoded?.sourceWidth ?: 0, height = decoded?.sourceHeight ?: 0)
+}
 
-    val bitmap = runCatching {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val source = ImageDecoder.createSource(file)
-            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                val maxSide = 2048
-                val w = info.size.width
-                val h = info.size.height
-                if (w > maxSide || h > maxSide) {
-                    val ratio = maxSide.toFloat() / maxOf(w, h).toFloat()
-                    decoder.setTargetSize((w * ratio).toInt().coerceAtLeast(1), (h * ratio).toInt().coerceAtLeast(1))
-                }
-            }
-        } else {
-            var sample = 1
-            while (origW / sample > 2048 || origH / sample > 2048) sample *= 2
-            BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
-        }
-    }.getOrNull()
-
+private fun readExifRows(file: File): List<Pair<String, String>> {
     val rows = mutableListOf<Pair<String, String>>()
-    rows += "Size" to FileFormatters.formatBytes(entry.sizeBytes)
-    if (origW > 0 && origH > 0) rows += "Resolution" to "$origW × $origH"
-    rows += "Modified" to FileFormatters.formatTimestamp(entry.lastModifiedEpochMs, includeTime = true)
-
     runCatching {
         val exif = ExifInterface(file)
         exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)?.let { rows += "Taken" to it }
@@ -226,6 +191,5 @@ private fun loadImageAndExif(file: File, entry: FileEntry): LoadedImage {
             rows += "Location" to "${"%.4f".format(latLong[0])}, ${"%.4f".format(latLong[1])}"
         }
     }
-
-    return LoadedImage(bitmap = bitmap, width = origW, height = origH, exifRows = rows)
+    return rows
 }

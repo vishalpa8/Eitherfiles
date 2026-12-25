@@ -8,9 +8,11 @@ import app.aetherfiles.core.indexing.DuplicateGroup
 import app.aetherfiles.core.indexing.FileIndexer
 import app.aetherfiles.core.indexing.IndexState
 import app.aetherfiles.core.model.FileChangeNotifier
+import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.FileOperation
 import app.aetherfiles.core.model.OperationStatus
 import app.aetherfiles.core.operations.FileOperationEngine
+import app.aetherfiles.core.storage.local.LocalStorageProvider
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,6 +24,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Collections
+import java.util.IdentityHashMap
 import javax.inject.Inject
 
 data class DuplicatesUiState(
@@ -64,7 +68,12 @@ class DuplicatesViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            changeNotifier.changes.collect { pruneMissing() }
+            changeNotifier.changes.collect { change ->
+                val folders = change.directories
+                    .filter { it.providerId == LocalStorageProvider.PROVIDER_ID }
+                    .map { "${it.id.trimEnd('/')}/" }
+                if (folders.isNotEmpty()) pruneMissing { path -> folders.any { path.startsWith(it) } }
+            }
         }
     }
 
@@ -73,13 +82,17 @@ class DuplicatesViewModel @Inject constructor(
         scanJob = viewModelScope.launch {
             val includeHidden = preferencesRepository.preferences.first().showHiddenFiles
             _uiState.update { it.copy(isScanning = true, checkedSizes = 0, totalSizes = 0) }
+            // Only files seen for the first time are auto-selected, so the user's choices survive a rescan.
+            val known = _uiState.value.groups.flatMapTo(HashSet()) { g -> g.files.map { it.reference.id } }
+            val handled = Collections.newSetFromMap(IdentityHashMap<DuplicateGroup, Boolean>())
             finder.scan(includeHidden = includeHidden).collect { scan ->
+                val autoSelect = ArrayList<String>()
+                scan.groups.forEach { group ->
+                    if (!handled.add(group)) return@forEach
+                    group.files.drop(1).forEach { if (it.reference.id !in known) autoSelect += it.reference.id }
+                    group.files.forEach { known += it.reference.id }
+                }
                 _uiState.update { state ->
-                    val known = state.groups.flatMap { g -> g.files.map { it.reference.id } }.toSet()
-                    val autoSelect = scan.groups
-                        .flatMap { g -> g.files.drop(1) }
-                        .map { it.reference.id }
-                        .filter { it !in known }
                     state.copy(
                         groups = scan.groups,
                         selectedPaths = state.selectedPaths + autoSelect,
@@ -109,13 +122,14 @@ class DuplicatesViewModel @Inject constructor(
         val state = _uiState.value
         val targets = state.groups.flatMap { it.files }.filter { it.reference.id in state.selectedPaths }
         if (targets.isEmpty()) return
+        val targetPaths = targets.mapTo(HashSet()) { it.reference.id }
         operationEngine.enqueue(FileOperation.Trash(targets)) { result ->
             viewModelScope.launch {
-                pruneMissing()
+                pruneMissing { it in targetPaths }
                 _uiState.update { s ->
                     s.copy(
                         message = when (result.status) {
-                            OperationStatus.COMPLETED -> "Moved ${result.succeededCount} duplicate(s) to Recycle Bin."
+                            OperationStatus.COMPLETED -> "Moved ${FileFormatters.count(result.succeededCount, "duplicate")} to Recycle Bin."
                             else -> result.message ?: "Some files couldn't be moved."
                         },
                     )
@@ -124,12 +138,19 @@ class DuplicatesViewModel @Inject constructor(
         }
     }
 
-    /** Drops files that no longer exist (deleted here or anywhere else) and groups left with one copy. */
-    private suspend fun pruneMissing() {
+    /**
+     * Drops files that no longer exist (deleted here or anywhere else) and groups left with one copy.
+     * Only files whose path passes [mayBeAffected] are checked on disk.
+     */
+    private suspend fun pruneMissing(mayBeAffected: (String) -> Boolean) {
         val groups = _uiState.value.groups
         if (groups.isEmpty()) return
         val missing = withContext(Dispatchers.IO) {
-            groups.flatMap { it.files }.map { it.reference.id }.filterNot { File(it).exists() }.toSet()
+            groups.asSequence()
+                .flatMap { it.files }
+                .map { it.reference.id }
+                .filter { mayBeAffected(it) && !File(it).exists() }
+                .toSet()
         }
         if (missing.isEmpty()) return
         _uiState.update { s ->

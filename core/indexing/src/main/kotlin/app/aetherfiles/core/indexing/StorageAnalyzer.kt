@@ -7,7 +7,6 @@ import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.storage.local.LocalRootDiscoverer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -35,6 +34,7 @@ data class CategoryShare(
 class StorageAnalyzer @Inject constructor(
     private val dao: FileIndexDao,
     private val rootDiscoverer: LocalRootDiscoverer,
+    private val indexer: FileIndexer,
 ) {
     suspend fun volumes(): List<AnalyzedVolume> = withContext(Dispatchers.IO) {
         rootDiscoverer.discoverRoots().map { root ->
@@ -54,15 +54,13 @@ class StorageAnalyzer @Inject constructor(
     }
 
     suspend fun children(path: String, includeHidden: Boolean): List<SizedEntry> = withContext(Dispatchers.IO) {
-        dao.childrenBySize(path, includeHidden)
-            .filter { File(it.path).exists() }
+        indexer.withoutVanished(dao.childrenBySize(path, includeHidden))
             .map { SizedEntry(it.toFileEntry(), it.sizeBytes, it.itemCount) }
     }
 
     suspend fun largestFiles(rootPath: String, includeHidden: Boolean, limit: Int = 100): List<SizedEntry> =
         withContext(Dispatchers.IO) {
-            dao.largestFiles(rootPath, includeHidden, limit)
-                .filter { File(it.path).exists() }
+            indexer.withoutVanished(dao.largestFiles(rootPath, includeHidden, limit))
                 .map { SizedEntry(it.toFileEntry(), it.sizeBytes, 0) }
         }
 

@@ -32,6 +32,15 @@ data class ArchiveInspection(
     val entries: List<ArchiveEntryInfo>,
     val isEncrypted: Boolean,
     val totalUncompressedBytes: Long,
+    /** True when listing stopped at the entry cap, so [entries] and the totals are lower bounds. */
+    val isTruncated: Boolean = false,
+)
+
+/** Incremental listing snapshot for archives that must be decompressed to enumerate (tar.*). */
+data class ArchiveListingProgress(
+    val entries: List<ArchiveEntryInfo>,
+    val bytesRead: Long,
+    val totalBytes: Long,
 )
 
 data class ArchiveProgress(
@@ -39,6 +48,7 @@ data class ArchiveProgress(
     val processedEntries: Int,
     val totalEntries: Int,
     val bytesProcessed: Long,
+    val totalBytes: Long = -1L,
 )
 
 data class ArchiveSecurityLimits(

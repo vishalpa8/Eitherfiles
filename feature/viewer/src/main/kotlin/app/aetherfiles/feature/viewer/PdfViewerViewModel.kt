@@ -1,10 +1,10 @@
 package app.aetherfiles.feature.viewer
 
-import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import android.util.LruCache
 import androidx.core.graphics.createBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,8 +13,11 @@ import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.pdf.PdfEngine
 import app.aetherfiles.core.pdf.PdfException
 import dagger.hilt.android.lifecycle.HiltViewModel
-import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +28,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 data class PdfViewerUiState(
     val fileName: String = "",
@@ -41,7 +46,6 @@ data class PdfViewerUiState(
 
 @HiltViewModel
 class PdfViewerViewModel @Inject constructor(
-    @ApplicationContext private val context: Context,
     private val pdfEngine: PdfEngine,
     private val fileIndexer: FileIndexer,
 ) : ViewModel() {
@@ -51,10 +55,19 @@ class PdfViewerViewModel @Inject constructor(
 
     private val rendererMutex = Mutex()
     private var sourceFile: File? = null
-    private var tempUnlockedFile: File? = null
     private var currentPassword: String = ""
     private var pfd: ParcelFileDescriptor? = null
     private var renderer: PdfRenderer? = null
+    private var prefetchJob: Job? = null
+
+    @Volatile
+    private var cleared = false
+
+    private val pageCache = object : LruCache<PageKey, Bitmap>(
+        (Runtime.getRuntime().maxMemory() / 8).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+    ) {
+        override fun sizeOf(key: PageKey, value: Bitmap): Int = value.allocationByteCount
+    }
 
     fun load(file: File) {
         if (sourceFile?.absolutePath == file.absolutePath && renderer != null) return
@@ -119,11 +132,11 @@ class PdfViewerViewModel @Inject constructor(
         val parent = file.parentFile ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
-            val existing = parent.list()?.toSet().orEmpty()
             val stem = file.name.removeSuffix(".pdf").removeSuffix(".PDF")
-            val destName = FileFormatters.generateUniqueName("$stem (pages).pdf", false, existing)
-            val dest = File(parent, destName)
             runCatching {
+                val dest = withContext(Dispatchers.IO) {
+                    FileFormatters.uniqueSibling(parent, "$stem (pages).pdf", isDirectory = false)
+                }
                 pdfEngine.splitPdf(file, pageSpec, dest, currentPassword)
             }.onSuccess { out ->
                 parent.absolutePath.let(fileIndexer::refreshDirectory)
@@ -168,21 +181,25 @@ class PdfViewerViewModel @Inject constructor(
         }
     }
 
-    suspend fun renderPage(index: Int, targetWidthPx: Int): Bitmap? = withContext(Dispatchers.IO) {
-        rendererMutex.withLock {
-            val r = renderer ?: return@withContext null
-            if (index !in 0 until r.pageCount) return@withContext null
-            runCatching {
-                r.openPage(index).use { page ->
-                    val width = targetWidthPx.coerceIn(480, 1800)
-                    val height = ((page.height.toFloat() / page.width.toFloat().coerceAtLeast(1f)) * width)
-                        .toInt().coerceIn(200, 3200)
-                    val bitmap = createBitmap(width, height)
-                    bitmap.eraseColor(Color.WHITE)
-                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    bitmap
-                }
-            }.getOrNull()
+    /** Already-rendered bitmap for [index] at [targetWidthPx], without touching the renderer. */
+    fun cachedPage(index: Int, targetWidthPx: Int): Bitmap? = pageCache.get(PageKey(index, renderWidth(targetWidthPx)))
+
+    suspend fun renderPage(index: Int, targetWidthPx: Int): Bitmap? {
+        val key = PageKey(index, renderWidth(targetWidthPx))
+        pageCache.get(key)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            withRenderer { r ->
+                currentCoroutineContext().ensureActive()
+                pageCache.get(key) ?: renderLocked(r, key)?.also { pageCache.put(key, it) }
+            }
+        }
+    }
+
+    fun prefetch(indices: IntRange, targetWidthPx: Int) {
+        prefetchJob?.cancel()
+        if (indices.isEmpty()) return
+        prefetchJob = viewModelScope.launch {
+            for (index in indices) renderPage(index, targetWidthPx)
         }
     }
 
@@ -190,12 +207,67 @@ class PdfViewerViewModel @Inject constructor(
         _uiState.update { it.copy(message = null) }
     }
 
+    private fun renderWidth(targetWidthPx: Int): Int = targetWidthPx.coerceIn(MIN_RENDER_WIDTH, MAX_RENDER_WIDTH)
+
+    private fun renderLocked(r: PdfRenderer, key: PageKey): Bitmap? {
+        if (key.index !in 0 until r.pageCount) return null
+        return runCatching {
+            r.openPage(key.index).use { page ->
+                val aspect = page.height.toFloat() / page.width.toFloat().coerceAtLeast(1f)
+                var width = key.width
+                var height = (width * aspect).roundToInt().coerceAtLeast(1)
+                if (width.toLong() * height > MAX_PAGE_PIXELS) {
+                    val shrink = sqrt(MAX_PAGE_PIXELS.toDouble() / (width.toLong() * height))
+                    width = (width * shrink).toInt().coerceAtLeast(1)
+                    height = (height * shrink).toInt().coerceAtLeast(1)
+                }
+                val bitmap = createBitmap(width, height)
+                bitmap.eraseColor(Color.WHITE)
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                bitmap
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Runs [block] with the open renderer under [rendererMutex]. If the ViewModel was cleared while
+     * the lock was held, the last holder closes the renderer, since onCleared can't wait for the lock.
+     */
+    private suspend inline fun <T> withRenderer(block: (PdfRenderer) -> T?): T? {
+        try {
+            return rendererMutex.withLock {
+                val r = renderer
+                if (cleared || r == null) null else block(r)
+            }
+        } finally {
+            releaseIfCleared()
+        }
+    }
+
+    private fun releaseIfCleared() {
+        if (cleared && rendererMutex.tryLock()) {
+            try {
+                releaseRendererLocked()
+            } finally {
+                rendererMutex.unlock()
+            }
+        }
+    }
+
+    private fun releaseRendererLocked() {
+        runCatching { renderer?.close() }
+        runCatching { pfd?.close() }
+        renderer = null
+        pfd = null
+        pageCache.evictAll()
+    }
+
     private suspend fun openInternal(password: String) = withContext(Dispatchers.IO) {
         val file = sourceFile ?: return@withContext
-        closeRenderer()
         try {
             val inspection = pdfEngine.inspect(file)
             if (inspection.requiresPassword && password.isEmpty()) {
+                rendererMutex.withLock { releaseRendererLocked() }
                 _uiState.update {
                     it.copy(
                         isLoading = false,
@@ -208,33 +280,46 @@ class PdfViewerViewModel @Inject constructor(
             }
 
             val fileToRender: File = if (inspection.isEncrypted) {
-                val tmpDir = File(context.cacheDir, "pdf_view").apply { mkdirs() }
-                val tmp = File(tmpDir, "view_${System.nanoTime()}.pdf")
-                pdfEngine.decryptToTempFile(file, password, tmp)
-                tempUnlockedFile = tmp
-                currentPassword = password
-                tmp
+                pdfEngine.decryptedViewCopy(file, password).also { currentPassword = password }
             } else {
                 file
             }
 
-            rendererMutex.withLock {
-                val descriptor = ParcelFileDescriptor.open(fileToRender, ParcelFileDescriptor.MODE_READ_ONLY)
-                val pdfRenderer = PdfRenderer(descriptor)
-                pfd = descriptor
-                renderer = pdfRenderer
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        isEncrypted = inspection.isEncrypted,
-                        needsPassword = false,
-                        passwordError = null,
-                        pageCount = pdfRenderer.pageCount,
-                        error = null,
-                        renderVersion = it.renderVersion + 1,
-                    )
+            val descriptor = ParcelFileDescriptor.open(fileToRender, ParcelFileDescriptor.MODE_READ_ONLY)
+            val pdfRenderer = try {
+                PdfRenderer(descriptor)
+            } catch (t: Throwable) {
+                descriptor.close()
+                throw t
+            }
+            val installed = rendererMutex.withLock {
+                if (cleared) {
+                    false
+                } else {
+                    releaseRendererLocked()
+                    pfd = descriptor
+                    renderer = pdfRenderer
+                    true
                 }
             }
+            if (!installed) {
+                pdfRenderer.close()
+                descriptor.close()
+                return@withContext
+            }
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    isEncrypted = inspection.isEncrypted,
+                    needsPassword = false,
+                    passwordError = null,
+                    pageCount = pdfRenderer.pageCount,
+                    error = null,
+                    renderVersion = it.renderVersion + 1,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: PdfException.WrongPassword) {
             _uiState.update {
                 it.copy(
@@ -251,23 +336,22 @@ class PdfViewerViewModel @Inject constructor(
                     error = e.message ?: "Unable to open this PDF.",
                 )
             }
+        } finally {
+            releaseIfCleared()
         }
-    }
-
-    private suspend fun closeRenderer() {
-        rendererMutex.withLock {
-            runCatching { renderer?.close() }
-            runCatching { pfd?.close() }
-            renderer = null
-            pfd = null
-        }
-        tempUnlockedFile?.delete()
-        tempUnlockedFile = null
     }
 
     override fun onCleared() {
-        runCatching { renderer?.close() }
-        runCatching { pfd?.close() }
-        tempUnlockedFile?.delete()
+        cleared = true
+        prefetchJob?.cancel()
+        releaseIfCleared()
+    }
+
+    private data class PageKey(val index: Int, val width: Int)
+
+    private companion object {
+        const val MIN_RENDER_WIDTH = 320
+        const val MAX_RENDER_WIDTH = 4096
+        const val MAX_PAGE_PIXELS = 6_000_000L
     }
 }

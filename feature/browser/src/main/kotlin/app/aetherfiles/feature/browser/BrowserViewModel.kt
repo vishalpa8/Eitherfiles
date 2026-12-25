@@ -34,6 +34,7 @@ import app.aetherfiles.core.storage.StorageRegistry
 import app.aetherfiles.core.storage.local.LocalStorageProvider
 import app.aetherfiles.core.storage.permissions.PermissionCoordinator
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -43,6 +44,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
 
@@ -145,6 +147,7 @@ class BrowserViewModel @Inject constructor(
     private var initialized = false
     private val nestedSearchJobs = mutableMapOf<PaneId, Job>()
     private val openJobs = mutableMapOf<PaneId, Job>()
+    private val sortJobs = mutableMapOf<PaneId, Job>()
 
     /** Recently opened folder listings, so revisiting a folder never waits on storage. */
     private val listingCache = object : LinkedHashMap<String, List<FileEntry>>(32, 0.75f, true) {
@@ -289,6 +292,7 @@ class BrowserViewModel @Inject constructor(
         preserveFilter: Boolean = false,
     ) {
         nestedSearchJobs.remove(paneId)?.cancel()
+        sortJobs.remove(paneId)?.cancel()
         openJobs.remove(paneId)?.cancel()
         openJobs[paneId] = viewModelScope.launch {
             val previous = _uiState.value.pane(paneId)
@@ -297,15 +301,18 @@ class BrowserViewModel @Inject constructor(
             val cacheKey = listingKey(directory, showHidden)
             val sameDirectory = previous.currentDirectory == directory
             val instant = listingCache[cacheKey] ?: previous.rawEntries.takeIf { sameDirectory }
+            val instantVisible = instant?.let { entries ->
+                offMainIfLarge(entries.size) {
+                    applyFilterAndSort(entries, targetFilter.toFilterSpec(showHidden), _uiState.value.sortSpec)
+                }
+            }
 
             // Show the folder right away from memory; the live listing replaces it below.
             updatePane(paneId) {
                 it.copy(
                     currentDirectory = directory,
                     rawEntries = instant.orEmpty(),
-                    visibleEntries = instant?.let { entries ->
-                        applyFilterAndSort(entries, targetFilter.toFilterSpec(showHidden), _uiState.value.sortSpec)
-                    }.orEmpty(),
+                    visibleEntries = instantVisible.orEmpty(),
                     isLoading = true,
                     errorMessage = null,
                     isPermissionError = false,
@@ -336,16 +343,12 @@ class BrowserViewModel @Inject constructor(
             if (instant == null && directory.providerId == LocalStorageProvider.PROVIDER_ID) {
                 launch {
                     runCatching { indexedSearch.children(directory.id, showHidden) }.getOrNull()?.let { indexed ->
+                        val visible = offMainIfLarge(indexed.size) {
+                            applyFilterAndSort(indexed, targetFilter.toFilterSpec(showHidden), _uiState.value.sortSpec)
+                        }
                         updatePane(paneId) {
                             if (!it.isLoading || it.currentDirectory != directory) it
-                            else it.copy(
-                                rawEntries = indexed,
-                                visibleEntries = applyFilterAndSort(
-                                    indexed,
-                                    targetFilter.toFilterSpec(showHidden),
-                                    _uiState.value.sortSpec,
-                                ),
-                            )
+                            else it.copy(rawEntries = indexed, visibleEntries = visible)
                         }
                     }
                 }
@@ -358,11 +361,9 @@ class BrowserViewModel @Inject constructor(
                 onSuccess = { entries ->
                     listingCache[cacheKey] = entries
                     val state = _uiState.value
-                    val visible = applyFilterAndSort(
-                        entries = entries,
-                        filterSpec = targetFilter.toFilterSpec(state.showHiddenFiles),
-                        sortSpec = state.sortSpec,
-                    )
+                    val visible = offMainIfLarge(entries.size) {
+                        applyFilterAndSort(entries, targetFilter.toFilterSpec(state.showHiddenFiles), state.sortSpec)
+                    }
                     updatePane(paneId) {
                         it.copy(
                             currentDirectory = directory,
@@ -443,16 +444,9 @@ class BrowserViewModel @Inject constructor(
     }
 
     fun updateSort(sortSpec: SortSpec) {
-        _uiState.update { state ->
-            state.copy(
-                sortSpec = sortSpec,
-                primaryPane = state.primaryPane.copy(
-                    visibleEntries = FileFormatters.sortEntries(state.primaryPane.visibleEntries, sortSpec),
-                ),
-                secondaryPane = state.secondaryPane.copy(
-                    visibleEntries = FileFormatters.sortEntries(state.secondaryPane.visibleEntries, sortSpec),
-                ),
-            )
+        _uiState.update { it.copy(sortSpec = sortSpec) }
+        PaneId.entries.forEach { paneId ->
+            showVisible(paneId, _uiState.value.pane(paneId).visibleEntries) { FileFormatters.sortEntries(it, sortSpec) }
         }
     }
 
@@ -466,21 +460,7 @@ class BrowserViewModel @Inject constructor(
     }
 
     fun clearCurrentFolderFilter(paneId: PaneId) {
-        nestedSearchJobs.remove(paneId)?.cancel()
-        val state = _uiState.value
-        val resetFilter = FolderFilterState()
-        updatePane(paneId) { pane ->
-            pane.copy(
-                folderFilter = resetFilter,
-                isNestedSearching = false,
-                nestedScannedCount = 0,
-                visibleEntries = applyFilterAndSort(
-                    entries = pane.rawEntries,
-                    filterSpec = resetFilter.toFilterSpec(state.showHiddenFiles),
-                    sortSpec = state.sortSpec,
-                ),
-            )
-        }
+        updateFolderFilter(paneId, debounceMs = 0L) { FolderFilterState() }
     }
 
     private fun updateFolderFilter(
@@ -493,37 +473,13 @@ class BrowserViewModel @Inject constructor(
         val pane = state.pane(paneId)
         val nextFilter = transform(pane.folderFilter)
         val dir = pane.currentDirectory
+        val searchesSubfolders = nextFilter.isActive && dir != null
 
-        if (!nextFilter.isActive || dir == null) {
-            updatePane(paneId) { p ->
-                p.copy(
-                    folderFilter = nextFilter,
-                    isNestedSearching = false,
-                    nestedScannedCount = 0,
-                    visibleEntries = applyFilterAndSort(
-                        entries = p.rawEntries,
-                        filterSpec = nextFilter.toFilterSpec(state.showHiddenFiles),
-                        sortSpec = state.sortSpec,
-                    ),
-                )
-            }
-            return
-        }
-
-        // Immediate local preview + incremental nested search across subfolders
-        updatePane(paneId) { p ->
-            p.copy(
-                folderFilter = nextFilter,
-                isNestedSearching = true,
-                nestedScannedCount = 0,
-                visibleEntries = applyFilterAndSort(
-                    entries = p.rawEntries,
-                    filterSpec = nextFilter.toFilterSpec(state.showHiddenFiles),
-                    sortSpec = state.sortSpec,
-                ),
-            )
-        }
-        triggerNestedSearch(paneId, dir, nextFilter, debounceMs)
+        // The folder's own matches show at once; a nested search across subfolders follows.
+        updatePane(paneId) { it.copy(folderFilter = nextFilter, isNestedSearching = searchesSubfolders, nestedScannedCount = 0) }
+        val filterSpec = nextFilter.toFilterSpec(state.showHiddenFiles)
+        showVisible(paneId, pane.rawEntries) { applyFilterAndSort(it, filterSpec, state.sortSpec) }
+        if (searchesSubfolders) triggerNestedSearch(paneId, dir, nextFilter, debounceMs)
     }
 
     private fun triggerNestedSearch(
@@ -542,7 +498,9 @@ class BrowserViewModel @Inject constructor(
                 null
             }
             if (indexed != null) {
-                val sorted = FileFormatters.sortEntries(indexed, _uiState.value.sortSpec)
+                val sortSpec = _uiState.value.sortSpec
+                val sorted = offMainIfLarge(indexed.size) { FileFormatters.sortEntries(indexed, sortSpec) }
+                sortJobs.remove(paneId)?.cancel()
                 updatePane(paneId) { pane ->
                     if (pane.currentDirectory != directory) pane
                     else pane.copy(visibleEntries = sorted, isNestedSearching = false, nestedScannedCount = 0)
@@ -554,7 +512,8 @@ class BrowserViewModel @Inject constructor(
                 filter = filter.toFilterSpec(showHidden),
             ).collect { snapshot ->
                 val sortSpec = _uiState.value.sortSpec
-                val sorted = FileFormatters.sortEntries(snapshot.matches, sortSpec)
+                val sorted = offMainIfLarge(snapshot.matches.size) { FileFormatters.sortEntries(snapshot.matches, sortSpec) }
+                sortJobs.remove(paneId)?.cancel()
                 updatePane(paneId) { pane ->
                     if (pane.currentDirectory != directory) pane
                     else pane.copy(
@@ -618,7 +577,7 @@ class BrowserViewModel @Inject constructor(
         operationEngine.enqueue(FileOperation.Trash(targets)) { result ->
             viewModelScope.launch {
                 val msg = when (result.status) {
-                    OperationStatus.COMPLETED -> "Moved ${result.succeededCount} item(s) to Recycle Bin."
+                    OperationStatus.COMPLETED -> "Moved ${FileFormatters.count(result.succeededCount, "item")} to Recycle Bin."
                     OperationStatus.PARTIAL_FAILURE ->
                         "Moved ${result.succeededCount} to Recycle Bin, failed ${result.failedItems.size}: ${result.message}"
                     else -> result.message ?: "Unable to move to Recycle Bin."
@@ -637,14 +596,14 @@ class BrowserViewModel @Inject constructor(
         if (entries.isEmpty()) return
         operationEngine.setClipboard(ClipboardMode.COPY, entries)
         clearSelection(paneId)
-        showMessage("${entries.size} item(s) copied. Open a destination folder and tap Paste.")
+        showMessage("${FileFormatters.count(entries.size, "item")} copied. Open a destination folder and tap Paste.")
     }
 
     fun cutToClipboard(paneId: PaneId, entries: List<FileEntry>) {
         if (entries.isEmpty()) return
         operationEngine.setClipboard(ClipboardMode.CUT, entries)
         clearSelection(paneId)
-        showMessage("${entries.size} item(s) ready to move. Open a destination folder and tap Move Here.")
+        showMessage("${FileFormatters.count(entries.size, "item")} ready to move. Open a destination folder and tap Move Here.")
     }
 
     fun clearClipboard() {
@@ -663,7 +622,7 @@ class BrowserViewModel @Inject constructor(
             viewModelScope.launch {
                 val verb = if (clip.mode == ClipboardMode.COPY) "Copied" else "Moved"
                 val msg = when (result.status) {
-                    OperationStatus.COMPLETED -> "$verb ${result.succeededCount} item(s)."
+                    OperationStatus.COMPLETED -> "$verb ${FileFormatters.count(result.succeededCount, "item")}."
                     OperationStatus.PARTIAL_FAILURE ->
                         "$verb ${result.succeededCount}, failed ${result.failedItems.size}: ${result.message}"
                     OperationStatus.CANCELLED -> "Operation cancelled."
@@ -691,7 +650,7 @@ class BrowserViewModel @Inject constructor(
             viewModelScope.launch {
                 val verb = if (move) "Moved" else "Copied"
                 val msg = when (result.status) {
-                    OperationStatus.COMPLETED -> "$verb ${result.succeededCount} item(s) to other pane."
+                    OperationStatus.COMPLETED -> "$verb ${FileFormatters.count(result.succeededCount, "item")} to the other pane."
                     OperationStatus.PARTIAL_FAILURE ->
                         "$verb ${result.succeededCount}, failed ${result.failedItems.size}."
                     else -> result.message ?: "Transfer failed."
@@ -774,10 +733,7 @@ class BrowserViewModel @Inject constructor(
         clearSelection(paneId)
         viewModelScope.launch {
             _uiState.update { it.copy(toolBusyMessage = "Compressing to $cleanName…") }
-            val destFolder = File(dir.id)
-            val existing = destFolder.list()?.toSet().orEmpty()
-            val unique = FileFormatters.generateUniqueName(cleanName, isDirectory = false, existingNames = existing)
-            val destZip = File(destFolder, unique)
+            val destZip = FileFormatters.uniqueSibling(File(dir.id), cleanName, isDirectory = false)
             val sources = entries.map { File(it.reference.id) }
             runCatching {
                 archiveEngine.compressToZip(sources, destZip, password?.takeIf { it.isNotEmpty() })
@@ -798,13 +754,7 @@ class BrowserViewModel @Inject constructor(
         val archiveFile = File(entry.reference.id)
         val parentDir = archiveFile.parentFile ?: File(dir.id)
         val destDir = if (toSubfolder) {
-            val existing = parentDir.list()?.toSet().orEmpty()
-            val folderName = FileFormatters.generateUniqueName(
-                archiveEngine.defaultExtractFolderName(archiveFile.name),
-                isDirectory = true,
-                existingNames = existing,
-            )
-            File(parentDir, folderName)
+            FileFormatters.uniqueSibling(parentDir, archiveEngine.defaultExtractFolderName(archiveFile.name), isDirectory = true)
         } else {
             parentDir
         }
@@ -816,7 +766,7 @@ class BrowserViewModel @Inject constructor(
                 archiveEngine.extract(archiveFile, destDir, password = password)
             }.onSuccess { count ->
                 _uiState.update { it.copy(toolBusyMessage = null) }
-                showMessage("Extracted $count file(s).")
+                showMessage("Extracted ${FileFormatters.count(count, "file")}.")
                 openDirectory(paneId, dir, preserveFilter = true)
             }.onFailure { err ->
                 _uiState.update { it.copy(toolBusyMessage = null) }
@@ -844,10 +794,9 @@ class BrowserViewModel @Inject constructor(
         clearSelection(paneId)
         viewModelScope.launch {
             _uiState.update { it.copy(toolBusyMessage = "Merging ${entries.size} PDFs…") }
-            val destFolder = File(dir.id)
-            val unique = FileFormatters.generateUniqueName(cleanName, false, destFolder.list()?.toSet().orEmpty())
+            val dest = FileFormatters.uniqueSibling(File(dir.id), cleanName, isDirectory = false)
             runCatching {
-                pdfEngine.mergePdfs(entries.map { File(it.reference.id) }, File(destFolder, unique))
+                pdfEngine.mergePdfs(entries.map { File(it.reference.id) }, dest)
             }.onSuccess { out ->
                 _uiState.update { it.copy(toolBusyMessage = null) }
                 showMessage("Created \"${out.name}\".")
@@ -865,11 +814,10 @@ class BrowserViewModel @Inject constructor(
         val cleanName = outputName.trim().let { if (it.endsWith(".pdf", ignoreCase = true)) it else "$it.pdf" }
         clearSelection(paneId)
         viewModelScope.launch {
-            _uiState.update { it.copy(toolBusyMessage = "Creating PDF from ${entries.size} image(s)…") }
-            val destFolder = File(dir.id)
-            val unique = FileFormatters.generateUniqueName(cleanName, false, destFolder.list()?.toSet().orEmpty())
+            _uiState.update { it.copy(toolBusyMessage = "Creating PDF from ${FileFormatters.count(entries.size, "image")}…") }
+            val dest = FileFormatters.uniqueSibling(File(dir.id), cleanName, isDirectory = false)
             runCatching {
-                pdfEngine.imagesToPdf(entries.map { File(it.reference.id) }, File(destFolder, unique))
+                pdfEngine.imagesToPdf(entries.map { File(it.reference.id) }, dest)
             }.onSuccess { out ->
                 _uiState.update { it.copy(toolBusyMessage = null) }
                 showMessage("Created \"${out.name}\".")
@@ -941,6 +889,24 @@ class BrowserViewModel @Inject constructor(
         return FileFormatters.sortEntries(filtered, sortSpec)
     }
 
+    /** Sorting tens of thousands of entries costs whole frames, so big lists are worked on in the background. */
+    private suspend fun <T> offMainIfLarge(size: Int, work: () -> T): T =
+        if (size < BACKGROUND_SORT_MIN) work() else withContext(Dispatchers.Default) { work() }
+
+    /** Replaces a pane's visible list with [compute] of [input]; a newer request for the pane cancels an older one. */
+    private fun showVisible(paneId: PaneId, input: List<FileEntry>, compute: (List<FileEntry>) -> List<FileEntry>) {
+        sortJobs.remove(paneId)?.cancel()
+        if (input.size < BACKGROUND_SORT_MIN) {
+            val visible = compute(input)
+            updatePane(paneId) { it.copy(visibleEntries = visible) }
+            return
+        }
+        sortJobs[paneId] = viewModelScope.launch {
+            val visible = withContext(Dispatchers.Default) { compute(input) }
+            updatePane(paneId) { it.copy(visibleEntries = visible) }
+        }
+    }
+
     private fun showMessage(message: String) {
         _uiState.update { it.copy(snackbarMessage = message) }
     }
@@ -948,5 +914,6 @@ class BrowserViewModel @Inject constructor(
     private companion object {
         const val LISTING_CACHE_SIZE = 40
         const val INDEX_REFRESH_DELAY_MS = 2_000L
+        const val BACKGROUND_SORT_MIN = 2_000
     }
 }

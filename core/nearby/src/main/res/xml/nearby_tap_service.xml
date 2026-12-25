@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<host-apdu-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/nearby_tap_service"
+    android:requireDeviceUnlock="false">
+    <aid-group
+        android:category="other"
+        android:description="@string/nearby_tap_service">
+        <!-- F0 followed by "NEARVOLT": Nearvolt's ID, so the two apps pair; must match TapToPair.AID. -->
+        <aid-filter android:name="F04E454152564F4C54" />
+    </aid-group>
+</host-apdu-service>

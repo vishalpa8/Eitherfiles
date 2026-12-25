@@ -1,12 +1,10 @@
 package app.aetherfiles.feature.browser
 
-import app.aetherfiles.core.designsystem.components.AetherTextButton
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -32,11 +30,11 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
 import androidx.compose.material.icons.automirrored.outlined.NoteAdd
+import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.automirrored.outlined.ViewList
 import androidx.compose.material.icons.outlined.Add
@@ -66,10 +64,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
@@ -92,21 +87,25 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.aetherfiles.core.designsystem.components.AetherBar
 import app.aetherfiles.core.designsystem.components.AetherBreadcrumbBar
 import app.aetherfiles.core.designsystem.components.AetherCompactSearchField
 import app.aetherfiles.core.designsystem.components.AetherConfirmTrashDialog
 import app.aetherfiles.core.designsystem.components.AetherEmptyState
 import app.aetherfiles.core.designsystem.components.AetherErrorState
 import app.aetherfiles.core.designsystem.components.AetherFileThumbnail
+import app.aetherfiles.core.designsystem.components.AetherIconButton
+import app.aetherfiles.core.designsystem.components.AetherListRow
 import app.aetherfiles.core.designsystem.components.AetherLoadingState
+import app.aetherfiles.core.designsystem.components.AetherProgressBar
 import app.aetherfiles.core.designsystem.components.AetherRecentSearchRow
-import app.aetherfiles.core.designsystem.components.firstPage
-import app.aetherfiles.core.designsystem.components.rememberLoadOnScrollCount
+import app.aetherfiles.core.designsystem.components.AetherTextButton
+import app.aetherfiles.core.designsystem.theme.AetherShapes
+import app.aetherfiles.core.designsystem.theme.AetherSizes
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.ClipboardMode
@@ -115,6 +114,8 @@ import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.model.ViewMode
+import app.aetherfiles.core.storage.hasFilePath
+import app.aetherfiles.core.storage.localFilePath
 import app.aetherfiles.core.storage.local.LocalStorageProvider
 import app.aetherfiles.feature.viewer.PdfLockUnlockDialog
 
@@ -127,6 +128,7 @@ fun BrowserScreen(
     onOpenDrawer: () -> Unit,
     onOpenTransfers: () -> Unit,
     onOpenFileExternal: (FileEntry) -> Unit,
+    onSend: (List<FileEntry>) -> Unit,
     modifier: Modifier = Modifier,
     viewModel: BrowserViewModel = hiltViewModel(),
 ) {
@@ -216,7 +218,6 @@ fun BrowserScreen(
                                     onClick = { createDialogState = state.activePane to true },
                                     containerColor = palette.surfaceElevated,
                                     contentColor = palette.inkPrimary,
-                                    shape = RoundedCornerShape(12.dp),
                                 ) {
                                     Icon(Icons.Outlined.CreateNewFolder, contentDescription = "New folder")
                                 }
@@ -225,7 +226,6 @@ fun BrowserScreen(
                                 onClick = viewModel::clearClipboard,
                                 containerColor = palette.surfaceElevated,
                                 contentColor = palette.destructive,
-                                shape = RoundedCornerShape(12.dp),
                             ) {
                                 Icon(Icons.Outlined.Close, contentDescription = "Cancel clipboard")
                             }
@@ -235,7 +235,6 @@ fun BrowserScreen(
                                 onClick = { viewModel.pasteClipboardHere(state.activePane) },
                                 containerColor = palette.accent,
                                 contentColor = palette.accentOn,
-                                shape = RoundedCornerShape(16.dp),
                                 icon = { Icon(Icons.Outlined.ContentPaste, contentDescription = null) },
                                 text = {
                                     val label = if (clipboard.mode == ClipboardMode.COPY) {
@@ -254,7 +253,6 @@ fun BrowserScreen(
                             onClick = { showFabMenu = true },
                             containerColor = palette.accent,
                             contentColor = palette.accentOn,
-                            shape = RoundedCornerShape(16.dp),
                         ) {
                             Icon(Icons.Outlined.Add, contentDescription = "Quick actions")
                         }
@@ -331,6 +329,10 @@ fun BrowserScreen(
                         }
                     },
                     onDelete = { pendingTrash = state.activePane to activePane.selectedEntries },
+                    onSend = {
+                        onSend(activePane.selectedEntries)
+                        viewModel.clearSelection(state.activePane)
+                    },
                     onCompress = { compressDialogState = state.activePane to activePane.selectedEntries },
                     onLockUnlockPdf = {
                         activePane.selectedEntries.singleOrNull()?.let {
@@ -377,11 +379,7 @@ fun BrowserScreen(
             }
 
             if (activePane.isNestedSearching) {
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = palette.accent,
-                    trackColor = palette.surfaceSecondary,
-                )
+                AetherProgressBar(fraction = null, height = 2.dp)
             }
 
             // Active background transfer progress strip
@@ -393,7 +391,7 @@ fun BrowserScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
-                        modifier = Modifier.padding(horizontal = AetherSpacing.md, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = AetherSpacing.md, vertical = AetherSpacing.xs),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -413,16 +411,8 @@ fun BrowserScreen(
                                 color = palette.accent,
                             )
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        LinearProgressIndicator(
-                            progress = { op.fraction },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(4.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                            color = palette.accent,
-                            trackColor = palette.surfaceElevated,
-                        )
+                        Spacer(modifier = Modifier.height(AetherSpacing.xxs))
+                        AetherProgressBar(fraction = op.fraction)
                     }
                 }
             }
@@ -430,151 +420,73 @@ fun BrowserScreen(
             // Main single-pane or adaptive dual-pane body
             if (state.toolBusyMessage != null) {
                 Surface(color = palette.surfacePrimary) {
-                    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = AetherSpacing.md, vertical = 6.dp)) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = AetherSpacing.md, vertical = AetherSpacing.xs)) {
                         Text(
                             text = state.toolBusyMessage.orEmpty(),
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.inkSecondary,
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        LinearProgressIndicator(
-                            modifier = Modifier.fillMaxWidth().height(3.dp),
-                            color = palette.accent,
-                            trackColor = palette.surfaceSecondary,
-                        )
+                        Spacer(modifier = Modifier.height(AetherSpacing.xxs))
+                        AetherProgressBar(fraction = null)
                     }
                 }
             }
 
-            if (showDualPane) {
-                Row(modifier = Modifier.fillMaxSize()) {
-                    BrowserPaneContent(
-                        pane = state.primaryPane,
-                        isActive = state.activePane == PaneId.PRIMARY,
-                        viewMode = state.viewMode,
-                        favoriteKeys = state.favoriteKeys,
-                        canBrowseLocalDirectly = canBrowseLocal,
-                        showPaneHeader = true,
-                        onFocusPane = { viewModel.setActivePane(PaneId.PRIMARY) },
-                        onOpenDrawer = onOpenDrawer,
-                        onNavigateUp = { viewModel.navigateUp(PaneId.PRIMARY) },
-                        onBreadcrumbClick = { viewModel.openDirectory(PaneId.PRIMARY, it) },
-                        onEntryClick = { entry ->
-                            if (state.primaryPane.hasSelection) {
-                                viewModel.toggleSelection(PaneId.PRIMARY, entry)
-                            } else if (entry.isDirectory) {
-                                viewModel.openDirectory(PaneId.PRIMARY, entry.reference)
-                            } else {
-                                viewModel.recordSearch(activePane.folderFilter.query)
-                                onOpenFileExternal(entry)
-                            }
-                        },
-                        onEntryLongClick = { viewModel.toggleSelection(PaneId.PRIMARY, it) },
-                        onSetSelection = { viewModel.setSelection(PaneId.PRIMARY, it) },
-                        onCopyEntry = { viewModel.copyToClipboard(PaneId.PRIMARY, listOf(it)) },
-                        onCutEntry = { viewModel.cutToClipboard(PaneId.PRIMARY, listOf(it)) },
-                        onRenameEntry = { renameDialogState = PaneId.PRIMARY to it },
-                        onDeleteEntry = { pendingTrash = PaneId.PRIMARY to listOf(it) },
-                        onPropertiesEntry = viewModel::inspectProperties,
-                        onToggleFavorite = viewModel::toggleFavorite,
-                        isArchiveEntry = viewModel::isArchiveEntry,
-                        onExtractArchive = { extractDialogState = PaneId.PRIMARY to it },
-                        onPdfLockUnlock = { viewModel.startPdfLockOrUnlock(PaneId.PRIMARY, it) },
-                        onRetry = viewModel::refreshAll,
-                        onGrantPermission = {
-                            val intent = viewModel.buildAllFilesIntent()
-                            if (intent != null) allFilesLauncher.launch(intent)
-                            else mediaPermLauncher.launch(viewModel.runtimeMediaPermissions())
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight(),
-                    )
-                    VerticalDivider(color = palette.border)
-                    BrowserPaneContent(
-                        pane = state.secondaryPane,
-                        isActive = state.activePane == PaneId.SECONDARY,
-                        viewMode = state.viewMode,
-                        favoriteKeys = state.favoriteKeys,
-                        canBrowseLocalDirectly = canBrowseLocal,
-                        showPaneHeader = true,
-                        onFocusPane = { viewModel.setActivePane(PaneId.SECONDARY) },
-                        onOpenDrawer = onOpenDrawer,
-                        onNavigateUp = { viewModel.navigateUp(PaneId.SECONDARY) },
-                        onBreadcrumbClick = { viewModel.openDirectory(PaneId.SECONDARY, it) },
-                        onEntryClick = { entry ->
-                            if (state.secondaryPane.hasSelection) {
-                                viewModel.toggleSelection(PaneId.SECONDARY, entry)
-                            } else if (entry.isDirectory) {
-                                viewModel.openDirectory(PaneId.SECONDARY, entry.reference)
-                            } else {
-                                viewModel.recordSearch(activePane.folderFilter.query)
-                                onOpenFileExternal(entry)
-                            }
-                        },
-                        onEntryLongClick = { viewModel.toggleSelection(PaneId.SECONDARY, it) },
-                        onSetSelection = { viewModel.setSelection(PaneId.SECONDARY, it) },
-                        onCopyEntry = { viewModel.copyToClipboard(PaneId.SECONDARY, listOf(it)) },
-                        onCutEntry = { viewModel.cutToClipboard(PaneId.SECONDARY, listOf(it)) },
-                        onRenameEntry = { renameDialogState = PaneId.SECONDARY to it },
-                        onDeleteEntry = { pendingTrash = PaneId.SECONDARY to listOf(it) },
-                        onPropertiesEntry = viewModel::inspectProperties,
-                        onToggleFavorite = viewModel::toggleFavorite,
-                        isArchiveEntry = viewModel::isArchiveEntry,
-                        onExtractArchive = { extractDialogState = PaneId.SECONDARY to it },
-                        onPdfLockUnlock = { viewModel.startPdfLockOrUnlock(PaneId.SECONDARY, it) },
-                        onRetry = viewModel::refreshAll,
-                        onGrantPermission = {
-                            val intent = viewModel.buildAllFilesIntent()
-                            if (intent != null) allFilesLauncher.launch(intent)
-                            else mediaPermLauncher.launch(viewModel.runtimeMediaPermissions())
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight(),
-                    )
-                }
-            } else {
+            // One pane, built the same way for the single view and for each side of the dual view.
+            val paneContent: @Composable (PaneId, Boolean, Modifier) -> Unit = { paneId, dual, paneModifier ->
+                val pane = state.pane(paneId)
                 BrowserPaneContent(
-                    pane = state.primaryPane,
-                    isActive = true,
+                    pane = pane,
+                    isActive = !dual || state.activePane == paneId,
                     viewMode = state.viewMode,
                     favoriteKeys = state.favoriteKeys,
                     canBrowseLocalDirectly = canBrowseLocal,
-                    showPaneHeader = false,
-                    onFocusPane = { viewModel.setActivePane(PaneId.PRIMARY) },
+                    showPaneHeader = dual,
+                    onFocusPane = { viewModel.setActivePane(paneId) },
                     onOpenDrawer = onOpenDrawer,
-                    onNavigateUp = { viewModel.navigateUp(PaneId.PRIMARY) },
-                    onBreadcrumbClick = { viewModel.openDirectory(PaneId.PRIMARY, it) },
+                    onNavigateUp = { viewModel.navigateUp(paneId) },
+                    onBreadcrumbClick = { viewModel.openDirectory(paneId, it) },
                     onEntryClick = { entry ->
-                        if (state.primaryPane.hasSelection) {
-                            viewModel.toggleSelection(PaneId.PRIMARY, entry)
-                        } else if (entry.isDirectory) {
-                            viewModel.openDirectory(PaneId.PRIMARY, entry.reference)
-                        } else {
-                            viewModel.recordSearch(activePane.folderFilter.query)
-                            onOpenFileExternal(entry)
+                        when {
+                            pane.hasSelection -> viewModel.toggleSelection(paneId, entry)
+                            entry.isDirectory -> viewModel.openDirectory(paneId, entry.reference)
+                            else -> {
+                                viewModel.recordSearch(activePane.folderFilter.query)
+                                onOpenFileExternal(entry)
+                            }
                         }
                     },
-                    onEntryLongClick = { viewModel.toggleSelection(PaneId.PRIMARY, it) },
-                        onSetSelection = { viewModel.setSelection(PaneId.PRIMARY, it) },
-                    onCopyEntry = { viewModel.copyToClipboard(PaneId.PRIMARY, listOf(it)) },
-                    onCutEntry = { viewModel.cutToClipboard(PaneId.PRIMARY, listOf(it)) },
-                    onRenameEntry = { renameDialogState = PaneId.PRIMARY to it },
-                    onDeleteEntry = { pendingTrash = PaneId.PRIMARY to listOf(it) },
-                    onPropertiesEntry = viewModel::inspectProperties,
-                    onToggleFavorite = viewModel::toggleFavorite,
-                    isArchiveEntry = viewModel::isArchiveEntry,
-                    onExtractArchive = { extractDialogState = PaneId.PRIMARY to it },
-                    onPdfLockUnlock = { viewModel.startPdfLockOrUnlock(PaneId.PRIMARY, it) },
+                    onEntryLongClick = { viewModel.toggleSelection(paneId, it) },
+                    onSetSelection = { viewModel.setSelection(paneId, it) },
+                    actions = EntryActions(
+                        copy = { viewModel.copyToClipboard(paneId, listOf(it)) },
+                        cut = { viewModel.cutToClipboard(paneId, listOf(it)) },
+                        rename = { renameDialogState = paneId to it },
+                        delete = { pendingTrash = paneId to listOf(it) },
+                        properties = viewModel::inspectProperties,
+                        toggleFavorite = viewModel::toggleFavorite,
+                        isArchive = viewModel::isArchiveEntry,
+                        extract = { extractDialogState = paneId to it },
+                        pdfLockUnlock = { viewModel.startPdfLockOrUnlock(paneId, it) },
+                        send = { onSend(listOf(it)) },
+                    ),
                     onRetry = viewModel::refreshAll,
                     onGrantPermission = {
                         val intent = viewModel.buildAllFilesIntent()
                         if (intent != null) allFilesLauncher.launch(intent)
                         else mediaPermLauncher.launch(viewModel.runtimeMediaPermissions())
                     },
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = paneModifier,
                 )
+            }
+            if (showDualPane) {
+                Row(modifier = Modifier.fillMaxSize()) {
+                    paneContent(PaneId.PRIMARY, true, Modifier.weight(1f).fillMaxHeight())
+                    VerticalDivider(color = palette.border)
+                    paneContent(PaneId.SECONDARY, true, Modifier.weight(1f).fillMaxHeight())
+                }
+            } else {
+                paneContent(PaneId.PRIMARY, false, Modifier.fillMaxSize())
             }
         }
     }
@@ -696,7 +608,7 @@ fun BrowserScreen(
 
     imagesToPdfState?.let { (paneId, entries) ->
         OutputFileNameDialog(
-            title = "Create PDF from ${entries.size} image(s)",
+            title = "Create PDF from ${FileFormatters.count(entries.size, "image")}",
             label = "PDF name",
             defaultName = "Images",
             confirmLabel = "Create PDF",
@@ -725,72 +637,40 @@ private fun BrowserTopBar(
     onToggleDualPane: () -> Unit,
 ) {
     val palette = AetherTheme.palette
-    Surface(color = palette.surfacePrimary) {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = AetherSpacing.xs, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onOpenDrawer) {
-                    Icon(
-                        imageVector = Icons.Outlined.Menu,
-                        contentDescription = "Open navigation menu",
-                        tint = palette.inkPrimary,
-                    )
-                }
-                if (canNavigateUp) {
-                    IconButton(onClick = onNavigateUp) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                            contentDescription = "Parent folder",
-                            tint = palette.inkPrimary,
-                        )
-                    }
-                }
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = palette.inkPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 4.dp),
-                )
-                IconButton(onClick = onOpenSearch) {
-                    Icon(
-                        imageVector = Icons.Outlined.Search,
-                        contentDescription = "Search this folder",
-                        tint = if (hasActiveFilter) palette.accent else palette.inkPrimary,
-                    )
-                }
-                IconButton(onClick = onOpenSort) {
-                    Icon(
-                        Icons.AutoMirrored.Outlined.Sort,
-                        contentDescription = "Sort order",
-                        tint = palette.inkPrimary,
-                    )
-                }
-                IconButton(onClick = onToggleViewMode) {
-                    Icon(
-                        imageVector = if (viewMode == ViewMode.LIST) Icons.Outlined.GridView else Icons.AutoMirrored.Outlined.ViewList,
-                        contentDescription = "Switch layout",
-                        tint = palette.inkPrimary,
-                    )
-                }
-                if (isWideScreen) {
-                    IconButton(onClick = onToggleDualPane) {
-                        Icon(
-                            imageVector = Icons.Outlined.ViewColumn,
-                            contentDescription = "Toggle dual pane",
-                            tint = if (dualPaneEnabled) palette.accent else palette.inkSecondary,
-                        )
-                    }
-                }
-            }
-            HorizontalDivider(color = palette.border)
+    AetherBar {
+        AetherIconButton(Icons.Outlined.Menu, "Open navigation menu", onOpenDrawer)
+        if (canNavigateUp) {
+            AetherIconButton(Icons.AutoMirrored.Outlined.ArrowBack, "Parent folder", onNavigateUp)
+        }
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleLarge,
+            color = palette.inkPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = AetherSpacing.xxs),
+        )
+        AetherIconButton(
+            Icons.Outlined.Search,
+            "Search this folder",
+            onOpenSearch,
+            tint = if (hasActiveFilter) palette.accent else palette.inkPrimary,
+        )
+        AetherIconButton(Icons.AutoMirrored.Outlined.Sort, "Sort order", onOpenSort)
+        AetherIconButton(
+            if (viewMode == ViewMode.LIST) Icons.Outlined.GridView else Icons.AutoMirrored.Outlined.ViewList,
+            if (viewMode == ViewMode.LIST) "Show as grid" else "Show as list",
+            onToggleViewMode,
+        )
+        if (isWideScreen) {
+            AetherIconButton(
+                Icons.Outlined.ViewColumn,
+                if (dualPaneEnabled) "Show one pane" else "Show two panes",
+                onToggleDualPane,
+                tint = if (dualPaneEnabled) palette.accent else palette.inkSecondary,
+            )
         }
     }
 }
@@ -805,38 +685,19 @@ private fun BrowserSearchBar(
     onSubmit: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val palette = AetherTheme.palette
-    Surface(color = palette.surfacePrimary) {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = AetherSpacing.xs, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onOpenDrawer) {
-                    Icon(
-                        imageVector = Icons.Outlined.Menu,
-                        contentDescription = "Open navigation menu",
-                        tint = palette.inkPrimary,
-                    )
-                }
-                AetherCompactSearchField(
-                    value = query,
-                    onValueChange = onQueryChange,
-                    placeholder = "Search in $folderLabel",
-                    onSearch = onSubmit,
-                    modifier = Modifier.weight(1f),
-                )
-                IconButton(onClick = onClose) {
-                    Icon(Icons.Outlined.Close, contentDescription = "Close search", tint = palette.inkPrimary)
-                }
-            }
-            if (query.isEmpty()) {
-                AetherRecentSearchRow(searches = recentSearches, onSelect = onQueryChange)
-            }
-            HorizontalDivider(color = palette.border)
-        }
+    AetherBar {
+        AetherIconButton(Icons.Outlined.Menu, "Open navigation menu", onOpenDrawer)
+        AetherCompactSearchField(
+            value = query,
+            onValueChange = onQueryChange,
+            placeholder = "Search in $folderLabel",
+            onSearch = onSubmit,
+            modifier = Modifier.weight(1f),
+        )
+        AetherIconButton(Icons.Outlined.Close, "Close search", onClose)
+    }
+    if (query.isEmpty()) {
+        AetherRecentSearchRow(searches = recentSearches, onSelect = onQueryChange)
     }
 }
 
@@ -876,6 +737,7 @@ private fun SelectionActionBar(
     onFavorite: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit,
+    onSend: () -> Unit,
     onCompress: () -> Unit,
     onLockUnlockPdf: () -> Unit,
     onMergePdfs: () -> Unit,
@@ -884,140 +746,127 @@ private fun SelectionActionBar(
     val palette = AetherTheme.palette
     var showOverflow by remember { mutableStateOf(false) }
 
-    Surface(color = palette.accentSubtle) {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = AetherSpacing.xs, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+    AetherBar(color = palette.accentSubtle) {
+        AetherIconButton(Icons.Outlined.Close, "Clear selection", onClear)
+        Text(
+            text = "${selected.size} selected",
+            style = MaterialTheme.typography.titleMedium,
+            color = palette.inkPrimary,
+            modifier = Modifier.weight(1f).padding(horizontal = AetherSpacing.xxs),
+        )
+        AetherIconButton(
+            Icons.Outlined.ContentCopy,
+            if (showDualPaneActions) "Copy to other pane" else "Copy",
+            if (showDualPaneActions) onCopyOtherPane else onCopy,
+        )
+        AetherIconButton(
+            if (showDualPaneActions) Icons.AutoMirrored.Outlined.DriveFileMove else Icons.Outlined.ContentCut,
+            if (showDualPaneActions) "Move to other pane" else "Move",
+            if (showDualPaneActions) onMoveOtherPane else onCut,
+        )
+        if (selected.all { it.reference.hasFilePath }) {
+            AetherIconButton(Icons.AutoMirrored.Outlined.Send, "Send to nearby device", onSend)
+        }
+        AetherIconButton(Icons.Outlined.DeleteOutline, "Delete", onDelete, tint = palette.destructive)
+        Box {
+            AetherIconButton(Icons.Outlined.MoreVert, "More actions", { showOverflow = true })
+            DropdownMenu(
+                expanded = showOverflow,
+                onDismissRequest = { showOverflow = false },
+                containerColor = palette.surfaceElevated,
             ) {
-                IconButton(onClick = onClear) {
-                    Icon(Icons.Outlined.Close, contentDescription = "Clear selection", tint = palette.inkPrimary)
-                }
-                Text(
-                    text = "${selected.size} selected",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = palette.inkPrimary,
-                    modifier = Modifier.weight(1f),
+                DropdownMenuItem(
+                    text = { Text("Select All") },
+                    leadingIcon = { Icon(Icons.Outlined.SelectAll, null) },
+                    onClick = {
+                        showOverflow = false
+                        onSelectAll()
+                    },
                 )
-                IconButton(onClick = if (showDualPaneActions) onCopyOtherPane else onCopy) {
-                    Icon(Icons.Outlined.ContentCopy, contentDescription = "Copy", tint = palette.inkPrimary)
-                }
-                IconButton(onClick = if (showDualPaneActions) onMoveOtherPane else onCut) {
-                    Icon(
-                        imageVector = if (showDualPaneActions) Icons.AutoMirrored.Outlined.DriveFileMove else Icons.Outlined.ContentCut,
-                        contentDescription = "Move",
-                        tint = palette.inkPrimary,
+                if (selected.size == 1 && selected.first().capabilities.canRename) {
+                    DropdownMenuItem(
+                        text = { Text("Rename") },
+                        leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, null) },
+                        onClick = {
+                            showOverflow = false
+                            onRename()
+                        },
                     )
                 }
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete", tint = palette.destructive)
+                if (selected.size == 1) {
+                    DropdownMenuItem(
+                        text = { Text("Properties") },
+                        leadingIcon = { Icon(Icons.Outlined.Info, null) },
+                        onClick = {
+                            showOverflow = false
+                            onProperties()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Toggle Favorite") },
+                        leadingIcon = { Icon(Icons.Outlined.StarOutline, null) },
+                        onClick = {
+                            showOverflow = false
+                            onFavorite()
+                        },
+                    )
                 }
-                Box {
-                    IconButton(onClick = { showOverflow = true }) {
-                        Icon(Icons.Outlined.MoreVert, contentDescription = "More actions", tint = palette.inkPrimary)
-                    }
-                    DropdownMenu(
-                        expanded = showOverflow,
-                        onDismissRequest = { showOverflow = false },
-                        containerColor = palette.surfaceElevated,
-                    ) {
+                if (selected.none { it.isDirectory }) {
+                    DropdownMenuItem(
+                        text = { Text("Share") },
+                        leadingIcon = { Icon(Icons.Outlined.Share, null) },
+                        onClick = {
+                            showOverflow = false
+                            onShare()
+                        },
+                    )
+                }
+                val allLocal = selected.isNotEmpty() && selected.all {
+                    it.reference.providerId == LocalStorageProvider.PROVIDER_ID
+                }
+                if (allLocal) {
+                    DropdownMenuItem(
+                        text = { Text("Compress to ZIP") },
+                        leadingIcon = { Icon(Icons.Outlined.FolderZip, null) },
+                        onClick = {
+                            showOverflow = false
+                            onCompress()
+                        },
+                    )
+                    val allPdfs = selected.all { !it.isDirectory && it.extension.equals("pdf", ignoreCase = true) }
+                    val allImages = selected.all { !it.isDirectory && it.category == FileCategory.IMAGES }
+                    if (allPdfs && selected.size == 1) {
                         DropdownMenuItem(
-                            text = { Text("Select All") },
-                            leadingIcon = { Icon(Icons.Outlined.SelectAll, null) },
+                            text = { Text("Lock / Unlock PDF") },
+                            leadingIcon = { Icon(Icons.Outlined.Lock, null) },
                             onClick = {
                                 showOverflow = false
-                                onSelectAll()
+                                onLockUnlockPdf()
                             },
                         )
-                        if (selected.size == 1 && selected.first().capabilities.canRename) {
-                            DropdownMenuItem(
-                                text = { Text("Rename") },
-                                leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, null) },
-                                onClick = {
-                                    showOverflow = false
-                                    onRename()
-                                },
-                            )
-                        }
-                        if (selected.size == 1) {
-                            DropdownMenuItem(
-                                text = { Text("Properties") },
-                                leadingIcon = { Icon(Icons.Outlined.Info, null) },
-                                onClick = {
-                                    showOverflow = false
-                                    onProperties()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Toggle Favorite") },
-                                leadingIcon = { Icon(Icons.Outlined.StarOutline, null) },
-                                onClick = {
-                                    showOverflow = false
-                                    onFavorite()
-                                },
-                            )
-                        }
-                        if (selected.none { it.isDirectory }) {
-                            DropdownMenuItem(
-                                text = { Text("Share") },
-                                leadingIcon = { Icon(Icons.Outlined.Share, null) },
-                                onClick = {
-                                    showOverflow = false
-                                    onShare()
-                                },
-                            )
-                        }
-                        val allLocal = selected.isNotEmpty() && selected.all {
-                            it.reference.providerId == LocalStorageProvider.PROVIDER_ID
-                        }
-                        if (allLocal) {
-                            DropdownMenuItem(
-                                text = { Text("Compress to ZIP") },
-                                leadingIcon = { Icon(Icons.Outlined.FolderZip, null) },
-                                onClick = {
-                                    showOverflow = false
-                                    onCompress()
-                                },
-                            )
-                            val allPdfs = selected.all { !it.isDirectory && it.extension.equals("pdf", ignoreCase = true) }
-                            val allImages = selected.all { !it.isDirectory && it.category == FileCategory.IMAGES }
-                            if (allPdfs && selected.size == 1) {
-                                DropdownMenuItem(
-                                    text = { Text("Lock / Unlock PDF") },
-                                    leadingIcon = { Icon(Icons.Outlined.Lock, null) },
-                                    onClick = {
-                                        showOverflow = false
-                                        onLockUnlockPdf()
-                                    },
-                                )
-                            }
-                            if (allPdfs && selected.size >= 2) {
-                                DropdownMenuItem(
-                                    text = { Text("Merge PDFs") },
-                                    leadingIcon = { Icon(Icons.Outlined.PictureAsPdf, null) },
-                                    onClick = {
-                                        showOverflow = false
-                                        onMergePdfs()
-                                    },
-                                )
-                            }
-                            if (allImages) {
-                                DropdownMenuItem(
-                                    text = { Text("Create PDF") },
-                                    leadingIcon = { Icon(Icons.Outlined.PictureAsPdf, null) },
-                                    onClick = {
-                                        showOverflow = false
-                                        onImagesToPdf()
-                                    },
-                                )
-                            }
-                        }
+                    }
+                    if (allPdfs && selected.size >= 2) {
+                        DropdownMenuItem(
+                            text = { Text("Merge PDFs") },
+                            leadingIcon = { Icon(Icons.Outlined.PictureAsPdf, null) },
+                            onClick = {
+                                showOverflow = false
+                                onMergePdfs()
+                            },
+                        )
+                    }
+                    if (allImages) {
+                        DropdownMenuItem(
+                            text = { Text("Create PDF") },
+                            leadingIcon = { Icon(Icons.Outlined.PictureAsPdf, null) },
+                            onClick = {
+                                showOverflow = false
+                                onImagesToPdf()
+                            },
+                        )
                     }
                 }
             }
-            HorizontalDivider(color = palette.border)
         }
     }
 }
@@ -1037,15 +886,7 @@ private fun BrowserPaneContent(
     onEntryClick: (FileEntry) -> Unit,
     onEntryLongClick: (FileEntry) -> Unit,
     onSetSelection: (Set<String>) -> Unit,
-    onCopyEntry: (FileEntry) -> Unit,
-    onCutEntry: (FileEntry) -> Unit,
-    onRenameEntry: (FileEntry) -> Unit,
-    onDeleteEntry: (FileEntry) -> Unit,
-    onPropertiesEntry: (FileEntry) -> Unit,
-    onToggleFavorite: (FileEntry) -> Unit,
-    isArchiveEntry: (FileEntry) -> Boolean,
-    onExtractArchive: (FileEntry) -> Unit,
-    onPdfLockUnlock: (FileEntry) -> Unit,
+    actions: EntryActions,
     onRetry: () -> Unit,
     onGrantPermission: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1148,12 +989,6 @@ private fun BrowserPaneContent(
                         scrollMemory[folderKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
                     }
                 }
-                val shownCount = rememberLoadOnScrollCount(
-                    total = pane.visibleEntries.size,
-                    resetKey = pane.currentDirectory to pane.folderFilter.query,
-                    lastVisibleIndex = { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 },
-                    minimumCount = (scrollMemory[folderKey]?.first ?: 0) + 60,
-                )
                 val dragSelect = rememberDragToSelect(
                     keyAt = listState::keyAt,
                     onStart = onDragSelectStart,
@@ -1169,9 +1004,9 @@ private fun BrowserPaneContent(
                         top = AetherSpacing.xxs,
                         bottom = 104.dp,
                     ),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(AetherSizes.ListGap),
                 ) {
-                    items(pane.visibleEntries.firstPage(shownCount), key = { it.reference.stableKey }) { entry ->
+                    items(pane.visibleEntries, key = { it.reference.stableKey }) { entry ->
                         FileListRow(
                             entry = entry,
                             isSelected = entry.reference.stableKey in pane.selectedKeys,
@@ -1184,15 +1019,7 @@ private fun BrowserPaneContent(
                                 onFocusPane()
                                 onEntryLongClick(entry)
                             },
-                            onCopy = { onCopyEntry(entry) },
-                            onCut = { onCutEntry(entry) },
-                            onRename = { onRenameEntry(entry) },
-                            onDelete = { onDeleteEntry(entry) },
-                            onProperties = { onPropertiesEntry(entry) },
-                            onToggleFavorite = { onToggleFavorite(entry) },
-                            isArchive = isArchiveEntry(entry),
-                            onExtract = { onExtractArchive(entry) },
-                            onPdfLockUnlock = { onPdfLockUnlock(entry) },
+                            actions = actions,
                         )
                     }
                 }
@@ -1207,12 +1034,6 @@ private fun BrowserPaneContent(
                         scrollMemory[folderKey] = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
                     }
                 }
-                val shownCount = rememberLoadOnScrollCount(
-                    total = pane.visibleEntries.size,
-                    resetKey = pane.currentDirectory to pane.folderFilter.query,
-                    lastVisibleIndex = { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 },
-                    minimumCount = (scrollMemory[folderKey]?.first ?: 0) + 60,
-                )
                 val dragSelect = rememberDragToSelect(
                     keyAt = gridState::keyAt,
                     onStart = onDragSelectStart,
@@ -1229,10 +1050,10 @@ private fun BrowserPaneContent(
                         top = AetherSpacing.xxs,
                         bottom = 104.dp,
                     ),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
+                    verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
                 ) {
-                    items(pane.visibleEntries.firstPage(shownCount), key = { it.reference.stableKey }) { entry ->
+                    items(pane.visibleEntries, key = { it.reference.stableKey }) { entry ->
                         FileGridTile(
                             entry = entry,
                             isSelected = entry.reference.stableKey in pane.selectedKeys,
@@ -1252,6 +1073,20 @@ private fun BrowserPaneContent(
     }
 }
 
+/** What an item's menu can do, built once per pane so each action is wired in one place. */
+private class EntryActions(
+    val copy: (FileEntry) -> Unit,
+    val cut: (FileEntry) -> Unit,
+    val rename: (FileEntry) -> Unit,
+    val delete: (FileEntry) -> Unit,
+    val properties: (FileEntry) -> Unit,
+    val toggleFavorite: (FileEntry) -> Unit,
+    val isArchive: (FileEntry) -> Boolean,
+    val extract: (FileEntry) -> Unit,
+    val pdfLockUnlock: (FileEntry) -> Unit,
+    val send: (FileEntry) -> Unit,
+)
+
 private fun keysBetween(entries: List<FileEntry>, fromKey: String, toKey: String): Set<String> {
     val from = entries.indexOfFirst { it.reference.stableKey == fromKey }
     val to = entries.indexOfFirst { it.reference.stableKey == toKey }
@@ -1260,112 +1095,54 @@ private fun keysBetween(entries: List<FileEntry>, fromKey: String, toKey: String
 }
 
 @Composable
-private fun EntryThumbnail(entry: FileEntry, size: Dp) {
-    AetherFileThumbnail(
-        filePath = entry.reference.id.takeIf { entry.reference.providerId == LocalStorageProvider.PROVIDER_ID },
-        category = entry.category,
-        isDirectory = entry.isDirectory,
-        isPdf = entry.extension.equals("pdf", ignoreCase = true),
-        size = size,
-    )
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
 private fun FileListRow(
     entry: FileEntry,
     isSelected: Boolean,
     isFavorite: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    onCopy: () -> Unit,
-    onCut: () -> Unit,
-    onRename: () -> Unit,
-    onDelete: () -> Unit,
-    onProperties: () -> Unit,
-    onToggleFavorite: () -> Unit,
-    isArchive: Boolean,
-    onExtract: () -> Unit,
-    onPdfLockUnlock: () -> Unit,
+    actions: EntryActions,
 ) {
     val palette = AetherTheme.palette
-    val select = onLongClick
     var menuExpanded by remember { mutableStateOf(false) }
+    val menuAction: ((FileEntry) -> Unit) -> () -> Unit = { action ->
+        {
+            menuExpanded = false
+            action(entry)
+        }
+    }
+    val detail = if (entry.isDirectory) {
+        entry.childCount?.let { FileFormatters.count(it, "item") } ?: "Folder"
+    } else {
+        FileFormatters.formatBytes(entry.sizeBytes)
+    }
 
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = if (isSelected) palette.accentSubtle else palette.surfacePrimary,
-        border = BorderStroke(1.dp, if (isSelected) palette.accent else palette.borderSubtle),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick)
-            .semantics { onLongClick(label = "Select") { select(); true } },
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = AetherSpacing.sm, end = AetherSpacing.xxs, top = 10.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    AetherListRow(
+        title = entry.name,
+        subtitle = "$detail · ${FileFormatters.formatTimestamp(entry.lastModifiedEpochMs)}",
+        selected = isSelected,
+        onClick = onClick,
+        onLongClick = onLongClick,
+        leading = {
             if (isSelected) {
-                Box(
-                    modifier = Modifier.size(42.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.CheckCircle,
-                        contentDescription = "Selected",
-                        tint = palette.accent,
-                        modifier = Modifier.size(26.dp),
-                    )
+                Box(modifier = Modifier.size(AetherSizes.Thumbnail), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Outlined.CheckCircle, "Selected", tint = palette.accent, modifier = Modifier.size(24.dp))
                 }
             } else {
-                EntryThumbnail(entry = entry, size = 42.dp)
+                AetherFileThumbnail(entry, entry.localFilePath)
             }
-            Spacer(modifier = Modifier.width(AetherSpacing.sm))
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = entry.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = palette.inkPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    if (isFavorite) {
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Icon(
-                            imageVector = Icons.Outlined.Star,
-                            contentDescription = "Favorite",
-                            tint = palette.warmAccent,
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
-                }
-                val subtitle = if (entry.isDirectory) {
-                    val countText = entry.childCount?.let { "$it items" } ?: "Folder"
-                    "$countText · ${FileFormatters.formatTimestamp(entry.lastModifiedEpochMs)}"
-                } else {
-                    "${FileFormatters.formatBytes(entry.sizeBytes)} · ${FileFormatters.formatTimestamp(entry.lastModifiedEpochMs)}"
-                }
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.inkSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+        },
+        titleBadge = if (isFavorite) {
+            {
+                Spacer(modifier = Modifier.width(AetherSpacing.xxs))
+                Icon(Icons.Outlined.Star, "Favorite", tint = palette.warmAccent, modifier = Modifier.size(14.dp))
             }
+        } else {
+            null
+        },
+        trailing = {
             Box {
-                IconButton(onClick = { menuExpanded = true }) {
-                    Icon(
-                        imageVector = Icons.Outlined.MoreVert,
-                        contentDescription = "Item actions",
-                        tint = palette.inkSecondary,
-                    )
-                }
+                AetherIconButton(Icons.Outlined.MoreVert, "Actions for ${entry.name}", { menuExpanded = true }, tint = palette.inkSecondary)
                 DropdownMenu(
                     expanded = menuExpanded,
                     onDismissRequest = { menuExpanded = false },
@@ -1374,29 +1151,27 @@ private fun FileListRow(
                     DropdownMenuItem(
                         text = { Text("Copy") },
                         leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
-                        onClick = {
-                            menuExpanded = false
-                            onCopy()
-                        },
+                        onClick = menuAction(actions.copy),
                     )
                     if (entry.capabilities.canDelete) {
                         DropdownMenuItem(
                             text = { Text("Cut / Move") },
                             leadingIcon = { Icon(Icons.Outlined.ContentCut, null) },
-                            onClick = {
-                                menuExpanded = false
-                                onCut()
-                            },
+                            onClick = menuAction(actions.cut),
+                        )
+                    }
+                    if (entry.reference.hasFilePath) {
+                        DropdownMenuItem(
+                            text = { Text("Send to nearby device") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Send, null) },
+                            onClick = menuAction(actions.send),
                         )
                     }
                     if (entry.capabilities.canRename) {
                         DropdownMenuItem(
                             text = { Text("Rename") },
                             leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, null) },
-                            onClick = {
-                                menuExpanded = false
-                                onRename()
-                            },
+                            onClick = menuAction(actions.rename),
                         )
                     }
                     if (!entry.isDirectory &&
@@ -1406,55 +1181,39 @@ private fun FileListRow(
                         DropdownMenuItem(
                             text = { Text("Lock / Unlock PDF") },
                             leadingIcon = { Icon(Icons.Outlined.Lock, null) },
-                            onClick = {
-                                menuExpanded = false
-                                onPdfLockUnlock()
-                            },
+                            onClick = menuAction(actions.pdfLockUnlock),
                         )
                     }
-                    if (isArchive) {
+                    if (actions.isArchive(entry)) {
                         DropdownMenuItem(
                             text = { Text("Extract") },
                             leadingIcon = { Icon(Icons.Outlined.Unarchive, null) },
-                            onClick = {
-                                menuExpanded = false
-                                onExtract()
-                            },
+                            onClick = menuAction(actions.extract),
                         )
                     }
                     DropdownMenuItem(
                         text = { Text(if (isFavorite) "Remove Favorite" else "Add to Favorites") },
                         leadingIcon = { Icon(if (isFavorite) Icons.Outlined.Star else Icons.Outlined.StarOutline, null) },
-                        onClick = {
-                            menuExpanded = false
-                            onToggleFavorite()
-                        },
+                        onClick = menuAction(actions.toggleFavorite),
                     )
                     DropdownMenuItem(
                         text = { Text("Properties") },
                         leadingIcon = { Icon(Icons.Outlined.Info, null) },
-                        onClick = {
-                            menuExpanded = false
-                            onProperties()
-                        },
+                        onClick = menuAction(actions.properties),
                     )
                     if (entry.capabilities.canDelete) {
                         DropdownMenuItem(
                             text = { Text("Delete", color = palette.destructive) },
                             leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null, tint = palette.destructive) },
-                            onClick = {
-                                menuExpanded = false
-                                onDelete()
-                            },
+                            onClick = menuAction(actions.delete),
                         )
                     }
                 }
             }
-        }
-    }
+        },
+    )
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileGridTile(
     entry: FileEntry,
@@ -1465,25 +1224,25 @@ private fun FileGridTile(
     val palette = AetherTheme.palette
     val select = onLongClick
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = AetherShapes.small,
         color = if (isSelected) palette.accentSubtle else palette.surfacePrimary,
         border = BorderStroke(1.dp, if (isSelected) palette.accent else palette.borderSubtle),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(AetherShapes.small)
             .clickable(onClick = onClick)
             .semantics { onLongClick(label = "Select") { select(); true } },
     ) {
         Column(
             modifier = Modifier.padding(AetherSpacing.sm),
-            verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
+            verticalArrangement = Arrangement.spacedBy(AetherSpacing.xxs),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                EntryThumbnail(entry = entry, size = 44.dp)
+                AetherFileThumbnail(entry, entry.localFilePath)
                 if (isSelected) {
                     Icon(
                         imageVector = Icons.Outlined.CheckCircle,
@@ -1502,7 +1261,7 @@ private fun FileGridTile(
             )
             Text(
                 text = if (entry.isDirectory) {
-                    entry.childCount?.let { "$it items" } ?: "Folder"
+                    entry.childCount?.let { FileFormatters.count(it, "item") } ?: "Folder"
                 } else {
                     FileFormatters.formatBytes(entry.sizeBytes)
                 },

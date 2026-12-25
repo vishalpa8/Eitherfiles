@@ -1,29 +1,14 @@
 package app.aetherfiles.feature.browser
 
-import app.aetherfiles.core.designsystem.components.AetherButton
-import app.aetherfiles.core.designsystem.components.AetherOutlinedButton
-import app.aetherfiles.core.designsystem.components.AetherPasswordField
-import app.aetherfiles.core.designsystem.components.AetherTextButton
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import app.aetherfiles.core.designsystem.components.AetherDialog
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -35,6 +20,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.aetherfiles.core.designsystem.components.AetherButton
+import app.aetherfiles.core.designsystem.components.AetherButtonDefaults
+import app.aetherfiles.core.designsystem.components.AetherCancelButton
+import app.aetherfiles.core.designsystem.components.AetherChip
+import app.aetherfiles.core.designsystem.components.AetherDialog
+import app.aetherfiles.core.designsystem.components.AetherOutlinedButton
+import app.aetherfiles.core.designsystem.components.AetherPasswordField
+import app.aetherfiles.core.designsystem.components.AetherTextButton
+import app.aetherfiles.core.designsystem.components.AetherTextField
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.ConflictDecision
@@ -53,51 +47,20 @@ internal fun CreateItemDialog(
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
-    val palette = AetherTheme.palette
     var name by remember { mutableStateOf("") }
     val validationError = remember(name) {
         if (name.isEmpty()) null else FileFormatters.validateFileName(name).exceptionOrNull()?.message
     }
-
-    AetherDialog(
-        onDismissRequest = onDismiss,
-        containerColor = palette.surfaceElevated,
-        title = {
-            Text(
-                text = if (isFolder) "New Folder" else "New File",
-                color = palette.inkPrimary,
-            )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    singleLine = true,
-                    isError = validationError != null,
-                    label = { Text(if (isFolder) "Folder name" else "File name (e.g. notes.txt)") },
-                    supportingText = validationError?.let { msg -> { Text(msg) } },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        },
-        confirmButton = {
-            AetherButton(
-                enabled = name.isNotBlank() && validationError == null,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.accent,
-                    contentColor = palette.accentOn,
-                ),
-                onClick = { onConfirm(name.trim()) },
-            ) {
-                Text("Create")
-            }
-        },
-        dismissButton = {
-            AetherTextButton(onClick = onDismiss) {
-                Text("Cancel", color = palette.inkSecondary)
-            }
-        },
+    NameDialog(
+        title = if (isFolder) "New folder" else "New file",
+        label = if (isFolder) "Folder name" else "File name (e.g. notes.txt)",
+        name = name,
+        onNameChange = { name = it },
+        error = validationError,
+        confirmLabel = "Create",
+        canConfirm = name.isNotBlank() && validationError == null,
+        onDismiss = onDismiss,
+        onConfirm = { onConfirm(name.trim()) },
     )
 }
 
@@ -107,45 +70,67 @@ internal fun RenameDialog(
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
-    val palette = AetherTheme.palette
     var name by remember(entry) { mutableStateOf(entry.name) }
     val validationError = remember(name) {
-        if (name.isEmpty()) "Name cannot be empty."
-        else FileFormatters.validateFileName(name).exceptionOrNull()?.message
+        if (name.isEmpty()) "Name cannot be empty." else FileFormatters.validateFileName(name).exceptionOrNull()?.message
     }
+    NameDialog(
+        title = "Rename",
+        label = "New name",
+        name = name,
+        onNameChange = { name = it },
+        error = validationError,
+        confirmLabel = "Rename",
+        canConfirm = name.isNotBlank() && name.trim() != entry.name && validationError == null,
+        onDismiss = onDismiss,
+        onConfirm = { onConfirm(name.trim()) },
+    )
+}
 
+@Composable
+internal fun OutputFileNameDialog(
+    title: String,
+    label: String,
+    defaultName: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var name by remember { mutableStateOf(defaultName) }
+    NameDialog(
+        title = title,
+        label = label,
+        name = name,
+        onNameChange = { name = it },
+        error = null,
+        confirmLabel = confirmLabel,
+        canConfirm = name.isNotBlank(),
+        onDismiss = onDismiss,
+        onConfirm = { onConfirm(name.trim()) },
+    )
+}
+
+/** One name field with Cancel and a confirm button: the shape of every "name this" prompt. */
+@Composable
+private fun NameDialog(
+    title: String,
+    label: String,
+    name: String,
+    onNameChange: (String) -> Unit,
+    error: String?,
+    confirmLabel: String,
+    canConfirm: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
     AetherDialog(
         onDismissRequest = onDismiss,
-        containerColor = palette.surfaceElevated,
-        title = { Text("Rename", color = palette.inkPrimary) },
+        title = { Text(title, color = AetherTheme.palette.inkPrimary) },
         text = {
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                singleLine = true,
-                isError = validationError != null,
-                label = { Text("New name") },
-                supportingText = validationError?.let { msg -> { Text(msg) } },
-                modifier = Modifier.fillMaxWidth(),
-            )
+            AetherTextField(value = name, onValueChange = onNameChange, label = label, isError = error != null, supportingText = error)
         },
-        confirmButton = {
-            AetherButton(
-                enabled = name.isNotBlank() && name.trim() != entry.name && validationError == null,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.accent,
-                    contentColor = palette.accentOn,
-                ),
-                onClick = { onConfirm(name.trim()) },
-            ) {
-                Text("Rename")
-            }
-        },
-        dismissButton = {
-            AetherTextButton(onClick = onDismiss) {
-                Text("Cancel", color = palette.inkSecondary)
-            }
-        },
+        confirmButton = { AetherButton(enabled = canConfirm, onClick = onConfirm) { Text(confirmLabel) } },
+        dismissButton = { AetherCancelButton(onClick = onDismiss) },
     )
 }
 
@@ -158,45 +143,38 @@ internal fun SortDialog(
     val palette = AetherTheme.palette
     AetherDialog(
         onDismissRequest = onDismiss,
-        containerColor = palette.surfaceElevated,
-        title = { Text("Sort Order", color = palette.inkPrimary) },
+        title = { Text("Sort order", color = palette.inkPrimary) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(AetherSpacing.sm),
+                verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
             ) {
                 Text("Sort by", style = MaterialTheme.typography.titleSmall, color = palette.inkSecondary)
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
                 ) {
                     SortField.entries.forEach { field ->
-                        FilterChip(
+                        AetherChip(
+                            label = field.label,
                             selected = sortSpec.field == field,
                             onClick = { onUpdateSort(sortSpec.copy(field = field)) },
-                            label = { Text(field.label) },
                         )
                     }
                 }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
                     SortDirection.entries.forEach { dir ->
-                        FilterChip(
+                        AetherChip(
+                            label = when {
+                                sortSpec.field == SortField.MODIFIED && dir == SortDirection.DESCENDING -> "Newest first"
+                                sortSpec.field == SortField.MODIFIED && dir == SortDirection.ASCENDING -> "Oldest first"
+                                else -> dir.label
+                            },
                             selected = sortSpec.direction == dir,
                             onClick = { onUpdateSort(sortSpec.copy(direction = dir)) },
-                            label = {
-                                Text(
-                                    when {
-                                        sortSpec.field == SortField.MODIFIED && dir == SortDirection.DESCENDING -> "Newest first"
-                                        sortSpec.field == SortField.MODIFIED && dir == SortDirection.ASCENDING -> "Oldest first"
-                                        else -> dir.label
-                                    },
-                                )
-                            },
                         )
                     }
                 }
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -210,17 +188,7 @@ internal fun SortDialog(
                 }
             }
         },
-        confirmButton = {
-            AetherButton(
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.accent,
-                    contentColor = palette.accentOn,
-                ),
-                onClick = onDismiss,
-            ) {
-                Text("Done")
-            }
-        },
+        confirmButton = { AetherButton(onClick = onDismiss) { Text("Done") } },
     )
 }
 
@@ -233,7 +201,6 @@ internal fun FilePropertiesDialog(
     val entry = metadata.entry
     AetherDialog(
         onDismissRequest = onDismiss,
-        containerColor = palette.surfaceElevated,
         title = {
             Text(
                 text = entry.name,
@@ -245,14 +212,14 @@ internal fun FilePropertiesDialog(
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
             ) {
                 PropertyRow("Type", if (entry.isDirectory) "Folder" else (entry.mimeType ?: entry.category.label))
                 PropertyRow("Location", metadata.canonicalPath ?: metadata.contentUriString ?: entry.reference.displayPath)
                 if (!entry.isDirectory) {
                     PropertyRow("Size", "${FileFormatters.formatBytes(entry.sizeBytes)} (${entry.sizeBytes} bytes)")
-                } else if (entry.childCount != null) {
-                    PropertyRow("Items", "${entry.childCount} direct items")
+                } else {
+                    entry.childCount?.let { PropertyRow("Contains", FileFormatters.count(it, "item")) }
                 }
                 PropertyRow("Modified", FileFormatters.formatTimestamp(entry.lastModifiedEpochMs, includeTime = true))
                 metadata.createdEpochMs?.let {
@@ -270,9 +237,7 @@ internal fun FilePropertiesDialog(
             }
         },
         confirmButton = {
-            AetherTextButton(onClick = onDismiss) {
-                Text("Close", color = palette.accent)
-            }
+            AetherTextButton(onClick = onDismiss) { Text("Close", color = palette.accent) }
         },
     )
 }
@@ -296,11 +261,11 @@ internal fun ConflictResolutionDialog(
     var customName by remember(prompt.operationId, prompt.sourceEntry.name) {
         mutableStateOf(prompt.sourceEntry.name)
     }
+    val decide: (ConflictResolution) -> Unit = { onResolve(ConflictDecision(it, applyToAll = applyToAll)) }
 
     AetherDialog(
         onDismissRequest = { onResolve(ConflictDecision(ConflictResolution.SKIP)) },
-        containerColor = palette.surfaceElevated,
-        title = { Text("Item Already Exists", color = palette.inkPrimary) },
+        title = { Text("Item already exists", color = palette.inkPrimary) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
                 Text(
@@ -314,49 +279,32 @@ internal fun ConflictResolutionDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkSecondary,
                 )
-                OutlinedTextField(
-                    value = customName,
-                    onValueChange = { customName = it },
-                    singleLine = true,
-                    label = { Text("Custom name (optional)") },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                AetherTextField(value = customName, onValueChange = { customName = it }, label = "Custom name (optional)")
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = applyToAll, onCheckedChange = { applyToAll = it })
-                    Spacer(modifier = Modifier.width(4.dp))
                     Text("Apply to remaining conflicts", style = MaterialTheme.typography.bodySmall, color = palette.inkPrimary)
                 }
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AetherButton(
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
-                            onClick = { onResolve(ConflictDecision(ConflictResolution.KEEP_BOTH, applyToAll = applyToAll)) },
-                        ) { Text("Keep Both") }
-                        AetherOutlinedButton(
-                            modifier = Modifier.weight(1f),
-                            onClick = { onResolve(ConflictDecision(ConflictResolution.SKIP, applyToAll = applyToAll)) },
-                        ) { Text("Skip", color = palette.inkPrimary) }
+                Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+                    AetherButton(modifier = Modifier.weight(1f), onClick = { decide(ConflictResolution.KEEP_BOTH) }) {
+                        Text("Keep both")
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AetherOutlinedButton(
-                            modifier = Modifier.weight(1f),
-                            enabled = customName.isNotBlank() && customName != prompt.sourceEntry.name,
-                            onClick = {
-                                onResolve(
-                                    ConflictDecision(
-                                        resolution = ConflictResolution.RENAME,
-                                        customName = customName.trim(),
-                                    ),
-                                )
-                            },
-                        ) { Text("Rename", color = palette.accent) }
-                        AetherButton(
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = palette.destructive, contentColor = palette.destructiveOn),
-                            onClick = { onResolve(ConflictDecision(ConflictResolution.REPLACE, applyToAll = applyToAll)) },
-                        ) { Text("Replace") }
+                    AetherOutlinedButton(modifier = Modifier.weight(1f), onClick = { decide(ConflictResolution.SKIP) }) {
+                        Text("Skip", color = palette.inkPrimary)
                     }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+                    AetherOutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        enabled = customName.isNotBlank() && customName != prompt.sourceEntry.name,
+                        onClick = {
+                            onResolve(ConflictDecision(resolution = ConflictResolution.RENAME, customName = customName.trim()))
+                        },
+                    ) { Text("Rename", color = palette.accent) }
+                    AetherButton(
+                        modifier = Modifier.weight(1f),
+                        colors = AetherButtonDefaults.destructiveColors(),
+                        onClick = { decide(ConflictResolution.REPLACE) },
+                    ) { Text("Replace") }
                 }
             }
         },
@@ -371,41 +319,25 @@ internal fun CompressZipDialog(
     onDismiss: () -> Unit,
     onConfirm: (name: String, password: String?) -> Unit,
 ) {
-    val palette = AetherTheme.palette
     var name by remember { mutableStateOf(defaultName) }
     var password by remember { mutableStateOf("") }
 
     AetherDialog(
         onDismissRequest = onDismiss,
-        containerColor = palette.surfaceElevated,
-        title = { Text("Compress $itemCount item(s)", color = palette.inkPrimary) },
+        title = { Text("Compress ${FileFormatters.count(itemCount, "item")}", color = AetherTheme.palette.inkPrimary) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    singleLine = true,
-                    label = { Text("Archive name (.zip)") },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                AetherPasswordField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = "Password (optional)",
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                AetherTextField(value = name, onValueChange = { name = it }, label = "Archive name (.zip)")
+                AetherPasswordField(value = password, onValueChange = { password = it }, label = "Password (optional)")
             }
         },
         confirmButton = {
             AetherButton(
                 enabled = name.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
                 onClick = { onConfirm(name.trim(), password.takeIf { it.isNotEmpty() }) },
             ) { Text("Compress") }
         },
-        dismissButton = {
-            AetherTextButton(onClick = onDismiss) { Text("Cancel", color = palette.inkSecondary) }
-        },
+        dismissButton = { AetherCancelButton(onClick = onDismiss) },
     )
 }
 
@@ -418,34 +350,20 @@ internal fun ExtractArchiveDialog(
     val palette = AetherTheme.palette
     AetherDialog(
         onDismissRequest = onDismiss,
-        containerColor = palette.surfaceElevated,
         title = { Text("Extract archive", color = palette.inkPrimary) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.sm)) {
-                Text(
-                    text = archiveName,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = palette.inkSecondary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AetherOutlinedButton(
-                        onClick = { onExtract(false) },
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Extract here", color = palette.inkPrimary) }
-                    AetherButton(
-                        onClick = { onExtract(true) },
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
-                        modifier = Modifier.weight(1f),
-                    ) { Text("To folder") }
-                }
-            }
+            Text(
+                text = archiveName,
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.inkSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         },
-        confirmButton = {},
         dismissButton = {
-            AetherTextButton(onClick = onDismiss) { Text("Cancel", color = palette.inkSecondary) }
+            AetherOutlinedButton(onClick = { onExtract(false) }) { Text("Extract here", color = palette.inkPrimary) }
         },
+        confirmButton = { AetherButton(onClick = { onExtract(true) }) { Text("To new folder") } },
     )
 }
 
@@ -460,7 +378,6 @@ internal fun ArchivePasswordDialog(
     var password by remember { mutableStateOf("") }
     AetherDialog(
         onDismissRequest = onDismiss,
-        containerColor = palette.surfaceElevated,
         title = { Text("Archive password", color = palette.inkPrimary) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
@@ -471,56 +388,12 @@ internal fun ArchivePasswordDialog(
                     label = "Password",
                     isError = error != null,
                     supportingText = error,
-                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         },
         confirmButton = {
-            AetherButton(
-                enabled = password.isNotEmpty(),
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
-                onClick = { onConfirm(password) },
-            ) { Text("Extract") }
+            AetherButton(enabled = password.isNotEmpty(), onClick = { onConfirm(password) }) { Text("Extract") }
         },
-        dismissButton = {
-            AetherTextButton(onClick = onDismiss) { Text("Cancel", color = palette.inkSecondary) }
-        },
-    )
-}
-
-@Composable
-internal fun OutputFileNameDialog(
-    title: String,
-    label: String,
-    defaultName: String,
-    confirmLabel: String,
-    onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit,
-) {
-    val palette = AetherTheme.palette
-    var name by remember { mutableStateOf(defaultName) }
-    AetherDialog(
-        onDismissRequest = onDismiss,
-        containerColor = palette.surfaceElevated,
-        title = { Text(title, color = palette.inkPrimary) },
-        text = {
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                singleLine = true,
-                label = { Text(label) },
-                modifier = Modifier.fillMaxWidth(),
-            )
-        },
-        confirmButton = {
-            AetherButton(
-                enabled = name.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
-                onClick = { onConfirm(name.trim()) },
-            ) { Text(confirmLabel) }
-        },
-        dismissButton = {
-            AetherTextButton(onClick = onDismiss) { Text("Cancel", color = palette.inkSecondary) }
-        },
+        dismissButton = { AetherCancelButton(onClick = onDismiss) },
     )
 }
