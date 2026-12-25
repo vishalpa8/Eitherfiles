@@ -32,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
@@ -472,5 +473,170 @@ internal fun ConflictResolutionDialog(
             }
         },
         confirmButton = {},
+    )
+}
+
+@Composable
+internal fun CompressZipDialog(
+    defaultName: String,
+    itemCount: Int,
+    onDismiss: () -> Unit,
+    onConfirm: (name: String, password: String?) -> Unit,
+) {
+    val palette = AetherTheme.palette
+    var name by remember { mutableStateOf(defaultName) }
+    var password by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surfaceElevated,
+        title = { Text("Compress $itemCount item(s)", color = palette.inkPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    singleLine = true,
+                    label = { Text("Archive name (.zip)") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    label = { Text("Password (optional)") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = name.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
+                onClick = { onConfirm(name.trim(), password.takeIf { it.isNotEmpty() }) },
+            ) { Text("Compress") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = palette.inkSecondary) }
+        },
+    )
+}
+
+@Composable
+internal fun ExtractArchiveDialog(
+    archiveName: String,
+    onDismiss: () -> Unit,
+    onExtract: (toSubfolder: Boolean) -> Unit,
+) {
+    val palette = AetherTheme.palette
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surfaceElevated,
+        title = { Text("Extract archive", color = palette.inkPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.sm)) {
+                Text(
+                    text = archiveName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.inkSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { onExtract(false) },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Extract here", color = palette.inkPrimary) }
+                    Button(
+                        onClick = { onExtract(true) },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
+                        modifier = Modifier.weight(1f),
+                    ) { Text("To folder") }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = palette.inkSecondary) }
+        },
+    )
+}
+
+@Composable
+internal fun ArchivePasswordDialog(
+    archiveName: String,
+    error: String?,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    val palette = AetherTheme.palette
+    var password by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surfaceElevated,
+        title = { Text("Archive password", color = palette.inkPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+                Text(archiveName, style = MaterialTheme.typography.bodySmall, color = palette.inkSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    label = { Text("Password") },
+                    isError = error != null,
+                    supportingText = error?.let { msg -> { Text(msg) } },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = password.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
+                onClick = { onConfirm(password) },
+            ) { Text("Extract") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = palette.inkSecondary) }
+        },
+    )
+}
+
+@Composable
+internal fun OutputFileNameDialog(
+    title: String,
+    label: String,
+    defaultName: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    val palette = AetherTheme.palette
+    var name by remember { mutableStateOf(defaultName) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surfaceElevated,
+        title = { Text(title, color = palette.inkPrimary) },
+        text = {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                singleLine = true,
+                label = { Text(label) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            Button(
+                enabled = name.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.accentOn),
+                onClick = { onConfirm(name.trim()) },
+            ) { Text(confirmLabel) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = palette.inkSecondary) }
+        },
     )
 }

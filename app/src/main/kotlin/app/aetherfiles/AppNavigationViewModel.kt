@@ -4,6 +4,7 @@ import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.aetherfiles.core.database.preferences.AppPreferencesRepository
+import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.StorageLocation
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.operations.RecycleBinManager
@@ -84,5 +85,9 @@ class AppNavigationViewModel @Inject constructor(
     fun onAccessResult() {
         permissionCoordinator.refresh()
         refreshLocations()
+    }
+
+    fun recordRecentOpen(entry: FileEntry) {
+        viewModelScope.launch { storageRegistry.recordRecentAccess(entry) }
     }
 }

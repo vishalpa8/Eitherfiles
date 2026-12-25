@@ -1,0 +1,168 @@
+package app.aetherfiles.feature.viewer
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import app.aetherfiles.core.archive.ArchiveEngine
+import app.aetherfiles.core.archive.ArchiveEntryInfo
+import app.aetherfiles.core.archive.ArchiveException
+import app.aetherfiles.core.archive.ArchiveFormat
+import app.aetherfiles.core.indexing.FileIndexer
+import app.aetherfiles.core.model.FileFormatters
+import app.aetherfiles.core.model.StorageReference
+import app.aetherfiles.core.storage.local.LocalStorageProvider
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.File
+import javax.inject.Inject
+
+data class ArchiveViewerUiState(
+    val fileName: String = "",
+    val format: ArchiveFormat? = null,
+    val entries: List<ArchiveEntryInfo> = emptyList(),
+    val totalUncompressedBytes: Long = 0L,
+    val isEncrypted: Boolean = false,
+    val needsPassword: Boolean = false,
+    val passwordError: String? = null,
+    val isLoading: Boolean = true,
+    val isExtracting: Boolean = false,
+    val extractProgressText: String? = null,
+    val extractedDestination: StorageReference? = null,
+    val error: String? = null,
+    val message: String? = null,
+)
+
+@HiltViewModel
+class ArchiveViewerViewModel @Inject constructor(
+    private val archiveEngine: ArchiveEngine,
+    private val fileIndexer: FileIndexer,
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(ArchiveViewerUiState())
+    val uiState: StateFlow<ArchiveViewerUiState> = _uiState.asStateFlow()
+
+    private var archiveFile: File? = null
+    private var currentPassword: String? = null
+
+    fun load(file: File) {
+        if (archiveFile?.absolutePath == file.absolutePath && _uiState.value.entries.isNotEmpty()) return
+        archiveFile = file
+        currentPassword = null
+        _uiState.value = ArchiveViewerUiState(fileName = file.name, isLoading = true)
+        inspectInternal(password = null)
+    }
+
+    fun submitPassword(password: String) {
+        if (password.isEmpty()) return
+        currentPassword = password
+        _uiState.update { it.copy(isLoading = true, passwordError = null) }
+        inspectInternal(password)
+    }
+
+    fun extract(toSubfolder: Boolean, passwordOverride: String? = null) {
+        val file = archiveFile ?: return
+        val parent = file.parentFile ?: return
+        val pwd = passwordOverride ?: currentPassword
+        if (_uiState.value.isEncrypted && pwd.isNullOrEmpty()) {
+            _uiState.update { it.copy(needsPassword = true, passwordError = null) }
+            return
+        }
+        val destDir = if (toSubfolder) {
+            val existing = parent.list()?.toSet().orEmpty()
+            val folderName = FileFormatters.generateUniqueName(
+                archiveEngine.defaultExtractFolderName(file.name),
+                isDirectory = true,
+                existingNames = existing,
+            )
+            File(parent, folderName)
+        } else {
+            parent
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isExtracting = true, extractProgressText = "Extracting…", passwordError = null) }
+            runCatching {
+                archiveEngine.extract(file, destDir, password = pwd) { progress ->
+                    val label = if (progress.totalEntries > 0) {
+                        "Extracting ${progress.processedEntries} / ${progress.totalEntries} · ${progress.currentEntry}"
+                    } else {
+                        "Extracting ${progress.processedEntries} · ${progress.currentEntry}"
+                    }
+                    _uiState.update { it.copy(extractProgressText = label) }
+                }
+            }.onSuccess { count ->
+                parent.absolutePath.let(fileIndexer::refreshDirectory)
+                val ref = StorageReference(
+                    providerId = LocalStorageProvider.PROVIDER_ID,
+                    id = destDir.absolutePath,
+                    displayPath = destDir.absolutePath,
+                )
+                _uiState.update {
+                    it.copy(
+                        isExtracting = false,
+                        extractProgressText = null,
+                        extractedDestination = ref,
+                        message = "Extracted $count file(s) to ${destDir.name}.",
+                    )
+                }
+            }.onFailure { err ->
+                when (err) {
+                    is ArchiveException.PasswordRequired -> _uiState.update {
+                        it.copy(isExtracting = false, extractProgressText = null, needsPassword = true, passwordError = null)
+                    }
+                    is ArchiveException.WrongPassword -> _uiState.update {
+                        it.copy(isExtracting = false, extractProgressText = null, needsPassword = true, passwordError = "Incorrect password.")
+                    }
+                    else -> _uiState.update {
+                        it.copy(isExtracting = false, extractProgressText = null, message = err.message ?: "Extraction failed.")
+                    }
+                }
+            }
+        }
+    }
+
+    fun dismissPasswordPrompt() {
+        _uiState.update { it.copy(needsPassword = false, passwordError = null) }
+    }
+
+    fun dismissMessage() {
+        _uiState.update { it.copy(message = null) }
+    }
+
+    private fun inspectInternal(password: String?) {
+        val file = archiveFile ?: return
+        viewModelScope.launch {
+            runCatching {
+                archiveEngine.inspect(file, password)
+            }.onSuccess { info ->
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        format = info.format,
+                        entries = info.entries,
+                        totalUncompressedBytes = info.totalUncompressedBytes,
+                        isEncrypted = info.isEncrypted,
+                        needsPassword = false,
+                        passwordError = null,
+                        error = null,
+                    )
+                }
+            }.onFailure { err ->
+                when (err) {
+                    is ArchiveException.PasswordRequired -> _uiState.update {
+                        it.copy(isLoading = false, isEncrypted = true, needsPassword = true, passwordError = null)
+                    }
+                    is ArchiveException.WrongPassword -> _uiState.update {
+                        it.copy(isLoading = false, isEncrypted = true, needsPassword = true, passwordError = "Incorrect password.")
+                    }
+                    else -> _uiState.update {
+                        it.copy(isLoading = false, error = err.message ?: "Unable to open archive.")
+                    }
+                }
+            }
+        }
+    }
+}

@@ -72,6 +72,12 @@ import app.aetherfiles.feature.storage.DuplicatesScreen
 import app.aetherfiles.feature.storage.StorageAnalyzerScreen
 import app.aetherfiles.feature.transfers.RecycleBinScreen
 import app.aetherfiles.feature.transfers.TransfersScreen
+import app.aetherfiles.feature.viewer.ArchiveViewerScreen
+import app.aetherfiles.feature.viewer.ImageViewerScreen
+import app.aetherfiles.feature.viewer.PdfViewerScreen
+import app.aetherfiles.feature.viewer.TextViewerScreen
+import app.aetherfiles.feature.viewer.ViewerKind
+import app.aetherfiles.feature.viewer.ViewerRouter
 import kotlinx.coroutines.launch
 
 private enum class AppRoute {
@@ -83,6 +89,7 @@ private enum class AppRoute {
     RECYCLE_BIN,
     STORAGE_ANALYZER,
     DUPLICATES,
+    VIEWER,
 }
 
 private val fullScreenRoutes = setOf(
@@ -90,6 +97,7 @@ private val fullScreenRoutes = setOf(
     AppRoute.RECYCLE_BIN,
     AppRoute.STORAGE_ANALYZER,
     AppRoute.DUPLICATES,
+    AppRoute.VIEWER,
 )
 
 private enum class TopBarTab(
@@ -118,6 +126,7 @@ fun AetherAppRoot(
     val backStack = remember { mutableStateListOf(AppRoute.HOME) }
     val currentRoute = backStack.lastOrNull() ?: AppRoute.HOME
     var pendingBrowseTarget by remember { mutableStateOf<StorageReference?>(null) }
+    var viewedEntry by remember { mutableStateOf<FileEntry?>(null) }
 
     fun navigateTo(route: AppRoute) {
         if (backStack.lastOrNull() == route) return
@@ -151,6 +160,16 @@ fun AetherAppRoot(
     val navigateToLocation: (StorageReference) -> Unit = { reference ->
         pendingBrowseTarget = reference
         navigateTo(AppRoute.BROWSE)
+    }
+
+    val openFile: (FileEntry) -> Unit = { entry ->
+        if (ViewerRouter.classify(entry) != ViewerKind.EXTERNAL) {
+            navViewModel.recordRecentOpen(entry)
+            viewedEntry = entry
+            navigateTo(AppRoute.VIEWER)
+        } else {
+            onOpenFileExternal(entry)
+        }
     }
 
     LifecycleResumeEffect(Unit) {
@@ -361,7 +380,7 @@ fun AetherAppRoot(
                     SearchScreen(
                         onBack = ::navigateBack,
                         onOpenDirectory = navigateToLocation,
-                        onOpenFile = onOpenFileExternal,
+                        onOpenFile = openFile,
                     )
                 }
             }
@@ -384,7 +403,7 @@ fun AetherAppRoot(
                 ) {
                     StorageAnalyzerScreen(
                         onBack = ::navigateBack,
-                        onOpenFile = onOpenFileExternal,
+                        onOpenFile = openFile,
                     )
                 }
             }
@@ -396,8 +415,47 @@ fun AetherAppRoot(
                 ) {
                     DuplicatesScreen(
                         onBack = ::navigateBack,
-                        onOpenFile = onOpenFileExternal,
+                        onOpenFile = openFile,
                     )
+                }
+            }
+            AppRoute.VIEWER -> {
+                val entry = viewedEntry
+                if (entry == null) {
+                    navigateBack()
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .safeDrawingPadding(),
+                    ) {
+                        when (ViewerRouter.classify(entry)) {
+                            ViewerKind.PDF -> PdfViewerScreen(
+                                entry = entry,
+                                onBack = ::navigateBack,
+                                onOpenExternal = { onOpenFileExternal(entry) },
+                            )
+                            ViewerKind.ARCHIVE -> ArchiveViewerScreen(
+                                entry = entry,
+                                onBack = ::navigateBack,
+                                onOpenExtractedFolder = navigateToLocation,
+                            )
+                            ViewerKind.TEXT -> TextViewerScreen(
+                                entry = entry,
+                                onBack = ::navigateBack,
+                                onOpenExternal = { onOpenFileExternal(entry) },
+                            )
+                            ViewerKind.IMAGE -> ImageViewerScreen(
+                                entry = entry,
+                                onBack = ::navigateBack,
+                                onOpenExternal = { onOpenFileExternal(entry) },
+                            )
+                            ViewerKind.EXTERNAL -> {
+                                onOpenFileExternal(entry)
+                                navigateBack()
+                            }
+                        }
+                    }
                 }
             }
             else -> {
@@ -452,7 +510,7 @@ fun AetherAppRoot(
                                 onOpenDrawer = openDrawer,
                                 onOpenLocation = navigateToLocation,
                                 onOpenTransfers = { navigateTo(AppRoute.TRANSFERS) },
-                                onOpenFile = onOpenFileExternal,
+                                onOpenFile = openFile,
                             )
                             AppRoute.BROWSE -> BrowserScreen(
                                 isWideScreen = isWideScreen,
@@ -460,7 +518,7 @@ fun AetherAppRoot(
                                 initialLocation = pendingBrowseTarget,
                                 onOpenDrawer = openDrawer,
                                 onOpenTransfers = { navigateTo(AppRoute.TRANSFERS) },
-                                onOpenFileExternal = onOpenFileExternal,
+                                onOpenFileExternal = openFile,
                             )
                             AppRoute.TRANSFERS -> TransfersScreen(
                                 onOpenDrawer = openDrawer,

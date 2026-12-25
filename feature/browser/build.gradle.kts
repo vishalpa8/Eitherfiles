@@ -42,6 +42,9 @@ dependencies {
     implementation(project(":core:storage"))
     implementation(project(":core:operations"))
     implementation(project(":core:indexing"))
+    implementation(project(":core:archive"))
+    implementation(project(":core:pdf"))
+    implementation(project(":feature:viewer"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

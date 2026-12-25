@@ -44,16 +44,19 @@ import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
+import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.material.icons.outlined.Unarchive
 import androidx.compose.material.icons.outlined.ViewColumn
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -99,11 +102,13 @@ import app.aetherfiles.core.designsystem.components.rememberLoadOnScrollCount
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.ClipboardMode
+import app.aetherfiles.core.model.FileCategory
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.model.ViewMode
 import app.aetherfiles.core.storage.local.LocalStorageProvider
+import app.aetherfiles.feature.viewer.PdfLockUnlockDialog
 
 @Composable
 fun BrowserScreen(
@@ -129,6 +134,10 @@ fun BrowserScreen(
     var createDialogState by remember { mutableStateOf<Pair<PaneId, Boolean>?>(null) }
     var renameDialogState by remember { mutableStateOf<Pair<PaneId, FileEntry>?>(null) }
     var batchRenameState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
+    var compressDialogState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
+    var extractDialogState by remember { mutableStateOf<Pair<PaneId, FileEntry>?>(null) }
+    var mergePdfsState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
+    var imagesToPdfState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
     var showFabMenu by remember { mutableStateOf(false) }
 
     val allFilesLauncher = rememberLauncherForActivityResult(
@@ -319,6 +328,14 @@ fun BrowserScreen(
                         }
                     },
                     onDelete = { viewModel.moveToTrash(state.activePane, activePane.selectedEntries) },
+                    onCompress = { compressDialogState = state.activePane to activePane.selectedEntries },
+                    onLockUnlockPdf = {
+                        activePane.selectedEntries.singleOrNull()?.let {
+                            viewModel.startPdfLockOrUnlock(state.activePane, it)
+                        }
+                    },
+                    onMergePdfs = { mergePdfsState = state.activePane to activePane.selectedEntries },
+                    onImagesToPdf = { imagesToPdfState = state.activePane to activePane.selectedEntries },
                 )
             } else if (isSearchActive) {
                 BrowserSearchBar(
@@ -408,6 +425,24 @@ fun BrowserScreen(
             }
 
             // Main single-pane or adaptive dual-pane body
+            if (state.toolBusyMessage != null) {
+                Surface(color = palette.surfacePrimary) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = AetherSpacing.md, vertical = 6.dp)) {
+                        Text(
+                            text = state.toolBusyMessage.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth().height(3.dp),
+                            color = palette.accent,
+                            trackColor = palette.surfaceSecondary,
+                        )
+                    }
+                }
+            }
+
             if (showDualPane) {
                 Row(modifier = Modifier.fillMaxSize()) {
                     BrowserPaneContent(
@@ -438,6 +473,9 @@ fun BrowserScreen(
                         onDeleteEntry = { viewModel.moveToTrash(PaneId.PRIMARY, listOf(it)) },
                         onPropertiesEntry = viewModel::inspectProperties,
                         onToggleFavorite = viewModel::toggleFavorite,
+                        isArchiveEntry = viewModel::isArchiveEntry,
+                        onExtractArchive = { extractDialogState = PaneId.PRIMARY to it },
+                        onPdfLockUnlock = { viewModel.startPdfLockOrUnlock(PaneId.PRIMARY, it) },
                         onRetry = viewModel::refreshAll,
                         onGrantPermission = {
                             val intent = viewModel.buildAllFilesIntent()
@@ -477,6 +515,9 @@ fun BrowserScreen(
                         onDeleteEntry = { viewModel.moveToTrash(PaneId.SECONDARY, listOf(it)) },
                         onPropertiesEntry = viewModel::inspectProperties,
                         onToggleFavorite = viewModel::toggleFavorite,
+                        isArchiveEntry = viewModel::isArchiveEntry,
+                        onExtractArchive = { extractDialogState = PaneId.SECONDARY to it },
+                        onPdfLockUnlock = { viewModel.startPdfLockOrUnlock(PaneId.SECONDARY, it) },
                         onRetry = viewModel::refreshAll,
                         onGrantPermission = {
                             val intent = viewModel.buildAllFilesIntent()
@@ -517,6 +558,9 @@ fun BrowserScreen(
                     onDeleteEntry = { viewModel.moveToTrash(PaneId.PRIMARY, listOf(it)) },
                     onPropertiesEntry = viewModel::inspectProperties,
                     onToggleFavorite = viewModel::toggleFavorite,
+                    isArchiveEntry = viewModel::isArchiveEntry,
+                    onExtractArchive = { extractDialogState = PaneId.PRIMARY to it },
+                    onPdfLockUnlock = { viewModel.startPdfLockOrUnlock(PaneId.PRIMARY, it) },
                     onRetry = viewModel::refreshAll,
                     onGrantPermission = {
                         val intent = viewModel.buildAllFilesIntent()
@@ -584,6 +628,78 @@ fun BrowserScreen(
         ConflictResolutionDialog(
             prompt = conflict,
             onResolve = viewModel::resolveConflict,
+        )
+    }
+
+    state.pendingPdfLock?.let { prompt ->
+        PdfLockUnlockDialog(
+            isLocked = prompt.isLocked,
+            fileName = prompt.entry.name,
+            onDismiss = viewModel::dismissPdfLockPrompt,
+            onConfirm = { password, inPlace -> viewModel.confirmPdfLockOrUnlock(password, inPlace) },
+        )
+    }
+
+    compressDialogState?.let { (paneId, entries) ->
+        val defaultName = if (entries.size == 1) entries.first().name.substringBeforeLast('.') else "Archive"
+        CompressZipDialog(
+            defaultName = defaultName.ifBlank { "Archive" },
+            itemCount = entries.size,
+            onDismiss = { compressDialogState = null },
+            onConfirm = { name, password ->
+                compressDialogState = null
+                viewModel.compressSelection(paneId, entries, name, password)
+            },
+        )
+    }
+
+    extractDialogState?.let { (paneId, entry) ->
+        ExtractArchiveDialog(
+            archiveName = entry.name,
+            onDismiss = { extractDialogState = null },
+            onExtract = { toSubfolder ->
+                extractDialogState = null
+                viewModel.extractArchive(paneId, entry, toSubfolder)
+            },
+        )
+    }
+
+    state.pendingExtractPassword?.let { prompt ->
+        ArchivePasswordDialog(
+            archiveName = prompt.entry.name,
+            error = prompt.error,
+            onDismiss = viewModel::dismissExtractPasswordPrompt,
+            onConfirm = { pwd ->
+                viewModel.extractArchive(prompt.paneId, prompt.entry, prompt.toSubfolder, password = pwd)
+            },
+        )
+    }
+
+    mergePdfsState?.let { (paneId, entries) ->
+        OutputFileNameDialog(
+            title = "Merge ${entries.size} PDFs",
+            label = "Output PDF name",
+            defaultName = "Merged",
+            confirmLabel = "Merge",
+            onDismiss = { mergePdfsState = null },
+            onConfirm = { name ->
+                mergePdfsState = null
+                viewModel.mergePdfs(paneId, entries, name)
+            },
+        )
+    }
+
+    imagesToPdfState?.let { (paneId, entries) ->
+        OutputFileNameDialog(
+            title = "Create PDF from ${entries.size} image(s)",
+            label = "PDF name",
+            defaultName = "Images",
+            confirmLabel = "Create PDF",
+            onDismiss = { imagesToPdfState = null },
+            onConfirm = { name ->
+                imagesToPdfState = null
+                viewModel.createPdfFromImages(paneId, entries, name)
+            },
         )
     }
 }
@@ -755,6 +871,10 @@ private fun SelectionActionBar(
     onFavorite: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit,
+    onCompress: () -> Unit,
+    onLockUnlockPdf: () -> Unit,
+    onMergePdfs: () -> Unit,
+    onImagesToPdf: () -> Unit,
 ) {
     val palette = AetherTheme.palette
     var showOverflow by remember { mutableStateOf(false) }
@@ -844,6 +964,51 @@ private fun SelectionActionBar(
                                 },
                             )
                         }
+                        val allLocal = selected.isNotEmpty() && selected.all {
+                            it.reference.providerId == LocalStorageProvider.PROVIDER_ID
+                        }
+                        if (allLocal) {
+                            DropdownMenuItem(
+                                text = { Text("Compress to ZIP") },
+                                leadingIcon = { Icon(Icons.Outlined.FolderZip, null) },
+                                onClick = {
+                                    showOverflow = false
+                                    onCompress()
+                                },
+                            )
+                            val allPdfs = selected.all { !it.isDirectory && it.extension.equals("pdf", ignoreCase = true) }
+                            val allImages = selected.all { !it.isDirectory && it.category == FileCategory.IMAGES }
+                            if (allPdfs && selected.size == 1) {
+                                DropdownMenuItem(
+                                    text = { Text("Lock / Unlock PDF") },
+                                    leadingIcon = { Icon(Icons.Outlined.Lock, null) },
+                                    onClick = {
+                                        showOverflow = false
+                                        onLockUnlockPdf()
+                                    },
+                                )
+                            }
+                            if (allPdfs && selected.size >= 2) {
+                                DropdownMenuItem(
+                                    text = { Text("Merge PDFs") },
+                                    leadingIcon = { Icon(Icons.Outlined.PictureAsPdf, null) },
+                                    onClick = {
+                                        showOverflow = false
+                                        onMergePdfs()
+                                    },
+                                )
+                            }
+                            if (allImages) {
+                                DropdownMenuItem(
+                                    text = { Text("Create PDF") },
+                                    leadingIcon = { Icon(Icons.Outlined.PictureAsPdf, null) },
+                                    onClick = {
+                                        showOverflow = false
+                                        onImagesToPdf()
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -872,6 +1037,9 @@ private fun BrowserPaneContent(
     onDeleteEntry: (FileEntry) -> Unit,
     onPropertiesEntry: (FileEntry) -> Unit,
     onToggleFavorite: (FileEntry) -> Unit,
+    isArchiveEntry: (FileEntry) -> Boolean,
+    onExtractArchive: (FileEntry) -> Unit,
+    onPdfLockUnlock: (FileEntry) -> Unit,
     onRetry: () -> Unit,
     onGrantPermission: () -> Unit,
     modifier: Modifier = Modifier,
@@ -985,6 +1153,9 @@ private fun BrowserPaneContent(
                             onDelete = { onDeleteEntry(entry) },
                             onProperties = { onPropertiesEntry(entry) },
                             onToggleFavorite = { onToggleFavorite(entry) },
+                            isArchive = isArchiveEntry(entry),
+                            onExtract = { onExtractArchive(entry) },
+                            onPdfLockUnlock = { onPdfLockUnlock(entry) },
                         )
                     }
                 }
@@ -1054,6 +1225,9 @@ private fun FileListRow(
     onDelete: () -> Unit,
     onProperties: () -> Unit,
     onToggleFavorite: () -> Unit,
+    isArchive: Boolean,
+    onExtract: () -> Unit,
+    onPdfLockUnlock: () -> Unit,
 ) {
     val palette = AetherTheme.palette
     var menuExpanded by remember { mutableStateOf(false) }
@@ -1161,6 +1335,29 @@ private fun FileListRow(
                             onClick = {
                                 menuExpanded = false
                                 onRename()
+                            },
+                        )
+                    }
+                    if (!entry.isDirectory &&
+                        entry.reference.providerId == LocalStorageProvider.PROVIDER_ID &&
+                        entry.extension.equals("pdf", ignoreCase = true)
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Lock / Unlock PDF") },
+                            leadingIcon = { Icon(Icons.Outlined.Lock, null) },
+                            onClick = {
+                                menuExpanded = false
+                                onPdfLockUnlock()
+                            },
+                        )
+                    }
+                    if (isArchive) {
+                        DropdownMenuItem(
+                            text = { Text("Extract") },
+                            leadingIcon = { Icon(Icons.Outlined.Unarchive, null) },
+                            onClick = {
+                                menuExpanded = false
+                                onExtract()
                             },
                         )
                     }

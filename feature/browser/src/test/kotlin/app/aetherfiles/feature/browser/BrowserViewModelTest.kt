@@ -1,8 +1,10 @@
 package app.aetherfiles.feature.browser
 
+import app.aetherfiles.core.archive.ArchiveEngine
 import app.aetherfiles.core.database.preferences.AppPreferencesRepository
 import app.aetherfiles.core.indexing.FileIndexer
 import app.aetherfiles.core.indexing.IndexedSearch
+import app.aetherfiles.core.pdf.PdfEngine
 import app.aetherfiles.core.model.AppPreferences
 import app.aetherfiles.core.model.FileCapabilities
 import app.aetherfiles.core.model.FileCategory
@@ -122,7 +124,10 @@ class BrowserViewModelTest {
             coEvery { search(any(), any(), any(), any(), any()) } returns null
         }
 
-        val vm = BrowserViewModel(registry, engine, searchEngine, permissions, prefs, indexer, indexedSearch)
+        val archiveEngine = mockk<ArchiveEngine>(relaxed = true)
+        val pdfEngine = mockk<PdfEngine>(relaxed = true)
+
+        val vm = BrowserViewModel(registry, engine, searchEngine, permissions, prefs, indexer, indexedSearch, archiveEngine, pdfEngine)
         advanceUntilIdle()
 
         // Default sort: folders first, latest modified first (newest on top)

@@ -111,10 +111,10 @@
 - [x] Duplicate finder (Tools): size match from the index → head/tail 64 KB hash → full SHA-256; files ≥ 100 KB; oldest copy kept, extras pre-selected and moved to the Recycle Bin.
 - [x] Batch rename: multi-select → Rename All (find/replace, add before/after, numbering) with live preview and conflict checks.
 
-### Phase 4 — Productivity Tools (Planned)
-- [ ] Archive engine (ZIP/ZIP64/AES/7Z/TAR/GZIP/XZ/Zstd) with Zip Slip & archive bomb protection
-- [ ] PDF viewer & tools (merge, split, rotate, reorder, protect/unlock, images-to-PDF)
-- [ ] Built-in text/code/Markdown/JSON/EXIF previews
+### Phase 4 — Productivity Tools (Completed)
+- [x] `:core:archive` — Multi-format archive engine (ZIP/ZIP64/AES-256 via Zip4j; 7Z/TAR/TAR.GZ/TAR.BZ2/TAR.XZ/TAR.ZST/GZIP/BZIP2/XZ/ZSTD via Commons Compress, XZ & Zstd-JNI) with canonical Zip Slip containment and archive bomb guards (entry count, max total bytes, expansion ratio).
+- [x] `:core:pdf` — Streamed, temp-file-backed PdfBox-Android toolkit: AES-256 Lock & Unlock (atomic in-place replace or collision-safe copy), Merge PDFs, Split/Extract pages, Rotate, Reorder, and Images-to-PDF.
+- [x] `:feature:viewer` — Clean built-in viewers for PDFs (`PdfRenderer` + zoom + Lock/Unlock + page tools), Archives (entry inspection + Extract here / to folder + password prompt), Text/Code/Markdown/JSON (pretty JSON, inline find, bounded read, edit & atomic save), and Images (zoom + EXIF metadata). Contextually integrated across Browser menus and file open routing.
 
 **PDF Lock / Unlock (replaces the Nearvolt app's PDF tool).** Nearvolt uses Rust `lopdf` with AES-256 (V5), the same user/owner password, all permissions and encrypted metadata, always writing a new `name-locked.pdf` / `name-unlocked.pdf` via `.part` + rename. Keep that crypto profile, but improve on it:
 - Kotlin implementation with PdfBox-Android (`StandardProtectionPolicy`, AES-256) in `:core:pdf`, streamed from disk (no 200 MB in-memory limit), cancellable, run through `FileOperationEngine`.
