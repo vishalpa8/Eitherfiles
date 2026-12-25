@@ -1,0 +1,209 @@
+package app.aetherfiles.core.operations
+
+import app.aetherfiles.core.model.OperationItemRecord
+import app.aetherfiles.core.model.OperationJournalRecord
+import app.aetherfiles.core.model.OperationStatus
+import app.aetherfiles.core.model.StorageReference
+import app.aetherfiles.core.model.TrashItem
+import app.aetherfiles.core.storage.local.LocalRootDiscoverer
+import app.aetherfiles.core.storage.local.LocalRootInfo
+import app.aetherfiles.core.storage.local.LocalStorageProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class RecycleBinManagerTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private lateinit var workRoot: File
+    private lateinit var trashRoot: File
+    private lateinit var localProvider: LocalStorageProvider
+    private lateinit var trashStore: InMemoryTrashStore
+    private lateinit var journal: TestJournalStore
+    private lateinit var manager: RecycleBinManager
+    private lateinit var workRef: StorageReference
+
+    @Before
+    fun setUp() {
+        workRoot = tempFolder.newFolder("work")
+        trashRoot = tempFolder.newFolder("trash")
+        localProvider = LocalStorageProvider(
+            LocalRootDiscoverer {
+                listOf(LocalRootInfo("work", "Work", workRoot.absolutePath, workRoot, isPrimary = true, isRemovable = false))
+            },
+        )
+        trashStore = InMemoryTrashStore()
+        journal = TestJournalStore()
+        manager = RecycleBinManager(
+            trashRootProvider = TrashRootProvider { trashRoot },
+            trashStore = trashStore,
+            providerLookup = ProviderLookup { localProvider },
+            retentionDaysProvider = { 30 },
+            ioDispatcher = Dispatchers.IO,
+        )
+        workRef = StorageReference(LocalStorageProvider.PROVIDER_ID, workRoot.absolutePath, workRoot.absolutePath)
+    }
+
+    @Test
+    fun moveToTrashAndRestore_recreatesMissingParentAndAvoidsOverwrite() = runTest {
+        val docs = File(workRoot, "Docs").apply { mkdirs() }
+        val file = File(docs, "contract.txt").apply { writeText("v1-important") }
+        val entry = localProvider.stat(
+            StorageReference(LocalStorageProvider.PROVIDER_ID, file.absolutePath, file.absolutePath),
+        ).getOrThrow().entry
+
+        val trashResult = manager.moveToTrash(listOf(entry))
+        assertEquals(OperationStatus.COMPLETED, trashResult.status)
+        assertFalse(file.exists())
+        assertEquals(1, trashStore.getAll().size)
+
+        // Delete original parent directory AND recreate a colliding file to test safe restore
+        assertTrue(docs.delete())
+        docs.mkdirs()
+        File(docs, "contract.txt").writeText("v2-newer")
+
+        val trashedItem = trashStore.getAll().first()
+        val restoredRef = manager.restore(trashedItem).getOrThrow()
+        assertEquals("v2-newer", File(docs, "contract.txt").readText())
+        assertEquals("v1-important", File(restoredRef.id).readText())
+        assertTrue(File(restoredRef.id).name.contains("(1)"))
+        assertTrue(trashStore.getAll().isEmpty())
+    }
+
+    @Test
+    fun restoreToAlternativeLocation_restoresRecursiveDirectoryTree() = runTest {
+        val altDest = File(workRoot, "AltRestore").apply { mkdirs() }
+        val srcFolder = File(workRoot, "Album").apply { mkdirs() }
+        File(srcFolder, "photo.jpg").writeText("jpeg-bytes")
+        val entry = localProvider.stat(
+            StorageReference(LocalStorageProvider.PROVIDER_ID, srcFolder.absolutePath, srcFolder.absolutePath),
+        ).getOrThrow().entry
+
+        manager.moveToTrash(listOf(entry))
+        assertFalse(srcFolder.exists())
+
+        val altRef = StorageReference(LocalStorageProvider.PROVIDER_ID, altDest.absolutePath, altDest.absolutePath)
+        val restored = manager.restore(trashStore.getAll().first(), alternativeDestination = altRef).getOrThrow()
+        assertTrue(File(restored.id, "photo.jpg").exists())
+        assertEquals("jpeg-bytes", File(restored.id, "photo.jpg").readText())
+    }
+
+    @Test
+    fun purgeExpiredAndEmptyTrash_removeOnlyExpiredOrAllItems() = runTest {
+        val f1 = File(workRoot, "old.txt").apply { writeText("old") }
+        val f2 = File(workRoot, "fresh.txt").apply { writeText("fresh") }
+        val e1 = localProvider.stat(StorageReference(LocalStorageProvider.PROVIDER_ID, f1.absolutePath)).getOrThrow().entry
+        val e2 = localProvider.stat(StorageReference(LocalStorageProvider.PROVIDER_ID, f2.absolutePath)).getOrThrow().entry
+
+        manager.moveToTrash(listOf(e1, e2))
+        val items = trashStore.getAll()
+        assertEquals(2, items.size)
+
+        // Force first item to be expired
+        val expired = items.first { it.originalName == "old.txt" }.copy(expiresAtEpochMs = 1_000L)
+        trashStore.upsert(expired)
+
+        val purged = manager.purgeExpired(nowEpochMs = 2_000L)
+        assertEquals(1, purged)
+        assertEquals(listOf("fresh.txt"), trashStore.getAll().map { it.originalName })
+
+        val emptied = manager.emptyTrash()
+        assertEquals(1, emptied)
+        assertTrue(trashStore.getAll().isEmpty())
+    }
+
+    private class InMemoryTrashStore : TrashStore {
+        private val state = MutableStateFlow<List<TrashItem>>(emptyList())
+
+        override fun observeAll(): Flow<List<TrashItem>> = state
+        override fun observeCount(): Flow<Int> = state.map { it.size }
+        override suspend fun getAll(): List<TrashItem> = state.value
+        override suspend fun getById(id: String): TrashItem? = state.value.firstOrNull { it.id == id }
+        override suspend fun getExpired(nowEpochMs: Long): List<TrashItem> =
+            state.value.filter { it.expiresAtEpochMs <= nowEpochMs }
+
+        override suspend fun upsert(item: TrashItem) {
+            state.value = listOf(item) + state.value.filterNot { it.id == item.id }
+        }
+
+        override suspend fun deleteById(id: String) {
+            state.value = state.value.filterNot { it.id == id }
+        }
+
+        override suspend fun deleteAll() {
+            state.value = emptyList()
+        }
+    }
+
+    private class TestJournalStore : OperationJournalStore {
+        val records = MutableStateFlow<List<OperationJournalRecord>>(emptyList())
+        val items = mutableListOf<OperationItemRecord>()
+
+        override fun observeRecent(limit: Int): Flow<List<OperationJournalRecord>> = records
+        override suspend fun getRecord(id: String) = records.value.firstOrNull { it.id == id }
+        override suspend fun getInFlightRecords() =
+            records.value.filter { it.status == OperationStatus.RUNNING || it.status == OperationStatus.QUEUED }
+
+        override suspend fun upsertRecord(record: OperationJournalRecord) {
+            records.value = listOf(record) + records.value.filterNot { it.id == record.id }
+        }
+
+        override suspend fun updateProgress(
+            operationId: String,
+            status: OperationStatus,
+            completedItems: Int,
+            totalItems: Int,
+            completedBytes: Long,
+            totalBytes: Long,
+            errorMessage: String?,
+            recoveryMessage: String?,
+            updatedAtEpochMs: Long,
+        ) {
+            records.value = records.value.map {
+                if (it.id == operationId) {
+                    it.copy(
+                        status = status,
+                        completedItems = completedItems,
+                        totalItems = totalItems,
+                        completedBytes = completedBytes,
+                        totalBytes = totalBytes,
+                        errorMessage = errorMessage,
+                        recoveryMessage = recoveryMessage,
+                        updatedAtEpochMs = updatedAtEpochMs,
+                    )
+                } else it
+            }
+        }
+
+        override suspend fun upsertItem(item: OperationItemRecord): Long {
+            items.removeIf { it.operationId == item.operationId && it.sourceReference == item.sourceReference }
+            items.add(item)
+            return items.size.toLong()
+        }
+
+        override suspend fun getItemsForOperation(operationId: String) = items.filter { it.operationId == operationId }
+        override suspend fun findItemBySource(operationId: String, source: StorageReference) =
+            items.firstOrNull { it.operationId == operationId && it.sourceReference == source }
+
+        override suspend fun deleteRecord(operationId: String) {
+            records.value = records.value.filterNot { it.id == operationId }
+            items.removeIf { it.operationId == operationId }
+        }
+
+        override suspend fun clearFinishedHistory() {
+            records.value = emptyList()
+        }
+    }
+}

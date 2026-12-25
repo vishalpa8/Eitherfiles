@@ -1,0 +1,681 @@
+package app.aetherfiles.feature.browser
+
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import app.aetherfiles.core.database.preferences.AppPreferencesRepository
+import app.aetherfiles.core.model.BreadcrumbSegment
+import app.aetherfiles.core.model.ClipboardMode
+import app.aetherfiles.core.model.ConflictDecision
+import app.aetherfiles.core.model.ConflictPrompt
+import app.aetherfiles.core.model.FileCapabilities
+import app.aetherfiles.core.model.FileClipboard
+import app.aetherfiles.core.model.FileEntry
+import app.aetherfiles.core.model.FileFormatters
+import app.aetherfiles.core.model.FileMetadata
+import app.aetherfiles.core.model.FileOperation
+import app.aetherfiles.core.model.FilterSpec
+import app.aetherfiles.core.model.OperationProgress
+import app.aetherfiles.core.model.OperationStatus
+import app.aetherfiles.core.model.PermissionState
+import app.aetherfiles.core.model.SortSpec
+import app.aetherfiles.core.model.StorageLocation
+import app.aetherfiles.core.model.StorageReference
+import app.aetherfiles.core.model.ViewMode
+import app.aetherfiles.core.operations.FileOperationEngine
+import app.aetherfiles.core.indexing.FileIndexer
+import app.aetherfiles.core.indexing.IndexedSearch
+import app.aetherfiles.core.model.BatchRenameRule
+import app.aetherfiles.core.model.BatchRenamePlanner
+import app.aetherfiles.core.model.RenamePreview
+import app.aetherfiles.core.operations.LocalSearchEngine
+import app.aetherfiles.core.storage.StorageRegistry
+import app.aetherfiles.core.storage.local.LocalStorageProvider
+import app.aetherfiles.core.storage.permissions.PermissionCoordinator
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+enum class PaneId {
+    PRIMARY,
+    SECONDARY,
+}
+
+/** In-folder name search; always covers nested subfolders. */
+data class FolderFilterState(
+    val query: String = "",
+) {
+    val isActive: Boolean
+        get() = query.isNotBlank()
+
+    fun toFilterSpec(showHidden: Boolean): FilterSpec = FilterSpec(
+        query = query,
+        showHidden = showHidden,
+    )
+}
+
+data class BrowserPaneState(
+    val paneId: PaneId = PaneId.PRIMARY,
+    val currentDirectory: StorageReference? = null,
+    val rawEntries: List<FileEntry> = emptyList(),
+    val visibleEntries: List<FileEntry> = emptyList(),
+    val breadcrumbs: List<BreadcrumbSegment> = emptyList(),
+    val selectedKeys: Set<String> = emptySet(),
+    val capabilities: FileCapabilities = FileCapabilities.READ_ONLY,
+    val isLoading: Boolean = true,
+    val errorMessage: String? = null,
+    val isPermissionError: Boolean = false,
+    val folderFilter: FolderFilterState = FolderFilterState(),
+    val isNestedSearching: Boolean = false,
+    val nestedScannedCount: Int = 0,
+) {
+    val hasSelection: Boolean get() = selectedKeys.isNotEmpty()
+    val selectedEntries: List<FileEntry>
+        get() = visibleEntries.filter { it.reference.stableKey in selectedKeys }
+    val canNavigateUp: Boolean get() = breadcrumbs.size > 1
+}
+
+data class BrowserUiState(
+    val primaryPane: BrowserPaneState = BrowserPaneState(PaneId.PRIMARY),
+    val secondaryPane: BrowserPaneState = BrowserPaneState(PaneId.SECONDARY),
+    val activePane: PaneId = PaneId.PRIMARY,
+    val storageLocations: List<StorageLocation> = emptyList(),
+    val mediaLocations: List<StorageLocation> = emptyList(),
+    val viewMode: ViewMode = ViewMode.LIST,
+    val sortSpec: SortSpec = SortSpec(),
+    val showHiddenFiles: Boolean = false,
+    val recentSearches: List<String> = emptyList(),
+    val clipboard: FileClipboard? = null,
+    val activeOperations: List<OperationProgress> = emptyList(),
+    val pendingConflict: ConflictPrompt? = null,
+    val permissionState: PermissionState? = null,
+    val inspectedMetadata: FileMetadata? = null,
+    val favoriteKeys: Set<String> = emptySet(),
+    val snackbarMessage: String? = null,
+) {
+    fun pane(id: PaneId): BrowserPaneState = when (id) {
+        PaneId.PRIMARY -> primaryPane
+        PaneId.SECONDARY -> secondaryPane
+    }
+}
+
+@HiltViewModel
+class BrowserViewModel @Inject constructor(
+    private val storageRegistry: StorageRegistry,
+    private val operationEngine: FileOperationEngine,
+    private val localSearchEngine: LocalSearchEngine,
+    private val permissionCoordinator: PermissionCoordinator,
+    private val preferencesRepository: AppPreferencesRepository,
+    private val fileIndexer: FileIndexer,
+    private val indexedSearch: IndexedSearch,
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(BrowserUiState())
+    val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
+
+    private var initialized = false
+    private val nestedSearchJobs = mutableMapOf<PaneId, Job>()
+
+    init {
+        viewModelScope.launch {
+            val prefs = preferencesRepository.preferences.first()
+            _uiState.update {
+                it.copy(
+                    viewMode = prefs.defaultViewMode,
+                    sortSpec = SortSpec(
+                        field = prefs.defaultSortField,
+                        direction = prefs.defaultSortDirection,
+                        foldersFirst = prefs.foldersFirst,
+                    ),
+                    showHiddenFiles = prefs.showHiddenFiles,
+                )
+            }
+            loadLocationsAndInitialDirectory(initialTarget = null)
+        }
+
+        // Continuously observe global preferences (especially global showHiddenFiles).
+        viewModelScope.launch {
+            preferencesRepository.preferences.collect { prefs ->
+                val prevShowHidden = _uiState.value.showHiddenFiles
+                _uiState.update { it.copy(showHiddenFiles = prefs.showHiddenFiles) }
+                if (initialized && prevShowHidden != prefs.showHiddenFiles) {
+                    reloadCurrentDirectories()
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            preferencesRepository.recentSearches.collect { recent ->
+                _uiState.update { it.copy(recentSearches = recent) }
+            }
+        }
+
+        viewModelScope.launch {
+            operationEngine.clipboard.collect { clip ->
+                _uiState.update { it.copy(clipboard = clip) }
+            }
+        }
+        viewModelScope.launch {
+            operationEngine.activeOperations.collect { active ->
+                _uiState.update { it.copy(activeOperations = active) }
+            }
+        }
+        viewModelScope.launch {
+            operationEngine.pendingConflict.collect { conflict ->
+                _uiState.update { it.copy(pendingConflict = conflict) }
+            }
+        }
+        viewModelScope.launch {
+            permissionCoordinator.state.collect { perms ->
+                val prevAccess = _uiState.value.permissionState?.canBrowseLocalDirectly
+                _uiState.update { it.copy(permissionState = perms) }
+                if (initialized && prevAccess == false && perms.canBrowseLocalDirectly) {
+                    refreshAll()
+                }
+            }
+        }
+        viewModelScope.launch {
+            storageRegistry.observeFavorites().collect { favs ->
+                _uiState.update { it.copy(favoriteKeys = favs.map { f -> f.reference.stableKey }.toSet()) }
+            }
+        }
+    }
+
+    fun openExternalTarget(reference: StorageReference) {
+        viewModelScope.launch {
+            if (!initialized) {
+                loadLocationsAndInitialDirectory(initialTarget = reference)
+            } else {
+                openDirectory(PaneId.PRIMARY, reference)
+            }
+        }
+    }
+
+    fun refreshAll() {
+        viewModelScope.launch {
+            permissionCoordinator.refresh()
+            val locations = runCatching { storageRegistry.listAllLocations() }.getOrDefault(emptyList())
+            val media = runCatching { storageRegistry.listMediaCategoryLocations() }.getOrDefault(emptyList())
+            _uiState.update { it.copy(storageLocations = locations, mediaLocations = media) }
+            reloadCurrentDirectories()
+        }
+    }
+
+    private fun reloadCurrentDirectories() {
+        _uiState.value.primaryPane.currentDirectory?.let { openDirectory(PaneId.PRIMARY, it, preserveFilter = true) }
+        _uiState.value.secondaryPane.currentDirectory?.let { openDirectory(PaneId.SECONDARY, it, preserveFilter = true) }
+    }
+
+    fun setActivePane(paneId: PaneId) {
+        _uiState.update { it.copy(activePane = paneId) }
+    }
+
+    fun openDirectory(
+        paneId: PaneId,
+        directory: StorageReference,
+        preserveFilter: Boolean = false,
+    ) {
+        nestedSearchJobs.remove(paneId)?.cancel()
+        viewModelScope.launch {
+            val targetFilter = if (preserveFilter) _uiState.value.pane(paneId).folderFilter else FolderFilterState()
+
+            updatePane(paneId) {
+                it.copy(
+                    currentDirectory = directory,
+                    isLoading = true,
+                    errorMessage = null,
+                    isPermissionError = false,
+                    selectedKeys = emptySet(),
+                    folderFilter = targetFilter,
+                    isNestedSearching = false,
+                    nestedScannedCount = 0,
+                )
+            }
+
+            val provider = runCatching { storageRegistry.providerFor(directory) }.getOrElse { err ->
+                updatePane(paneId) {
+                    it.copy(isLoading = false, errorMessage = err.message ?: "Unsupported storage location.")
+                }
+                return@launch
+            }
+
+            val showHidden = _uiState.value.showHiddenFiles
+            val childrenResult = provider.listChildren(directory, showHidden = showHidden)
+            val breadcrumbs = runCatching { provider.getBreadcrumbs(directory) }
+                .getOrDefault(listOf(BreadcrumbSegment(directory.displayPath, directory)))
+            val capabilities = runCatching { provider.capabilitiesOf(directory) }
+                .getOrDefault(FileCapabilities.READ_ONLY)
+
+            childrenResult.fold(
+                onSuccess = { entries ->
+                    val state = _uiState.value
+                    val visible = applyFilterAndSort(
+                        entries = entries,
+                        filterSpec = targetFilter.toFilterSpec(state.showHiddenFiles),
+                        sortSpec = state.sortSpec,
+                    )
+                    updatePane(paneId) {
+                        it.copy(
+                            currentDirectory = directory,
+                            rawEntries = entries,
+                            visibleEntries = visible,
+                            breadcrumbs = breadcrumbs,
+                            capabilities = capabilities,
+                            isLoading = false,
+                            errorMessage = null,
+                            isPermissionError = false,
+                        )
+                    }
+                    if (directory.providerId == LocalStorageProvider.PROVIDER_ID) {
+                        fileIndexer.refreshDirectory(directory.id)
+                    }
+                    if (targetFilter.isActive) {
+                        triggerNestedSearch(paneId, directory, targetFilter, debounceMs = 0L)
+                    }
+                },
+                onFailure = { error ->
+                    val isPerm = error is SecurityException
+                    updatePane(paneId) {
+                        it.copy(
+                            currentDirectory = directory,
+                            rawEntries = emptyList(),
+                            visibleEntries = emptyList(),
+                            breadcrumbs = breadcrumbs,
+                            capabilities = capabilities,
+                            isLoading = false,
+                            errorMessage = error.message ?: "Unable to read this folder.",
+                            isPermissionError = isPerm,
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun navigateUp(paneId: PaneId): Boolean {
+        val crumbs = _uiState.value.pane(paneId).breadcrumbs
+        if (crumbs.size <= 1) return false
+        val parent = crumbs[crumbs.lastIndex - 1].reference
+        openDirectory(paneId, parent)
+        return true
+    }
+
+    fun toggleSelection(paneId: PaneId, entry: FileEntry) {
+        val key = entry.reference.stableKey
+        updatePane(paneId) { pane ->
+            val next = if (key in pane.selectedKeys) pane.selectedKeys - key else pane.selectedKeys + key
+            pane.copy(selectedKeys = next)
+        }
+        _uiState.update { it.copy(activePane = paneId) }
+    }
+
+    fun selectAll(paneId: PaneId) {
+        updatePane(paneId) { pane ->
+            pane.copy(selectedKeys = pane.visibleEntries.map { it.reference.stableKey }.toSet())
+        }
+    }
+
+    fun clearSelection(paneId: PaneId) {
+        updatePane(paneId) { it.copy(selectedKeys = emptySet()) }
+    }
+
+    fun setViewMode(mode: ViewMode) {
+        _uiState.update { it.copy(viewMode = mode) }
+    }
+
+    fun updateSort(sortSpec: SortSpec) {
+        _uiState.update { state ->
+            state.copy(
+                sortSpec = sortSpec,
+                primaryPane = state.primaryPane.copy(
+                    visibleEntries = FileFormatters.sortEntries(state.primaryPane.visibleEntries, sortSpec),
+                ),
+                secondaryPane = state.secondaryPane.copy(
+                    visibleEntries = FileFormatters.sortEntries(state.secondaryPane.visibleEntries, sortSpec),
+                ),
+            )
+        }
+    }
+
+    fun updateFolderQuery(paneId: PaneId, query: String) {
+        updateFolderFilter(paneId, debounceMs = 220L) { it.copy(query = query) }
+    }
+
+    fun recordSearch(query: String) {
+        if (query.isBlank()) return
+        viewModelScope.launch { preferencesRepository.recordSearchQuery(query) }
+    }
+
+    fun clearCurrentFolderFilter(paneId: PaneId) {
+        nestedSearchJobs.remove(paneId)?.cancel()
+        val state = _uiState.value
+        val resetFilter = FolderFilterState()
+        updatePane(paneId) { pane ->
+            pane.copy(
+                folderFilter = resetFilter,
+                isNestedSearching = false,
+                nestedScannedCount = 0,
+                visibleEntries = applyFilterAndSort(
+                    entries = pane.rawEntries,
+                    filterSpec = resetFilter.toFilterSpec(state.showHiddenFiles),
+                    sortSpec = state.sortSpec,
+                ),
+            )
+        }
+    }
+
+    private fun updateFolderFilter(
+        paneId: PaneId,
+        debounceMs: Long,
+        transform: (FolderFilterState) -> FolderFilterState,
+    ) {
+        nestedSearchJobs.remove(paneId)?.cancel()
+        val state = _uiState.value
+        val pane = state.pane(paneId)
+        val nextFilter = transform(pane.folderFilter)
+        val dir = pane.currentDirectory
+
+        if (!nextFilter.isActive || dir == null) {
+            updatePane(paneId) { p ->
+                p.copy(
+                    folderFilter = nextFilter,
+                    isNestedSearching = false,
+                    nestedScannedCount = 0,
+                    visibleEntries = applyFilterAndSort(
+                        entries = p.rawEntries,
+                        filterSpec = nextFilter.toFilterSpec(state.showHiddenFiles),
+                        sortSpec = state.sortSpec,
+                    ),
+                )
+            }
+            return
+        }
+
+        // Immediate local preview + incremental nested search across subfolders
+        updatePane(paneId) { p ->
+            p.copy(
+                folderFilter = nextFilter,
+                isNestedSearching = true,
+                nestedScannedCount = 0,
+                visibleEntries = applyFilterAndSort(
+                    entries = p.rawEntries,
+                    filterSpec = nextFilter.toFilterSpec(state.showHiddenFiles),
+                    sortSpec = state.sortSpec,
+                ),
+            )
+        }
+        triggerNestedSearch(paneId, dir, nextFilter, debounceMs)
+    }
+
+    private fun triggerNestedSearch(
+        paneId: PaneId,
+        directory: StorageReference,
+        filter: FolderFilterState,
+        debounceMs: Long,
+    ) {
+        nestedSearchJobs.remove(paneId)?.cancel()
+        nestedSearchJobs[paneId] = viewModelScope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
+            val showHidden = _uiState.value.showHiddenFiles
+            val indexed = if (directory.providerId == LocalStorageProvider.PROVIDER_ID) {
+                indexedSearch.search(filter.query, category = null, includeHidden = showHidden, scopePath = directory.id)
+            } else {
+                null
+            }
+            if (indexed != null) {
+                val sorted = FileFormatters.sortEntries(indexed, _uiState.value.sortSpec)
+                updatePane(paneId) { pane ->
+                    if (pane.currentDirectory != directory) pane
+                    else pane.copy(visibleEntries = sorted, isNestedSearching = false, nestedScannedCount = 0)
+                }
+                return@launch
+            }
+            localSearchEngine.search(
+                roots = listOf(directory),
+                filter = filter.toFilterSpec(showHidden),
+            ).collect { snapshot ->
+                val sortSpec = _uiState.value.sortSpec
+                val sorted = FileFormatters.sortEntries(snapshot.matches, sortSpec)
+                updatePane(paneId) { pane ->
+                    if (pane.currentDirectory != directory) pane
+                    else pane.copy(
+                        visibleEntries = sorted,
+                        isNestedSearching = !snapshot.isComplete,
+                        nestedScannedCount = snapshot.scannedCount,
+                    )
+                }
+            }
+        }
+    }
+
+    fun createFolder(paneId: PaneId, name: String) {
+        val parent = _uiState.value.pane(paneId).currentDirectory ?: return
+        viewModelScope.launch {
+            val result = operationEngine.execute(FileOperation.CreateFolder(parent, name))
+            showMessage(
+                if (result.status == OperationStatus.COMPLETED) "Created folder \"$name\"."
+                else result.message ?: "Failed to create folder.",
+            )
+            openDirectory(paneId, parent, preserveFilter = true)
+        }
+    }
+
+    fun createFile(paneId: PaneId, name: String) {
+        val parent = _uiState.value.pane(paneId).currentDirectory ?: return
+        viewModelScope.launch {
+            val result = operationEngine.execute(FileOperation.CreateFile(parent, name))
+            showMessage(
+                if (result.status == OperationStatus.COMPLETED) "Created file \"$name\"."
+                else result.message ?: "Failed to create file.",
+            )
+            openDirectory(paneId, parent, preserveFilter = true)
+        }
+    }
+
+    fun renameEntry(paneId: PaneId, entry: FileEntry, newName: String) {
+        val dir = _uiState.value.pane(paneId).currentDirectory ?: return
+        viewModelScope.launch {
+            val result = operationEngine.execute(FileOperation.Rename(entry, newName))
+            showMessage(
+                if (result.status == OperationStatus.COMPLETED) "Renamed to \"$newName\"."
+                else result.message ?: "Rename failed.",
+            )
+            clearSelection(paneId)
+            openDirectory(paneId, dir, preserveFilter = true)
+        }
+    }
+
+    fun previewBatchRename(paneId: PaneId, entries: List<FileEntry>, rule: BatchRenameRule): List<RenamePreview> {
+        val siblings = _uiState.value.pane(paneId).rawEntries.map { it.name }.toSet()
+        return BatchRenamePlanner.plan(entries, rule, siblings)
+    }
+
+    fun applyBatchRename(paneId: PaneId, previews: List<RenamePreview>) {
+        val dir = _uiState.value.pane(paneId).currentDirectory ?: return
+        val todo = previews.filter { it.isChanged && it.problem == null }
+        if (todo.isEmpty()) return
+        clearSelection(paneId)
+        viewModelScope.launch {
+            var renamed = 0
+            todo.forEach { preview ->
+                val result = operationEngine.execute(FileOperation.Rename(preview.entry, preview.newName))
+                if (result.status == OperationStatus.COMPLETED) renamed++
+            }
+            val failed = todo.size - renamed
+            showMessage(if (failed == 0) "Renamed $renamed item(s)." else "Renamed $renamed, $failed failed.")
+            openDirectory(paneId, dir, preserveFilter = true)
+        }
+    }
+
+    fun moveToTrash(paneId: PaneId, targets: List<FileEntry>) {
+        if (targets.isEmpty()) return
+        val dir = _uiState.value.pane(paneId).currentDirectory ?: return
+        clearSelection(paneId)
+        operationEngine.enqueue(FileOperation.Trash(targets)) { result ->
+            viewModelScope.launch {
+                val msg = when (result.status) {
+                    OperationStatus.COMPLETED -> "Moved ${result.succeededCount} item(s) to Recycle Bin."
+                    OperationStatus.PARTIAL_FAILURE ->
+                        "Moved ${result.succeededCount} to Recycle Bin, failed ${result.failedItems.size}: ${result.message}"
+                    else -> result.message ?: "Unable to move to Recycle Bin."
+                }
+                showMessage(msg)
+                openDirectory(paneId, dir, preserveFilter = true)
+            }
+        }
+    }
+
+    fun copyToClipboard(paneId: PaneId, entries: List<FileEntry>) {
+        if (entries.isEmpty()) return
+        operationEngine.setClipboard(ClipboardMode.COPY, entries)
+        clearSelection(paneId)
+        showMessage("${entries.size} item(s) copied. Open a destination folder and tap Paste.")
+    }
+
+    fun cutToClipboard(paneId: PaneId, entries: List<FileEntry>) {
+        if (entries.isEmpty()) return
+        operationEngine.setClipboard(ClipboardMode.CUT, entries)
+        clearSelection(paneId)
+        showMessage("${entries.size} item(s) ready to move. Open a destination folder and tap Move Here.")
+    }
+
+    fun clearClipboard() {
+        operationEngine.clearClipboard()
+    }
+
+    fun pasteClipboardHere(paneId: PaneId) {
+        val clip = _uiState.value.clipboard ?: return
+        val dest = _uiState.value.pane(paneId).currentDirectory ?: return
+        val operation = when (clip.mode) {
+            ClipboardMode.COPY -> FileOperation.Copy(clip.entries, dest)
+            ClipboardMode.CUT -> FileOperation.Move(clip.entries, dest)
+        }
+        operationEngine.clearClipboard()
+        operationEngine.enqueue(operation) { result ->
+            viewModelScope.launch {
+                val verb = if (clip.mode == ClipboardMode.COPY) "Copied" else "Moved"
+                val msg = when (result.status) {
+                    OperationStatus.COMPLETED -> "$verb ${result.succeededCount} item(s)."
+                    OperationStatus.PARTIAL_FAILURE ->
+                        "$verb ${result.succeededCount}, failed ${result.failedItems.size}: ${result.message}"
+                    OperationStatus.CANCELLED -> "Operation cancelled."
+                    else -> result.message ?: "Transfer failed."
+                }
+                showMessage(msg)
+                refreshAll()
+            }
+        }
+    }
+
+    fun transferSelectionToOtherPane(sourcePaneId: PaneId, move: Boolean) {
+        val targetPaneId = if (sourcePaneId == PaneId.PRIMARY) PaneId.SECONDARY else PaneId.PRIMARY
+        val sources = _uiState.value.pane(sourcePaneId).selectedEntries
+        val destination = _uiState.value.pane(targetPaneId).currentDirectory ?: return
+        if (sources.isEmpty()) return
+
+        clearSelection(sourcePaneId)
+        val op = if (move) {
+            FileOperation.Move(sources, destination)
+        } else {
+            FileOperation.Copy(sources, destination)
+        }
+        operationEngine.enqueue(op) { result ->
+            viewModelScope.launch {
+                val verb = if (move) "Moved" else "Copied"
+                val msg = when (result.status) {
+                    OperationStatus.COMPLETED -> "$verb ${result.succeededCount} item(s) to other pane."
+                    OperationStatus.PARTIAL_FAILURE ->
+                        "$verb ${result.succeededCount}, failed ${result.failedItems.size}."
+                    else -> result.message ?: "Transfer failed."
+                }
+                showMessage(msg)
+                refreshAll()
+            }
+        }
+    }
+
+    fun inspectProperties(entry: FileEntry) {
+        viewModelScope.launch {
+            val provider = runCatching { storageRegistry.providerFor(entry.reference) }.getOrNull() ?: return@launch
+            provider.stat(entry.reference).fold(
+                onSuccess = { meta -> _uiState.update { it.copy(inspectedMetadata = meta) } },
+                onFailure = { err -> showMessage(err.message ?: "Unable to read file properties.") },
+            )
+        }
+    }
+
+    fun dismissProperties() {
+        _uiState.update { it.copy(inspectedMetadata = null) }
+    }
+
+    fun toggleFavorite(entry: FileEntry) {
+        viewModelScope.launch {
+            val added = storageRegistry.toggleFavorite(entry)
+            showMessage(if (added) "Added \"${entry.name}\" to Favorites." else "Removed from Favorites.")
+        }
+    }
+
+    fun resolveShareableUri(reference: StorageReference): Uri? =
+        storageRegistry.resolveShareableUri(reference)
+
+    fun resolveConflict(decision: ConflictDecision) {
+        operationEngine.resolveConflict(decision)
+    }
+
+    fun buildAllFilesIntent() = permissionCoordinator.buildAllFilesAccessIntent()
+
+    fun runtimeMediaPermissions() = permissionCoordinator.runtimeMediaPermissionsToRequest()
+
+    fun clearSnackbar() {
+        _uiState.update { it.copy(snackbarMessage = null) }
+    }
+
+    private suspend fun loadLocationsAndInitialDirectory(initialTarget: StorageReference?) {
+        permissionCoordinator.refresh()
+        val locations = runCatching { storageRegistry.listAllLocations() }.getOrDefault(emptyList())
+        val media = runCatching { storageRegistry.listMediaCategoryLocations() }.getOrDefault(emptyList())
+        _uiState.update { it.copy(storageLocations = locations, mediaLocations = media) }
+
+        val perms = permissionCoordinator.state.value
+        val defaultPrimary = initialTarget
+            ?: locations.firstOrNull { it.isPrimary && perms.canBrowseLocalDirectly }?.rootReference
+            ?: locations.firstOrNull { it.capabilities.canRead }?.rootReference
+            ?: media.firstOrNull()?.rootReference
+
+        val defaultSecondary = locations.firstOrNull { it.rootReference != defaultPrimary }?.rootReference
+            ?: defaultPrimary
+
+        initialized = true
+        if (defaultPrimary != null) openDirectory(PaneId.PRIMARY, defaultPrimary)
+        if (defaultSecondary != null) openDirectory(PaneId.SECONDARY, defaultSecondary)
+    }
+
+    private fun updatePane(paneId: PaneId, transform: (BrowserPaneState) -> BrowserPaneState) {
+        _uiState.update { state ->
+            when (paneId) {
+                PaneId.PRIMARY -> state.copy(primaryPane = transform(state.primaryPane))
+                PaneId.SECONDARY -> state.copy(secondaryPane = transform(state.secondaryPane))
+            }
+        }
+    }
+
+    private fun applyFilterAndSort(
+        entries: List<FileEntry>,
+        filterSpec: FilterSpec,
+        sortSpec: SortSpec,
+    ): List<FileEntry> {
+        val filtered = entries.filter { FileFormatters.matchesFilter(it, filterSpec) }
+        return FileFormatters.sortEntries(filtered, sortSpec)
+    }
+
+    private fun showMessage(message: String) {
+        _uiState.update { it.copy(snackbarMessage = message) }
+    }
+}

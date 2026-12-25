@@ -1,0 +1,307 @@
+package app.aetherfiles.core.storage.mediastore
+
+import android.content.ContentUris
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import app.aetherfiles.core.model.BreadcrumbSegment
+import app.aetherfiles.core.model.FileCapabilities
+import app.aetherfiles.core.model.FileEntry
+import app.aetherfiles.core.model.FileFormatters
+import app.aetherfiles.core.model.FileMetadata
+import app.aetherfiles.core.model.MediaCategoryRoot
+import app.aetherfiles.core.model.StorageLocation
+import app.aetherfiles.core.model.StorageProvider
+import app.aetherfiles.core.model.StorageProviderType
+import app.aetherfiles.core.model.StorageReference
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * MediaStore-backed provider for Images, Videos, Audio, Documents, Downloads, and Recent Files.
+ * Keeps Aether Files useful even when MANAGE_EXTERNAL_STORAGE is declined.
+ */
+@Singleton
+class MediaStoreStorageProvider @Inject constructor(
+    @ApplicationContext private val context: Context,
+) : StorageProvider {
+
+    override val providerId: String = PROVIDER_ID
+    override val providerType: StorageProviderType = StorageProviderType.MEDIA_STORE
+
+    override suspend fun listLocations(): List<StorageLocation> = MediaCategoryRoot.entries.map { root ->
+        StorageLocation(
+            id = root.id,
+            providerId = providerId,
+            providerType = StorageProviderType.MEDIA_STORE,
+            label = root.label,
+            subtitle = "Media library",
+            rootReference = rootReference(root),
+            totalBytes = null,
+            availableBytes = null,
+            capabilities = MEDIA_CAPABILITIES,
+        )
+    }
+
+    override suspend fun listChildren(
+        directory: StorageReference,
+        showHidden: Boolean,
+    ): Result<List<FileEntry>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val categoryRoot = MediaCategoryRoot.entries.firstOrNull { it.id == directory.id }
+                ?: throw IOException("Unsupported MediaStore container: ${directory.id}")
+            queryCategory(categoryRoot, limit = 500, showHidden = showHidden)
+        }
+    }
+
+    suspend fun queryRecentFiles(limit: Int = 12): List<FileEntry> = withContext(Dispatchers.IO) {
+        runCatching {
+            val collection = MediaStore.Files.getContentUri("external")
+            val selection = "${MediaStore.Files.FileColumns.SIZE} > 0 AND ${MediaStore.Files.FileColumns.DISPLAY_NAME} IS NOT NULL"
+            queryCollection(
+                collection = collection,
+                selection = selection,
+                selectionArgs = null,
+                parentRef = null,
+                limit = limit,
+                showHidden = false,
+            )
+        }.getOrDefault(emptyList())
+    }
+
+    override suspend fun stat(reference: StorageReference): Result<FileMetadata> = withContext(Dispatchers.IO) {
+        runCatching {
+            val uri = Uri.parse(reference.id)
+            val projection = arrayOf(
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.MIME_TYPE,
+            )
+            context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) throw IOException("Media item not found.")
+                val name = cursor.getString(0) ?: "Media File"
+                val size = cursor.getLong(1).coerceAtLeast(0L)
+                val modifiedMs = cursor.getLong(2) * 1000L
+                val mime = cursor.getString(3)
+                val ext = FileFormatters.extractExtension(name, false)
+                FileMetadata(
+                    entry = FileEntry(
+                        reference = reference,
+                        name = name,
+                        parentReference = null,
+                        isDirectory = false,
+                        sizeBytes = size,
+                        lastModifiedEpochMs = modifiedMs,
+                        mimeType = mime,
+                        extension = ext,
+                        category = FileFormatters.classifyCategory(false, ext, mime),
+                        isHidden = name.startsWith('.'),
+                        capabilities = MEDIA_CAPABILITIES,
+                    ),
+                    isReadable = true,
+                    isWritable = false,
+                    contentUriString = uri.toString(),
+                )
+            } ?: throw IOException("Unable to inspect media item.")
+        }
+    }
+
+    override suspend fun exists(reference: StorageReference): Boolean = withContext(Dispatchers.IO) {
+        if (MediaCategoryRoot.entries.any { it.id == reference.id }) return@withContext true
+        runCatching {
+            context.contentResolver.query(
+                Uri.parse(reference.id),
+                arrayOf(MediaStore.MediaColumns._ID),
+                null,
+                null,
+                null,
+            )?.use { it.moveToFirst() } == true
+        }.getOrDefault(false)
+    }
+
+    override suspend fun resolveChild(parent: StorageReference, name: String): StorageReference? = null
+
+    override suspend fun createDirectory(parent: StorageReference, name: String): Result<FileEntry> =
+        Result.failure(UnsupportedOperationException("Creating folders is not supported inside MediaStore categories."))
+
+    override suspend fun createFile(
+        parent: StorageReference,
+        name: String,
+        mimeType: String,
+    ): Result<FileEntry> =
+        Result.failure(UnsupportedOperationException("Direct file creation is not supported inside MediaStore categories."))
+
+    override suspend fun rename(reference: StorageReference, newName: String): Result<FileEntry> =
+        Result.failure(UnsupportedOperationException("Renaming inside MediaStore views requires local or SAF storage."))
+
+    override suspend fun delete(reference: StorageReference): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val rows = context.contentResolver.delete(Uri.parse(reference.id), null, null)
+            if (rows <= 0) {
+                throw SecurityException("Android requires user confirmation or storage access to delete this media item.")
+            }
+        }
+    }
+
+    override suspend fun openInputStream(reference: StorageReference): Result<InputStream> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                context.contentResolver.openInputStream(Uri.parse(reference.id))
+                    ?: throw IOException("Cannot open media stream for ${reference.id}")
+            }
+        }
+
+    override suspend fun openOutputStream(
+        reference: StorageReference,
+        append: Boolean,
+    ): Result<OutputStream> =
+        Result.failure(UnsupportedOperationException("MediaStore category views are read-only destinations."))
+
+    override suspend fun capabilitiesOf(reference: StorageReference): FileCapabilities = MEDIA_CAPABILITIES
+
+    override suspend fun getBreadcrumbs(reference: StorageReference): List<BreadcrumbSegment> {
+        val root = MediaCategoryRoot.entries.firstOrNull { it.id == reference.id }
+        val label = root?.label ?: reference.displayPath
+        return listOf(BreadcrumbSegment(label = label, reference = reference))
+    }
+
+    fun rootReference(root: MediaCategoryRoot): StorageReference = StorageReference(
+        providerId = providerId,
+        id = root.id,
+        displayPath = root.label,
+    )
+
+    private fun queryCategory(
+        root: MediaCategoryRoot,
+        limit: Int,
+        showHidden: Boolean,
+    ): List<FileEntry> {
+        val parentRef = rootReference(root)
+        return when (root) {
+            MediaCategoryRoot.IMAGES -> queryCollection(
+                collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                selection = null,
+                selectionArgs = null,
+                parentRef = parentRef,
+                limit = limit,
+                showHidden = showHidden,
+            )
+            MediaCategoryRoot.VIDEOS -> queryCollection(
+                collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                selection = null,
+                selectionArgs = null,
+                parentRef = parentRef,
+                limit = limit,
+                showHidden = showHidden,
+            )
+            MediaCategoryRoot.AUDIO -> queryCollection(
+                collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                selection = null,
+                selectionArgs = null,
+                parentRef = parentRef,
+                limit = limit,
+                showHidden = showHidden,
+            )
+            MediaCategoryRoot.DOWNLOADS -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                queryCollection(
+                    collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    selection = null,
+                    selectionArgs = null,
+                    parentRef = parentRef,
+                    limit = limit,
+                    showHidden = showHidden,
+                )
+            } else {
+                emptyList()
+            }
+            MediaCategoryRoot.DOCUMENTS -> queryCollection(
+                collection = MediaStore.Files.getContentUri("external"),
+                selection = "${MediaStore.Files.FileColumns.MIME_TYPE} LIKE ? OR ${MediaStore.Files.FileColumns.MIME_TYPE} = ?",
+                selectionArgs = arrayOf("text/%", "application/pdf"),
+                parentRef = parentRef,
+                limit = limit,
+                showHidden = showHidden,
+            )
+        }
+    }
+
+    private fun queryCollection(
+        collection: Uri,
+        selection: String?,
+        selectionArgs: Array<String>?,
+        parentRef: StorageReference?,
+        limit: Int,
+        showHidden: Boolean,
+    ): List<FileEntry> {
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+            MediaStore.MediaColumns.MIME_TYPE,
+        )
+        val entries = mutableListOf<FileEntry>()
+        context.contentResolver.query(
+            collection,
+            projection,
+            selection,
+            selectionArgs,
+            "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+        )?.use { cursor ->
+            val idIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+            val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+            val sizeIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+            val modIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
+            val mimeIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
+
+            while (cursor.moveToNext() && entries.size < limit) {
+                val id = cursor.getLong(idIdx)
+                val name = cursor.getString(nameIdx) ?: continue
+                if (!showHidden && name.startsWith('.')) continue
+                val size = cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                val modifiedMs = cursor.getLong(modIdx) * 1000L
+                val mime = cursor.getString(mimeIdx)
+                val itemUri = ContentUris.withAppendedId(collection, id)
+                val ext = FileFormatters.extractExtension(name, false)
+                entries += FileEntry(
+                    reference = StorageReference(
+                        providerId = providerId,
+                        id = itemUri.toString(),
+                        displayPath = "${parentRef?.displayPath ?: "Media"}/$name",
+                    ),
+                    name = name,
+                    parentReference = parentRef,
+                    isDirectory = false,
+                    sizeBytes = size,
+                    lastModifiedEpochMs = modifiedMs,
+                    mimeType = mime,
+                    extension = ext,
+                    category = FileFormatters.classifyCategory(false, ext, mime),
+                    isHidden = name.startsWith('.'),
+                    capabilities = MEDIA_CAPABILITIES,
+                )
+            }
+        }
+        return entries
+    }
+
+    companion object {
+        const val PROVIDER_ID = "mediastore"
+        private val MEDIA_CAPABILITIES = FileCapabilities(
+            canRead = true,
+            canWrite = false,
+            canCreateChild = false,
+            canDelete = true,
+            canRename = false,
+            supportsShare = true,
+        )
+    }
+}

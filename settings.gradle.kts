@@ -1,0 +1,37 @@
+pluginManagement {
+    repositories {
+        google {
+            content {
+                includeGroupByRegex("com\\.android.*")
+                includeGroupByRegex("com\\.google.*")
+                includeGroupByRegex("androidx.*")
+            }
+        }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = "AetherFiles"
+
+include(":app")
+include(":core:model")
+include(":core:designsystem")
+include(":core:database")
+include(":core:storage")
+include(":core:operations")
+include(":core:indexing")
+include(":feature:home")
+include(":feature:browser")
+include(":feature:transfers")
+include(":feature:search")
+include(":feature:settings")
+include(":feature:storage")

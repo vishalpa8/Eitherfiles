@@ -1,0 +1,118 @@
+name: Release
+
+# Every push to main that changes the app is tested, built, signed, verified,
+# and published as a GitHub Release with update.json (mirrors Nearvolt).
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**.md']
+  workflow_dispatch:
+
+# One release at a time, in push order.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  apk:
+    needs: checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Major.minor comes from gradle.properties (AETHER_VERSION_BASE); patch is commit
+      # count on main and versionCode is 100 + count so every release is monotonically newer.
+      - name: Version
+        id: version
+        run: |
+          base=$(sed -nE 's/^AETHER_VERSION_BASE=([0-9]+\.[0-9]+).*/\1/p' gradle.properties)
+          count=$(git rev-list --count HEAD)
+          echo "name=$base.$count" >> "$GITHUB_OUTPUT"
+          echo "code=$((100 + count))" >> "$GITHUB_OUTPUT"
+          previous=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          delimiter="notes_$(openssl rand -hex 8)"
+          {
+            echo "notes<<$delimiter"
+            git log --no-merges --format='- %s' "${previous:+$previous..}HEAD"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Ensure Android SDK 37
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.2" "build-tools;37.0.0" > /dev/null
+
+      - name: Release key
+        env:
+          KEYSTORE: ${{ secrets.AETHER_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE" ]; then
+            echo "::error::Add the AETHER_* signing secrets to the repository first."
+            exit 1
+          fi
+          echo "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/aether.jks"
+          echo "AETHER_KEYSTORE=$RUNNER_TEMP/aether.jks" >> "$GITHUB_ENV"
+
+      - name: Build signed release APK
+        env:
+          AETHER_KEYSTORE_PASSWORD: ${{ secrets.AETHER_KEYSTORE_PASSWORD }}
+          AETHER_KEY_ALIAS: ${{ secrets.AETHER_KEY_ALIAS }}
+          AETHER_KEY_PASSWORD: ${{ secrets.AETHER_KEY_PASSWORD }}
+        run: >-
+          ./gradlew assembleRelease --no-daemon --stacktrace
+          -PAETHER_VERSION_NAME=${{ steps.version.outputs.name }}
+          -PAETHER_VERSION_CODE=${{ steps.version.outputs.code }}
+
+      - name: Verify signature and package
+        env:
+          VERSION: ${{ steps.version.outputs.name }}
+          CODE: ${{ steps.version.outputs.code }}
+          NOTES: ${{ steps.version.outputs.notes }}
+          EXPECTED_SHA256: ${{ vars.AETHER_RELEASE_CERT_SHA256 }}
+        run: |
+          rm -f "$RUNNER_TEMP/aether.jks"
+          apksigner="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
+          mkdir -p dist
+          file="aether-files-$VERSION-universal.apk"
+          cp "app/build/outputs/apk/release/app-release.apk" "dist/$file"
+          cert_info=$("$apksigner" verify --print-certs "dist/$file")
+          echo "$cert_info"
+          if [ -n "$EXPECTED_SHA256" ] && ! echo "$cert_info" | grep -qi "SHA-256 digest: $EXPECTED_SHA256"; then
+            echo "::error::$file is not signed with the expected release certificate."
+            exit 1
+          fi
+          sha=$(sha256sum "dist/$file" | cut -d' ' -f1)
+          jq -n \
+            --arg version "$VERSION" \
+            --argjson code "$CODE" \
+            --arg notes "$NOTES" \
+            --arg url "$base/$file" \
+            --arg sha "$sha" \
+            '{version: $version, code: $code, notes: $notes, apks: {universal: {url: $url, sha256: $sha}}}' > dist/update.json
+          cat dist/update.json
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.name }}
+          NOTES: ${{ steps.version.outputs.notes }}
+        run: >-
+          gh release create "v$VERSION" dist/*
+          --target "$GITHUB_SHA"
+          --title "Aether Files $VERSION"
+          --notes "$NOTES"
