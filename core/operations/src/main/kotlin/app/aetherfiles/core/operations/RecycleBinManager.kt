@@ -122,6 +122,10 @@ class RecycleBinManager(
 
     /** Held while a bin folder is created and registered, and while emptying picks folders to delete. */
     private val binLayoutMutex = Mutex()
+    private val restoreMutex = Mutex()
+
+    /** Sources being binned right now; a second request for one of them (a double tap) is refused. */
+    private val sourcesInFlight: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     private val _progress = MutableStateFlow<Map<String, RecycleProgress>>(emptyMap())
 
@@ -156,62 +160,15 @@ class RecycleBinManager(
 
         withProgress(operationId, RecycleProgress.Kind.TRASH, title) { tracker ->
             for (entry in targets) {
-                val itemId = UUID.randomUUID().toString()
-                val isLocal = entry.reference.providerId == LocalStorageProvider.PROVIDER_ID
-                val binRoot = if (isLocal) trashRootProvider.trashRootFor(File(entry.reference.id)) else fallbackRoot
-                val stagingContainer = File(binRoot, itemId)
-                val payloadTarget = File(stagingContainer, "payload")
-                val item = TrashItem(
-                    id = itemId,
-                    originalReference = entry.reference,
-                    originalParentReference = entry.parentReference,
-                    originalName = entry.name,
-                    trashedLocalPath = payloadTarget.absolutePath,
-                    isDirectory = entry.isDirectory,
-                    sizeBytes = entry.sizeBytes.coerceAtLeast(0L),
-                    mimeType = entry.mimeType,
-                    deletedAtEpochMs = now,
-                    expiresAtEpochMs = expiresAt,
-                )
-                var registered = false
-
+                val sourceKey = "${entry.reference.providerId}:${entry.reference.id}"
+                if (!sourcesInFlight.add(sourceKey)) {
+                    failures += OperationItemFailure(entry.reference, entry.name, "'${entry.name}' is already being moved to the Recycle Bin.")
+                    continue
+                }
                 try {
-                    if (isLocal && isInsideBin(File(entry.reference.id))) {
-                        throw IOException("'${entry.name}' is part of the Recycle Bin.")
-                    }
-                    // Recorded before anything moves: a crash mid-move then leaves an entry that owns the
-                    // payload, never an unclaimed bin folder that emptying the bin would delete.
-                    binLayoutMutex.withLock {
-                        if (!stagingContainer.mkdirs()) throw IOException("Unable to prepare the Recycle Bin for '${entry.name}'.")
-                        stagingIds += itemId
-                        trashStore.upsert(item)
-                        registered = true
-                    }
-                    val staged = stageIntoTrash(entry, payloadTarget, binRoot, tracker)
-                    succeeded++
-                    changeNotifier.notifyChanged(listOf(entry.parentReference))
-                    staged.leftover?.let { reason -> failures += OperationItemFailure(entry.reference, entry.name, reason) }
-                    // Past this point the item is safely binned; a sizing hiccup must not undo that.
-                    runCatching {
-                        val bytes = staged.copiedBytes ?: measureLocal(payloadTarget).also {
-                            tracker.addTotals(it, completed = true)
-                        }.bytes
-                        if (bytes != item.sizeBytes) trashStore.upsert(item.copy(sizeBytes = bytes))
-                    }
-                } catch (err: Throwable) {
-                    // Staging only throws while the original is still complete, so the bin copy can go.
-                    withContext(NonCancellable) {
-                        runCatching { deleteRecursively(stagingContainer) }
-                        if (registered) runCatching { trashStore.deleteById(itemId) }
-                    }
-                    if (err is CancellationException) throw err
-                    failures += OperationItemFailure(
-                        sourceReference = entry.reference,
-                        itemName = entry.name,
-                        reason = err.message ?: "Unable to move '${entry.name}' to Recycle Bin.",
-                    )
+                    if (trashOne(entry, now, expiresAt, fallbackRoot, tracker, failures)) succeeded++
                 } finally {
-                    stagingIds -= itemId
+                    sourcesInFlight.remove(sourceKey)
                 }
             }
         }
@@ -232,6 +189,75 @@ class RecycleBinManager(
         )
     }
 
+    /** Bins one item; returns false and records the failure when it stays where it was. */
+    private suspend fun trashOne(
+        entry: FileEntry,
+        now: Long,
+        expiresAt: Long,
+        fallbackRoot: File,
+        tracker: ProgressTracker,
+        failures: MutableList<OperationItemFailure>,
+    ): Boolean {
+        val itemId = UUID.randomUUID().toString()
+        val isLocal = entry.reference.providerId == LocalStorageProvider.PROVIDER_ID
+        val binRoot = if (isLocal) trashRootProvider.trashRootFor(File(entry.reference.id)) else fallbackRoot
+        val stagingContainer = File(binRoot, itemId)
+        val payloadTarget = File(stagingContainer, "payload")
+        val item = TrashItem(
+            id = itemId,
+            originalReference = entry.reference,
+            originalParentReference = entry.parentReference,
+            originalName = entry.name,
+            trashedLocalPath = payloadTarget.absolutePath,
+            isDirectory = entry.isDirectory,
+            sizeBytes = entry.sizeBytes.coerceAtLeast(0L),
+            mimeType = entry.mimeType,
+            deletedAtEpochMs = now,
+            expiresAtEpochMs = expiresAt,
+        )
+        var registered = false
+
+        try {
+            if (isLocal && isInsideBin(File(entry.reference.id))) {
+                throw IOException("'${entry.name}' is part of the Recycle Bin.")
+            }
+            // Recorded before anything moves: a crash mid-move then leaves an entry that owns the
+            // payload, never an unclaimed bin folder that emptying the bin would delete.
+            binLayoutMutex.withLock {
+                if (!stagingContainer.mkdirs()) throw IOException("Unable to prepare the Recycle Bin for '${entry.name}'.")
+                stagingIds += itemId
+                trashStore.upsert(item)
+                registered = true
+            }
+            val staged = stageIntoTrash(entry, payloadTarget, binRoot, tracker)
+            changeNotifier.notifyChanged(listOf(entry.parentReference))
+            staged.leftover?.let { reason -> failures += OperationItemFailure(entry.reference, entry.name, reason) }
+            // Past this point the item is safely binned; a sizing hiccup must not undo that.
+            runCatching {
+                val bytes = staged.copiedBytes ?: measureLocal(payloadTarget).also {
+                    tracker.addTotals(it, completed = true)
+                }.bytes
+                if (bytes != item.sizeBytes) trashStore.upsert(item.copy(sizeBytes = bytes))
+            }
+            return true
+        } catch (err: Throwable) {
+            // Staging only throws while the original is still complete, so the bin copy can go.
+            withContext(NonCancellable) {
+                runCatching { deleteRecursively(stagingContainer) }
+                if (registered) runCatching { trashStore.deleteById(itemId) }
+            }
+            if (err is CancellationException) throw err
+            failures += OperationItemFailure(
+                sourceReference = entry.reference,
+                itemName = entry.name,
+                reason = err.message ?: "Unable to move '${entry.name}' to Recycle Bin.",
+            )
+            return false
+        } finally {
+            stagingIds -= itemId
+        }
+    }
+
     /**
      * Restores [item] under its original name. Restore never creates a renamed copy: when an item with
      * the same name already exists at the destination it fails with [RestoreConflictException], unless
@@ -243,6 +269,19 @@ class RecycleBinManager(
         replaceExisting: Boolean = false,
     ): Result<StorageReference> = withContext(ioDispatcher) {
         runCatching {
+            // One at a time: a double tap, or two binned items with the same name, would otherwise both
+            // pass the "name is free" check and the second would replace or delete the first.
+            restoreMutex.withLock { restoreLocked(item, alternativeDestination, replaceExisting) }
+        }
+    }
+
+    private suspend fun restoreLocked(
+        item: TrashItem,
+        alternativeDestination: StorageReference?,
+        replaceExisting: Boolean,
+    ): StorageReference {
+        return run {
+            if (trashStore.getById(item.id) == null) throw IOException("\"${item.originalName}\" was already restored.")
             val staged = File(item.trashedLocalPath)
             if (!staged.exists()) {
                 trashStore.deleteById(item.id)
@@ -281,11 +320,18 @@ class RecycleBinManager(
                         val measure = measureLocal(staged)
                         ensureFreeSpace(File(destParent.id), measure.bytes, "restore '${item.originalName}'")
                         tracker.addTotals(measure)
+                        // Copied under a name only this restore uses, so a failure never deletes another app's item.
+                        val part = File(destFile.parentFile, ".aetherpart-restore-${UUID.randomUUID()}")
                         try {
-                            copyLocalRecursive(staged, destFile, tracker)
+                            copyLocalRecursive(staged, part, tracker)
+                            // No options: refuses to replace an item that took the name during the copy.
+                            Files.move(part.toPath(), destFile.toPath())
                         } catch (err: Throwable) {
                             // The bin copy is untouched; don't leave a half-restored item behind.
-                            withContext(NonCancellable) { runCatching { deleteRecursively(destFile) } }
+                            withContext(NonCancellable) { runCatching { deleteRecursively(part) } }
+                            if (err is java.nio.file.FileAlreadyExistsException) {
+                                throw RestoreConflictException(destFile.name, folderLabel(destParent))
+                            }
                             throw err
                         }
                         runCatching { deleteRecursively(staged) }

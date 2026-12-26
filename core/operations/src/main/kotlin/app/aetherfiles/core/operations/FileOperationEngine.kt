@@ -1628,7 +1628,7 @@ class FileOperationEngine(
         val ext = if (dot > 0) source.name.substring(dot) else ""
         var counter = 1
         while (true) {
-            val candidate = "$stem ($counter)$ext"
+            val candidate = FileFormatters.numberedName(stem, counter, ext)
             if (!isTaken(candidate)) return candidate
             counter++
         }
@@ -1656,7 +1656,7 @@ class FileOperationEngine(
             } catch (_: java.nio.file.FileAlreadyExistsException) {
                 counter++
                 if (counter > MAX_PUBLISH_ATTEMPTS) throw IOException("Couldn't find a free name for '$name'.")
-                candidate = "$stem ($counter)$ext"
+                candidate = FileFormatters.numberedName(stem, counter, ext)
             }
         }
     }

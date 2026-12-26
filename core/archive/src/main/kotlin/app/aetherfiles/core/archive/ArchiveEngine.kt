@@ -36,6 +36,7 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardOpenOption
@@ -98,7 +99,24 @@ class ArchiveEngine @Inject constructor() {
     ): ArchiveInspection = withContext(Dispatchers.IO) {
         val format = detectFormat(archiveFile.name)
             ?: throw ArchiveException.UnsupportedFormat("Unsupported archive format: ${archiveFile.name}")
+        // Zip4j reads an empty file as a new, empty archive.
+        if (archiveFile.isFile && archiveFile.length() == 0L) throw ArchiveException.Damaged()
 
+        try {
+            inspectFormat(archiveFile, format, password, maxEntries, onListing)
+        } catch (e: Exception) {
+            if (e is CancellationException || e is ArchiveException) throw e
+            throw ArchiveException.Damaged(e)
+        }
+    }
+
+    private suspend fun inspectFormat(
+        archiveFile: File,
+        format: ArchiveFormat,
+        password: String?,
+        maxEntries: Int,
+        onListing: (ArchiveListingProgress) -> Unit,
+    ): ArchiveInspection =
         when (format) {
             ArchiveFormat.ZIP -> inspectZip(archiveFile, password, maxEntries)
             ArchiveFormat.SEVEN_Z -> inspectSevenZ(archiveFile, password, maxEntries)
@@ -133,7 +151,6 @@ class ArchiveEngine @Inject constructor() {
                 )
             }
         }
-    }
 
     /**
      * Extracts into [destinationDir]. Directories merge with existing ones; files never overwrite
@@ -148,6 +165,7 @@ class ArchiveEngine @Inject constructor() {
     ): Int = withContext(Dispatchers.IO) {
         val format = detectFormat(archiveFile.name)
             ?: throw ArchiveException.UnsupportedFormat("Unsupported archive format: ${archiveFile.name}")
+        if (archiveFile.isFile && archiveFile.length() == 0L) throw ArchiveException.Damaged()
 
         if (!destinationDir.exists() && !destinationDir.mkdirs()) {
             throw ArchiveException("Couldn't create destination folder.")
@@ -176,10 +194,13 @@ class ArchiveEngine @Inject constructor() {
                 -> extractSingleStream(archiveFile, format, guard)
             }
         } catch (e: Exception) {
-            if (e !is ArchiveException.OutOfSpace && e !is CancellationException && e.isOutOfSpace()) {
-                throw ArchiveException.OutOfSpace(cause = e)
+            throw when {
+                e is CancellationException || e is ArchiveException.OutOfSpace -> e
+                e.isOutOfSpace() -> ArchiveException.OutOfSpace(cause = e)
+                e is ArchiveException -> e
+                // Writes are already WriteFailed, so anything left came from reading the archive.
+                else -> ArchiveException.Damaged(e)
             }
-            throw e
         }
         guard.reportProgress(force = true)
         count
@@ -255,7 +276,18 @@ class ArchiveEngine @Inject constructor() {
     private suspend fun collectForZip(sources: List<File>): List<ZipSource> {
         val out = ArrayList<ZipSource>()
         val pending = ArrayDeque<Pair<File, String>>()
-        sources.asReversed().forEach { pending.addLast(it to it.name) }
+        // Sources can come from different folders (category views), so two may share a name; a ZIP
+        // can't hold the same path twice.
+        val topNames = HashSet<String>()
+        val named = sources.map { src ->
+            val name = if (topNames.add(src.name)) {
+                src.name
+            } else {
+                FileFormatters.generateUniqueName(src.name, src.isDirectory) { it in topNames }.also { topNames += it }
+            }
+            src to name
+        }
+        named.asReversed().forEach { pending.addLast(it) }
         val topLevel = sources.toHashSet()
         while (pending.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
@@ -427,7 +459,14 @@ class ArchiveEngine @Inject constructor() {
     private fun openJdkZip(archiveFile: File): Pair<java.util.zip.ZipFile, List<java.util.zip.ZipEntry>>? {
         val zip = runCatching { java.util.zip.ZipFile(archiveFile) }.getOrNull() ?: return null
         return try {
-            zip to zip.entries().toList()
+            val entries = zip.entries().toList()
+            // The platform reader finds entry data by name, so every copy of a repeated name would
+            // get the same bytes. Zip4j reads each entry from its own header instead.
+            if (entries.mapTo(HashSet(entries.size * 2)) { it.name }.size != entries.size) {
+                zip.close()
+                return null
+            }
+            zip to entries
         } catch (_: Exception) {
             runCatching { zip.close() }
             null
@@ -772,68 +811,133 @@ class ArchiveEngine @Inject constructor() {
             return segments
         }
 
+        /** Archive folder path (first [depth] segments) to the folder it was given on disk. */
         private fun directoryFor(segments: List<String>, depth: Int, rawName: String): File {
-            if (depth == 0) return canonicalDest
-            val key = segments.subList(0, depth).joinToString("/")
-            verifiedDirs[key]?.let { return it }
-            val dir = File(canonicalDest, key).canonicalFile
-            if (dir != canonicalDest && !dir.path.startsWith(destPrefix)) throw unsafePath(rawName)
-            if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
-                throw ArchiveException("Couldn't create folder ${dir.name}.")
+            var dir = canonicalDest
+            for (i in 0 until depth) {
+                val key = segments.subList(0, i + 1).joinToString("/")
+                dir = verifiedDirs[key] ?: childDirectory(dir, segments[i], rawName).also { verifiedDirs[key] = it }
             }
-            verifiedDirs[key] = dir
             return dir
+        }
+
+        private fun childDirectory(parent: File, name: String, rawName: String): File {
+            var dir = File(parent, name)
+            // A file already has this name (in the destination, or earlier in this archive): the folder
+            // goes beside it, and later entries of the same archive folder follow it there.
+            if (dir.exists() && !dir.isDirectory) dir = FileFormatters.uniqueSibling(parent, name, isDirectory = true)
+            if (!dir.isDirectory && !dir.mkdir() && !dir.isDirectory) {
+                val safe = safeName(name)
+                val alt = if (safe != name) FileFormatters.uniqueSibling(parent, safe, isDirectory = true) else null
+                if (alt == null || (!alt.mkdir() && !alt.isDirectory)) throw ArchiveException("Couldn't create folder $name.")
+                dir = alt
+            }
+            // Checked after creation: an existing folder link in the destination must not lead outside.
+            val canonical = dir.canonicalFile
+            if (canonical != canonicalDest && !canonical.path.startsWith(destPrefix)) throw unsafePath(rawName)
+            return canonical
         }
 
         private fun unsafePath(rawName: String) =
             ArchiveException.SecurityViolation("Blocked unsafe path outside destination folder: $rawName")
 
         suspend fun copyBounded(input: InputStream, target: File) {
-            val out = Files.newOutputStream(target.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            val (output, file) = openNew(target)
+            var writing = false
             try {
-                out.use { output ->
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        totalBytesWritten += n
-                        if (totalBytesWritten > limits.maxTotalBytes) {
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    totalBytesWritten += n
+                    if (totalBytesWritten > limits.maxTotalBytes) {
+                        throw ArchiveException.SecurityViolation(
+                            "Blocked archive bomb: extracted size exceeds safety limit.",
+                        )
+                    }
+                    if (totalBytesWritten >= limits.ratioCheckThresholdBytes) {
+                        val ratio = totalBytesWritten.toDouble() / archiveSizeBytes.toDouble()
+                        if (ratio > limits.maxCompressionRatio) {
                             throw ArchiveException.SecurityViolation(
-                                "Blocked archive bomb: extracted size exceeds safety limit.",
+                                "Blocked archive bomb: suspicious compression ratio (${ratio.toInt()}:1).",
                             )
                         }
-                        if (totalBytesWritten >= limits.ratioCheckThresholdBytes) {
-                            val ratio = totalBytesWritten.toDouble() / archiveSizeBytes.toDouble()
-                            if (ratio > limits.maxCompressionRatio) {
-                                throw ArchiveException.SecurityViolation(
-                                    "Blocked archive bomb: suspicious compression ratio (${ratio.toInt()}:1).",
-                                )
-                            }
-                        }
-                        if (totalBytesWritten - bytesAtSpaceCheck >= SPACE_CHECK_INTERVAL_BYTES) {
-                            bytesAtSpaceCheck = totalBytesWritten
-                            // 0 means the free space couldn't be read; the write itself then reports a full disk.
-                            val free = runCatching { canonicalDest.usableSpace }.getOrDefault(0L)
-                            if (free in 1 until limits.minFreeBytes) {
-                                throw ArchiveException.OutOfSpace("Stopped extracting: the storage is almost full.")
-                            }
-                        }
-                        output.write(buffer, 0, n)
-                        reportProgress()
                     }
+                    if (totalBytesWritten - bytesAtSpaceCheck >= SPACE_CHECK_INTERVAL_BYTES) {
+                        bytesAtSpaceCheck = totalBytesWritten
+                        // 0 means the free space couldn't be read; the write itself then reports a full disk.
+                        val free = runCatching { canonicalDest.usableSpace }.getOrDefault(0L)
+                        if (free in 1 until limits.minFreeBytes) {
+                            throw ArchiveException.OutOfSpace("Stopped extracting: the storage is almost full.")
+                        }
+                    }
+                    writing = true
+                    output.write(buffer, 0, n)
+                    writing = false
+                    reportProgress()
                 }
+                writing = true
+                output.close()
             } catch (t: Throwable) {
-                target.delete()
+                runCatching { output.close() }
+                file.delete()
+                if (writing && t is IOException) throw ArchiveException.WriteFailed(file.name, t)
                 throw t
             }
+        }
+
+        /**
+         * Creates [target] without overwriting anything. A name the file system refuses (too long, or
+         * characters a FAT card can't store) is stored under a cleaned-up name instead of failing the
+         * whole extraction.
+         */
+        private fun openNew(target: File): Pair<OutputStream, File> {
+            var file = target
+            var renamed = false
+            repeat(MAX_OPEN_ATTEMPTS) {
+                try {
+                    return Files.newOutputStream(file.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE) to file
+                } catch (_: FileAlreadyExistsException) {
+                    file = FileFormatters.uniqueSibling(file.parentFile ?: canonicalDest, file.name, isDirectory = false)
+                } catch (e: IOException) {
+                    val safe = safeName(file.name)
+                    if (renamed || safe == file.name || file.exists()) throw ArchiveException.WriteFailed(file.name, e)
+                    renamed = true
+                    file = FileFormatters.uniqueSibling(file.parentFile ?: canonicalDest, safe, isDirectory = false)
+                }
+            }
+            throw ArchiveException.WriteFailed(target.name, IOException("Another file kept taking its name."))
         }
     }
 
     companion object {
+        /**
+         * [name] with characters FAT cards refuse replaced, trailing dots and spaces dropped, and cut to
+         * fit the 255-byte name limit (keeping a short extension and room for a " (n)" suffix).
+         */
+        private fun safeName(name: String): String {
+            val cleaned = buildString(name.length) {
+                name.forEach { c -> append(if (c < ' ' || c in FAT_FORBIDDEN) '_' else c) }
+            }.trimEnd('.', ' ').ifEmpty { "_" }
+            if (cleaned.utf8Size() <= FileFormatters.MAX_NAME_BYTES) return cleaned
+            val dot = cleaned.lastIndexOf('.')
+            val ext = if (dot > 0 && cleaned.length - dot <= MAX_KEPT_EXTENSION) cleaned.substring(dot) else ""
+            var base = cleaned.dropLast(ext.length)
+            val budget = FileFormatters.MAX_NAME_BYTES - SUFFIX_ROOM_BYTES - ext.utf8Size()
+            while (base.isNotEmpty() && (base.utf8Size() > budget || base.last().isHighSurrogate())) base = base.dropLast(1)
+            return base.ifEmpty { "_" } + ext
+        }
+
+        private fun String.utf8Size(): Int = toByteArray(Charsets.UTF_8).size
+
         private const val STREAM_BUFFER = 64 * 1024
         private const val COPY_BUFFER = 256 * 1024
         private const val ZIP32_LIMIT = 0xFFFFFFFFL
         private const val SPACE_CHECK_INTERVAL_BYTES = 32L * 1024 * 1024
+        private const val MAX_OPEN_ATTEMPTS = 4
+        private const val MAX_KEPT_EXTENSION = 16
+        private const val SUFFIX_ROOM_BYTES = 12
+        private const val FAT_FORBIDDEN = "\\:*?\"<>|"
         private const val DOS_EPOCH_MS = 315_532_800_000L
 
         private val PRECOMPRESSED_EXTENSIONS = setOf(

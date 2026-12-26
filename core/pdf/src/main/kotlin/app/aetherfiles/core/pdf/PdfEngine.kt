@@ -432,7 +432,7 @@ class PdfEngine @Inject constructor(
     private fun siblingCopyFile(source: File, tag: String): File {
         val parent = source.parentFile ?: throw IOException("Unknown folder for ${source.name}")
         val stem = source.name.removeSuffix(".pdf").removeSuffix(".PDF")
-        return FileFormatters.uniqueSibling(parent, "$stem ($tag).pdf", isDirectory = false)
+        return FileFormatters.uniqueSibling(parent, FileFormatters.fitName(stem, " ($tag).pdf"), isDirectory = false)
     }
 
     /**

@@ -139,7 +139,7 @@ class PdfViewerViewModel @Inject constructor(
             runCatching {
                 toolJobs.run("Extract pages from ${file.name}") {
                     val dest = withContext(Dispatchers.IO) {
-                        FileFormatters.uniqueSibling(parent, "$stem (pages).pdf", isDirectory = false)
+                        FileFormatters.uniqueSibling(parent, FileFormatters.fitName(stem, " (pages).pdf"), isDirectory = false)
                     }
                     pdfEngine.splitPdf(file, pageSpec, dest, password)
                 }

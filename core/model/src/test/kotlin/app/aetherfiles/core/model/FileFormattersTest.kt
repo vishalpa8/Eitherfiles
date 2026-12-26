@@ -68,6 +68,27 @@ class FileFormattersTest {
     }
 
     @Test
+    fun generateUniqueName_staysWithinTheNameLimit() {
+        val bytes = { s: String -> s.toByteArray(Charsets.UTF_8).size }
+        val longAscii = "a".repeat(251) + ".txt"
+        val next = FileFormatters.generateUniqueName(longAscii, false) { it == longAscii }
+        assertTrue(next, next.endsWith(" (1).txt") && bytes(next) <= 255)
+
+        val longEmoji = "😀".repeat(63) + ".jpg"
+        val emojiNext = FileFormatters.generateUniqueName(longEmoji, false) { it == longEmoji }
+        assertTrue(emojiNext, emojiNext.endsWith(" (1).jpg") && bytes(emojiNext) <= 255)
+        assertEquals(emojiNext.length, String(emojiNext.toByteArray(Charsets.UTF_8), Charsets.UTF_8).length)
+
+        val longExt = "x." + "e".repeat(250)
+        val extNext = FileFormatters.generateUniqueName(longExt, false) { it == longExt }
+        assertTrue(extNext, extNext.endsWith(" (1)") && bytes(extNext) <= 255)
+
+        assertEquals("short (2).txt", FileFormatters.numberedName("short", 2, ".txt"))
+        assertEquals("a.pdf", FileFormatters.fitName("a", ".pdf"))
+        assertTrue(bytes(FileFormatters.fitName("b".repeat(255), " (pages).pdf")) <= 255)
+    }
+
+    @Test
     fun uniqueSibling_probesDiskWithoutListing() {
         val dir = java.nio.file.Files.createTempDirectory("unique").toFile()
         try {

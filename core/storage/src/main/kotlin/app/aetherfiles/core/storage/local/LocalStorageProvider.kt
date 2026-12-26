@@ -323,7 +323,7 @@ class LocalStorageProvider @Inject constructor(
                 }
                 val movedPath = if (sameEntry) {
                     // A case-only change: Files.move treats both names as the same file and does nothing.
-                    val step = FileFormatters.uniqueSibling(parent, ".$validated.renaming", source.isDirectory)
+                    val step = FileFormatters.uniqueSibling(parent, ".aether-renaming", source.isDirectory)
                     Files.move(source.toPath(), step.toPath())
                     try {
                         Files.move(step.toPath(), target.toPath())

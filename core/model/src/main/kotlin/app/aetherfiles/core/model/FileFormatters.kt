@@ -135,11 +135,35 @@ object FileFormatters {
         val ext = if (dot > 0) baseName.substring(dot) else ""
         var counter = 1
         while (true) {
-            val candidate = "$stem ($counter)$ext"
+            val candidate = numberedName(stem, counter, ext)
             if (!isTaken(candidate)) return candidate
             counter++
         }
     }
+
+    /** `stem (n).ext`, with the stem shortened so the result fits the 255-byte name limit of ext4, f2fs and FAT. */
+    fun numberedName(stem: String, counter: Int, ext: String): String {
+        val keptExt = if (ext.utf8Size() > MAX_KEPT_EXTENSION_BYTES) "" else ext
+        val keptStem = if (keptExt.isEmpty()) stem + ext else stem
+        return fitName(keptStem, " ($counter)$keptExt")
+    }
+
+    /** `stem + tail`, cutting whole characters off the end of [stem] until it fits the 255-byte name limit. */
+    fun fitName(stem: String, tail: String): String {
+        val budget = MAX_NAME_BYTES - tail.utf8Size()
+        var end = stem.length
+        var size = stem.utf8Size()
+        while (size > budget && end > 0) {
+            val cp = stem.codePointBefore(end)
+            end -= Character.charCount(cp)
+            size -= String(Character.toChars(cp)).utf8Size()
+        }
+        return if (end == stem.length) stem + tail else stem.substring(0, end).trimEnd() + tail
+    }
+
+    private fun String.utf8Size(): Int = toByteArray(Charsets.UTF_8).size
+
+    private const val MAX_KEPT_EXTENSION_BYTES = 32
 
     /**
      * Returns a child of [parent] named [baseName], or `name (n).ext` when that name is taken.

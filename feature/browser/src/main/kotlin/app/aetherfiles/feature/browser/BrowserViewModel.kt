@@ -858,6 +858,7 @@ class BrowserViewModel @Inject constructor(
             val failures = mutableListOf<String>()
             var unsafe = false
             var outOfSpace = false
+            var notWritable = false
             for ((index, entry) in archives.withIndex()) {
                 _uiState.update { it.copy(toolBusyMessage = "Extracting ${entry.name}…") }
                 val archive = archiveFiles[index]
@@ -897,11 +898,13 @@ class BrowserViewModel @Inject constructor(
                     failures += entry.name
                     if (error is ArchiveException.SecurityViolation) unsafe = true
                     if (error is ArchiveException.OutOfSpace) outOfSpace = true
+                    if (error is ArchiveException.WriteFailed) notWritable = true
                 }
             }
             _uiState.update { it.copy(toolBusyMessage = null) }
             val reason = when {
                 outOfSpace -> "there isn't enough free space"
+                notWritable -> "this folder can't be written to"
                 unsafe -> "it isn't safe to open"
                 else -> "it may be damaged or in an unsupported format"
             }
@@ -987,7 +990,10 @@ class BrowserViewModel @Inject constructor(
     }
 
     private fun withExtension(name: String, extension: String): String =
-        name.trim().let { if (it.endsWith(".$extension", ignoreCase = true)) it else "$it.$extension" }
+        name.trim().let {
+            if (it.endsWith(".$extension", ignoreCase = true)) FileFormatters.fitName(it.dropLast(extension.length + 1), it.takeLast(extension.length + 1))
+            else FileFormatters.fitName(it, ".$extension")
+        }
 
     private fun passwordNote(password: String?): String = if (password != null) " It needs your password to open." else ""
 

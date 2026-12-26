@@ -129,6 +129,7 @@ class ArchiveViewerViewModel @Inject constructor(
                     else -> _uiState.update {
                         val reason = when (err) {
                             is ArchiveException.OutOfSpace -> "there isn't enough free space"
+                            is ArchiveException.WriteFailed -> "this folder can't be written to"
                             is ArchiveException.SecurityViolation -> "it isn't safe to open"
                             else -> "it may be damaged or in an unsupported format"
                         }

@@ -96,6 +96,36 @@ class TextContentTest {
     }
 
     @Test
+    fun `hostile bytes always open read-only instead of being rewritten on save`() {
+        val binary = kotlin.random.Random(3).nextBytes(8192)
+        assertFalse(TextDecoding.decode(binary).isExact)
+
+        val loneSurrogate = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x3D, 0xD8.toByte(), 0x41, 0x00)
+        assertFalse(TextDecoding.decode(loneSurrogate).isExact)
+
+        val overlong = byteArrayOf(0x61, 0xC0.toByte(), 0x80.toByte(), 0x62)
+        assertFalse(TextDecoding.decode(overlong).isExact)
+
+        val oddUtf16 = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x41, 0x00, 0x42)
+        assertFalse(TextDecoding.decode(oddUtf16).isExact)
+
+        val cutBom = byteArrayOf(0xEF.toByte(), 0xBB.toByte())
+        assertFalse(TextDecoding.decode(cutBom).isExact)
+    }
+
+    @Test
+    fun `valid but odd text stays exact so saving keeps every byte`() {
+        val withNul = "a\u0000b\r\nc\rd".toByteArray(Charsets.UTF_8)
+        TextDecoding.decode(withNul).let { assertTrue(it.isExact); assertEquals("a\u0000b\r\nc\rd", it.text) }
+
+        val bomOnly = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+        TextDecoding.decode(bomOnly).let { assertTrue(it.isExact); assertEquals("", it.text); assertEquals(3, it.bom.size) }
+
+        val mixed = "English, Ελληνικά, 日本語, עברית, 🇮🇳".toByteArray(Charsets.UTF_8)
+        assertTrue(TextDecoding.decode(mixed).isExact)
+    }
+
+    @Test
     fun `find is case insensitive per line and capped`() {
         val lines = listOf("Foo foo", "bar", "FOO")
         val matches = TextLines.findMatches(lines, "foo")

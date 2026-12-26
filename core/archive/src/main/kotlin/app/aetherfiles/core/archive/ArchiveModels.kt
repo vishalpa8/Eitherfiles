@@ -70,4 +70,10 @@ open class ArchiveException(message: String, cause: Throwable? = null) : Excepti
     class UnsupportedFormat(message: String) : ArchiveException(message)
     class OutOfSpace(message: String = "There isn't enough free space.", cause: Throwable? = null) :
         ArchiveException(message, cause)
+
+    /** The archive itself couldn't be read: empty, truncated, or not really in its format. */
+    class Damaged(cause: Throwable? = null) : ArchiveException("The archive is damaged or incomplete.", cause)
+
+    /** The destination refused a write (permission, removed card); the archive may be fine. */
+    class WriteFailed(name: String, cause: Throwable) : ArchiveException("Couldn't write $name: ${cause.message}", cause)
 }
