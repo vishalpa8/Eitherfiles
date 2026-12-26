@@ -96,12 +96,12 @@ class PdfViewerViewModel @Inject constructor(
                 if (inPlace) {
                     currentPassword = password
                     openInternal(password)
-                    _uiState.update { it.copy(isBusy = false, message = "PDF locked.") }
+                    _uiState.update { it.copy(isBusy = false, message = "Locked ${file.name} with a password.") }
                 } else {
-                    _uiState.update { it.copy(isBusy = false, message = "Saved locked copy as \"${out.name}\".") }
+                    _uiState.update { it.copy(isBusy = false, message = "Saved a locked copy as ${out.name}.") }
                 }
             }.onFailure { err ->
-                _uiState.update { it.copy(isBusy = false, message = err.message ?: "Couldn't lock PDF.") }
+                _uiState.update { it.copy(isBusy = false, message = err.friendly("Couldn't lock ${file.name}. The file may be damaged.")) }
             }
         }
     }
@@ -117,12 +117,12 @@ class PdfViewerViewModel @Inject constructor(
                 if (inPlace) {
                     currentPassword = ""
                     openInternal("")
-                    _uiState.update { it.copy(isBusy = false, message = "PDF unlocked.") }
+                    _uiState.update { it.copy(isBusy = false, message = "Unlocked ${file.name}.") }
                 } else {
-                    _uiState.update { it.copy(isBusy = false, message = "Saved unlocked copy as \"${out.name}\".") }
+                    _uiState.update { it.copy(isBusy = false, message = "Saved an unlocked copy as ${out.name}.") }
                 }
             }.onFailure { err ->
-                _uiState.update { it.copy(isBusy = false, message = err.message ?: "Couldn't unlock PDF.") }
+                _uiState.update { it.copy(isBusy = false, message = err.friendly("Couldn't unlock ${file.name}. The file may be damaged.")) }
             }
         }
     }
@@ -140,9 +140,9 @@ class PdfViewerViewModel @Inject constructor(
                 pdfEngine.splitPdf(file, pageSpec, dest, currentPassword)
             }.onSuccess { out ->
                 parent.absolutePath.let(fileIndexer::refreshDirectory)
-                _uiState.update { it.copy(isBusy = false, message = "Saved \"${out.name}\".") }
+                _uiState.update { it.copy(isBusy = false, message = "Saved the pages as ${out.name}.") }
             }.onFailure { err ->
-                _uiState.update { it.copy(isBusy = false, message = err.message ?: "Couldn't extract pages.") }
+                _uiState.update { it.copy(isBusy = false, message = err.friendly("Couldn't extract pages from ${file.name}.")) }
             }
         }
     }
@@ -156,9 +156,9 @@ class PdfViewerViewModel @Inject constructor(
             }.onSuccess {
                 file.parentFile?.absolutePath?.let(fileIndexer::refreshDirectory)
                 openInternal(currentPassword)
-                _uiState.update { it.copy(isBusy = false, message = "Rotated pages $degrees°.") }
+                _uiState.update { it.copy(isBusy = false, message = "Rotated every page $degrees°.") }
             }.onFailure { err ->
-                _uiState.update { it.copy(isBusy = false, message = err.message ?: "Couldn't rotate pages.") }
+                _uiState.update { it.copy(isBusy = false, message = err.friendly("Couldn't rotate the pages of ${file.name}.")) }
             }
         }
     }
@@ -174,9 +174,9 @@ class PdfViewerViewModel @Inject constructor(
             }.onSuccess {
                 file.parentFile?.absolutePath?.let(fileIndexer::refreshDirectory)
                 openInternal(currentPassword)
-                _uiState.update { it.copy(isBusy = false, message = "Updated page order.") }
+                _uiState.update { it.copy(isBusy = false, message = "Changed the page order.") }
             }.onFailure { err ->
-                _uiState.update { it.copy(isBusy = false, message = err.message ?: "Couldn't reorder pages.") }
+                _uiState.update { it.copy(isBusy = false, message = err.friendly("Couldn't change the page order of ${file.name}.")) }
             }
         }
     }
@@ -346,6 +346,9 @@ class PdfViewerViewModel @Inject constructor(
         prefetchJob?.cancel()
         releaseIfCleared()
     }
+
+    /** The PDF engine's own message, which is already worded for people; anything else gets [fallback]. */
+    private fun Throwable.friendly(fallback: String): String = if (this is PdfException) message ?: fallback else fallback
 
     private data class PageKey(val index: Int, val width: Int)
 

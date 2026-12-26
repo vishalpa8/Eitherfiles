@@ -39,6 +39,10 @@ class NearbyViewModel @Inject constructor(private val controller: NearbyControll
 
     fun cancelBatch(id: Int) = controller.cancelBatch(id)
 
+    fun cancelAll() = controller.cancelAll()
+
+    fun skipFile(batch: Int, file: Int) = controller.skipFile(batch, file)
+
     fun unstage(files: StagedFiles) = controller.unstage(files)
 
     fun disconnect() {

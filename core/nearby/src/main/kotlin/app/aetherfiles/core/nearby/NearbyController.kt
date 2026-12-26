@@ -63,8 +63,12 @@ class NearbyController @Inject internal constructor(
     private var notifiedKey = ""
     private var notifiedAtMs = 0L
 
-    /** Received paths of each arriving batch, so finished files can be indexed. */
-    private val arriving = HashMap<Int, List<String>>()
+    /**
+     * Files the receive folder held before, so every file a connection saves, renamed ones
+     * and those of batches that didn't finish included, can be told apart and indexed.
+     */
+    private var savedBefore: Set<String>? = null
+    private val indexLock = Mutex()
 
     val receiveDir: File
         get() = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), RECEIVE_FOLDER)
@@ -105,7 +109,9 @@ class NearbyController @Inject internal constructor(
         if (_state.value.phase.isOpen) end()
         _state.value = NearbyState(role = NearbyRole.RECEIVE, phase = NearbyPhase.STARTING)
         prepare()
-        val session = attempt { engine.receive(receiveDir.apply { mkdirs() }.path, journalDir()) } ?: return@launch
+        receiveDir.mkdirs()
+        scope.launch { indexLock.withLock { savedBefore = withContext(Dispatchers.IO) { savedFiles() } } }
+        val session = attempt { engine.receive(receiveDir.path, journalDir()) } ?: return@launch
         _state.update { it.copy(session = session) }
         val tickets = attempt { engine.receiveTickets(null) } ?: return@launch
         TapToPair.serve(tickets.tapTicket)
@@ -128,16 +134,30 @@ class NearbyController @Inject internal constructor(
 
     fun answer(accept: Boolean) {
         val request = _state.value.request ?: return
-        engine.answer(request.id, accept)
-        _state.update { it.copy(request = null, phase = if (accept) NearbyPhase.WAITING else NearbyPhase.READY) }
+        val delivered = runCatching { engine.answer(request.id, accept) }.getOrDefault(false)
+        _state.update {
+            when {
+                !delivered -> it.copy(request = null, peer = null, phase = NearbyPhase.READY, notice = NearbyText.REQUEST_GONE)
+                accept -> it.copy(request = null, phase = NearbyPhase.WAITING)
+                else -> it.copy(request = null, phase = NearbyPhase.READY)
+            }
+        }
     }
 
-    /** Opens Send without a receiver yet: the screen then scans or taps for its code. */
-    fun prepareToSend() {
+    /**
+     * Opens Send without a receiver yet: the screen then scans or taps for its code. A Receive
+     * code nobody has used yet gives way; one someone is sending through doesn't.
+     */
+    fun prepareToSend(): Boolean {
         val current = _state.value
-        if (current.isSending && current.phase.isOpen) return
+        if (current.busyReceiving) {
+            _state.update { it.copy(notice = NearbyText.BUSY_RECEIVING) }
+            return false
+        }
+        if (current.isSending && current.phase.isOpen) return true
         if (current.phase.isOpen) cleanUp(wasSending = false)
         _state.value = NearbyState(role = NearbyRole.SEND, phase = NearbyPhase.READY, staged = current.staged)
+        return true
     }
 
     /** Connects to the receiver whose code was scanned or tapped. */
@@ -163,28 +183,39 @@ class NearbyController @Inject internal constructor(
 
     /** Sends browser items: files, and folders with everything inside, from this device's storage. */
     fun send(entries: List<FileEntry>) = scope.launch {
-        val paths = entries.mapNotNull { storage.localPathOf(it.reference) }
-        send(paths, FileFormatters.selectionTitle(entries.map { it.name }))
-    }
-
-    /** Sends files and folders (absolute paths), or keeps them until a connection is open. */
-    private fun send(paths: List<String>, title: String) {
-        if (paths.isEmpty()) {
+        val local = entries.mapNotNull { entry -> storage.localPathOf(entry.reference)?.let { entry.name to it } }
+        if (local.isEmpty()) {
             _state.update { it.copy(notice = NearbyText.NOTHING_TO_SEND) }
-            return
+            return@launch
         }
+        val left = entries.size - local.size
+        if (!_state.value.canQueue && !_state.value.isSending && !prepareToSend()) return@launch
+        if (left > 0) _state.update { it.copy(notice = NearbyText.notOnDevice(left)) }
+        val files = StagedFiles(local.map { it.second }, FileFormatters.selectionTitle(local.map { it.first }))
         if (_state.value.canQueue) {
-            scope.launch { queue(StagedFiles(paths, title)) }
+            queue(files)
         } else {
-            if (!_state.value.isSending) prepareToSend()
-            _state.update { it.copy(staged = it.staged + StagedFiles(paths, title)) }
+            _state.update { it.copy(staged = it.staged + files) }
         }
     }
 
     fun unstage(files: StagedFiles) = _state.update { it.copy(staged = it.staged - files) }
 
     fun cancelBatch(id: Int) {
-        engine.cancelBatch(id, _state.value.isSending)
+        runCatching { engine.cancelBatch(id, _state.value.isSending) }
+    }
+
+    /** Stops everything still to come: waiting batches first, so none starts in place of the moving one. */
+    fun cancelAll() {
+        val state = _state.value
+        val unfinished = state.unfinished.sortedBy { it.state == BatchState.MOVING }
+        unfinished.forEach { runCatching { engine.cancelBatch(it.id, state.isSending) } }
+    }
+
+    fun skipFile(batch: Int, file: Int) {
+        val sending = _state.value.isSending
+        val done = runCatching { engine.skipFile(batch, file, sending) }.getOrDefault(false)
+        if (!done && sending) _state.update { it.copy(notice = NearbyText.SKIP_UNSUPPORTED) }
     }
 
     /**
@@ -233,8 +264,7 @@ class NearbyController @Inject internal constructor(
         _state.value = after
         when (event.kind) {
             NearbyEvent.Kind.CONNECTED -> onConnected(after, event)
-            NearbyEvent.Kind.LISTING -> event.batch?.let { arriving[it] = event.paths }
-            NearbyEvent.Kind.COMPLETED -> if (!after.isSending) event.batch?.let(::indexReceived)
+            NearbyEvent.Kind.COMPLETED, NearbyEvent.Kind.BATCH_FAILED -> if (!after.isSending) indexReceived()
             NearbyEvent.Kind.DISCONNECTED, NearbyEvent.Kind.FAILED -> cleanUp(after.isSending)
             else -> Unit
         }
@@ -255,17 +285,30 @@ class NearbyController @Inject internal constructor(
         }
     }
 
-    /** Makes finished files show up everywhere: in the browser at once, and in gallery and music apps. */
-    private fun indexReceived(batch: Int) {
-        val root = receiveDir
-        val files = arriving.remove(batch).orEmpty().map { File(root, it) }
-        val folders = buildSet {
-            add(root.path)
-            files.mapNotNullTo(this) { it.parentFile?.path }
+    /**
+     * Makes newly saved files show up everywhere: in the browser at once, and in gallery and
+     * music apps. The last time, when the connection closes, also forgets the folder's files.
+     */
+    private fun indexReceived(last: Boolean = false) = scope.launch {
+        indexLock.withLock {
+            val before = savedBefore ?: return@withLock
+            val now = withContext(Dispatchers.IO) { savedFiles() }
+            savedBefore = if (last) null else now
+            val added = now - before
+            if (added.isEmpty()) return@withLock
+            val folders = buildSet {
+                add(receiveDir.path)
+                added.mapNotNullTo(this) { File(it).parent }
+            }
+            fileChanges.notifyChanged(folders.map { StorageReference(LocalStorageProvider.PROVIDER_ID, it) })
+            MediaScannerConnection.scanFile(context, added.toTypedArray(), null, null)
         }
-        fileChanges.notifyChanged(folders.map { StorageReference(LocalStorageProvider.PROVIDER_ID, it) })
-        if (files.isNotEmpty()) MediaScannerConnection.scanFile(context, files.map { it.path }.toTypedArray(), null, null)
     }
+
+    /** Every finished file in the receive folder; files still arriving end in [PART_SUFFIX]. */
+    private fun savedFiles(): Set<String> = receiveDir.walkTopDown()
+        .filter { it.isFile && !it.name.endsWith(PART_SUFFIX) }
+        .mapTo(HashSet()) { it.path }
 
     /** Numbers creeping up go to the notification once a second; a change of wording goes at once. */
     private fun notify(state: NearbyState) {
@@ -301,11 +344,11 @@ class NearbyController @Inject internal constructor(
     /** Lets go of everything a connection held: the service, the tap code and the Wi-Fi Direct group. */
     private fun cleanUp(wasSending: Boolean) {
         idleTimeout?.cancel()
-        arriving.clear()
         TapToPair.serve(null)
         NearbyService.stop(context)
         notifiedKey = ""
         if (!wasSending) {
+            indexReceived(last = true)
             runCatching { engine.stopReceiving() }
             wifiDirect.removeGroup()
         } else if (joinedGroup) {
@@ -345,6 +388,7 @@ class NearbyController @Inject internal constructor(
 
     private companion object {
         const val RECEIVE_FOLDER = "Aether Files"
+        const val PART_SUFFIX = ".nvpart"
         const val NOTIFY_INTERVAL_MS = 1_000L
         const val RECEIVE_IDLE_MS = 10 * 60_000L
         const val WIFI_SETTLE_TRIES = 30

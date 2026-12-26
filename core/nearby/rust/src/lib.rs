@@ -39,8 +39,8 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 /// A dropped link is retried this long, then the connection ends with a message.
 const RECONNECT_FOR: Duration = Duration::from_secs(5 * 60);
 
-/// Arriving batches up to this many files have their paths sent to the app.
-const MAX_LISTED_PATHS: usize = 2_000;
+/// The app lists up to this many files of a batch, by name and size; the rest are counted.
+const MAX_LISTED_FILES: usize = core_kind::LISTED_FILES;
 
 struct Engine {
     identity: Identity,
@@ -110,9 +110,34 @@ struct Out {
     total_bytes: u64,
     done_files: u64,
     total_files: u64,
-    /// For `listing`: the arriving files' paths, so the app can index them; empty for huge batches.
+    /// For `listing`: the batch's files in order, up to `MAX_LISTED_FILES`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    paths: Vec<String>,
+    files: Vec<Listed>,
+    /// For `files`: the batch's files moving now, as (index, bytes done).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    active: Vec<(u32, u64)>,
+    /// For `files`: indexes of files that finished, and that were skipped, since the last report.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    finished: Vec<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skipped: Vec<u32>,
+}
+
+/// One file of a batch as the app lists it.
+#[derive(Serialize, Default)]
+struct Listed {
+    path: String,
+    size: u64,
+}
+
+fn listed<'a>(files: impl Iterator<Item = (&'a str, u64)>) -> Vec<Listed> {
+    files
+        .take(MAX_LISTED_FILES)
+        .map(|(path, size)| Listed {
+            path: path.to_owned(),
+            size,
+        })
+        .collect()
 }
 
 impl Out {
@@ -411,9 +436,13 @@ fn queue_paths(paths: Vec<String>) -> Result<Value> {
     let batches: Vec<Value> = plan_batches(&files, MAX_FILES_PER_BATCH)
         .into_iter()
         .map(|count| {
-            let bytes: u64 = files[start..start + count].iter().map(|f| f.size).sum();
+            let part = &files[start..start + count];
             start += count;
-            json!({ "files": count, "bytes": bytes })
+            json!({
+                "files": count,
+                "bytes": part.iter().map(|f| f.size).sum::<u64>(),
+                "listed": listed(part.iter().map(|f| (f.path.as_str(), f.size))),
+            })
         })
         .collect();
     let set = FileSet::Opened {
@@ -600,19 +629,26 @@ fn forward(session: u64, event: Event) {
             let first = files
                 .first()
                 .map(|(path, _)| path.split('/').next().unwrap_or(path).to_owned());
-            let paths = if files.len() <= MAX_LISTED_PATHS {
-                files.iter().map(|(path, _)| path.clone()).collect()
-            } else {
-                Vec::new()
-            };
             Out {
                 text: first,
-                paths,
+                files: listed(files.iter().map(|(path, size)| (path.as_str(), *size))),
                 ..Out::batch(session, "listing", batch, files.len() as u64, bytes)
             }
         }
-        // Per-file rows and log lines aren't shown; batches and totals are.
-        Event::Files { .. } | Event::Note { .. } => return,
+        Event::Files {
+            batch,
+            active,
+            finished,
+            skipped,
+        } => Out {
+            batch: Some(batch),
+            active,
+            finished,
+            skipped,
+            ..Out::new(session, "files")
+        },
+        // Log lines aren't shown.
+        Event::Note { .. } => return,
     };
     out.send();
 }

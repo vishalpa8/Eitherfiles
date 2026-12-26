@@ -10,11 +10,11 @@ import java.io.ByteArrayOutputStream
 
 /**
  * Tap to pair. The receiver acts as an NFC card serving its private code; the sender
- * reads it in reader mode while its Send screen is open. The application ID is
- * Nearvolt's, so Aether Files and Nearvolt devices pair with each other.
+ * reads it in reader mode while Send waits for a receiver. The application ID is part of
+ * the wire protocol: changing it stops pairing with devices already in use.
  */
 object TapToPair {
-    /** Proprietary application ID: F0 followed by "NEARVOLT"; must match nearby_tap_service.xml. */
+    /** Proprietary application ID, fixed by the protocol; must match nearby_tap_service.xml. */
     private val AID = byteArrayOf(0xF0.toByte()) + "NEARVOLT".toByteArray()
     private val SELECT = byteArrayOf(0x00, 0xA4.toByte(), 0x04, 0x00, AID.size.toByte()) + AID + byteArrayOf(0x00)
     private const val READ_TIMEOUT_MS = 2_000

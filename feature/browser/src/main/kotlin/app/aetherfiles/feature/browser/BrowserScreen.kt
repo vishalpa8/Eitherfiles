@@ -109,14 +109,12 @@ import app.aetherfiles.core.designsystem.theme.AetherSizes
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.ClipboardMode
-import app.aetherfiles.core.model.FileCategory
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.model.ViewMode
 import app.aetherfiles.core.storage.hasFilePath
 import app.aetherfiles.core.storage.localFilePath
-import app.aetherfiles.core.storage.local.LocalStorageProvider
 import app.aetherfiles.feature.viewer.PdfLockUnlockDialog
 
 @Composable
@@ -146,18 +144,19 @@ fun BrowserScreen(
     var renameDialogState by remember { mutableStateOf<Pair<PaneId, FileEntry>?>(null) }
     var compressDialogState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
     var extractDialogState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
+    var mergePdfsState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
+    var imagesToPdfState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
     val fileTools: (PaneId) -> FileTools = { paneId ->
         FileTools(
             isArchive = viewModel::isArchiveEntry,
-            isLocalPdf = viewModel::isLocalPdf,
             pdfLocked = viewModel::isPdfLocked,
             compress = { compressDialogState = paneId to it },
             extract = { extractDialogState = paneId to it },
+            mergePdfs = { mergePdfsState = paneId to it },
+            createPdf = { imagesToPdfState = paneId to it },
             lockOrUnlock = { viewModel.startPdfLockOrUnlock(paneId, it) },
         )
     }
-    var mergePdfsState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
-    var imagesToPdfState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
     var showFabMenu by remember { mutableStateOf(false) }
     var pendingTrash by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
 
@@ -293,6 +292,25 @@ fun BrowserScreen(
             }
         },
     ) { innerPadding ->
+        val share: (List<FileEntry>) -> Unit = { entries ->
+            val uris = entries.mapNotNull { viewModel.resolveShareableUri(it.reference) }
+            if (uris.isNotEmpty()) {
+                val shareIntent = if (uris.size == 1) {
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = entries.first().mimeType ?: "*/*"
+                        putExtra(Intent.EXTRA_STREAM, uris.first())
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                } else {
+                    Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                        type = "*/*"
+                        putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+                runCatching { context.startActivity(Intent.createChooser(shareIntent, "Share via")) }
+            }
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -317,35 +335,14 @@ fun BrowserScreen(
                     onFavorite = {
                         activePane.selectedEntries.singleOrNull()?.let(viewModel::toggleFavorite)
                     },
-                    onShare = {
-                        val uris = activePane.selectedEntries.mapNotNull {
-                            viewModel.resolveShareableUri(it.reference)
-                        }
-                        if (uris.isNotEmpty()) {
-                            val shareIntent = if (uris.size == 1) {
-                                Intent(Intent.ACTION_SEND).apply {
-                                    type = activePane.selectedEntries.first().mimeType ?: "*/*"
-                                    putExtra(Intent.EXTRA_STREAM, uris.first())
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                            } else {
-                                Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                                    type = "*/*"
-                                    putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                            }
-                            runCatching { context.startActivity(Intent.createChooser(shareIntent, "Share via")) }
-                        }
-                    },
+                    isFavorite = activePane.selectedEntries.singleOrNull()?.reference?.stableKey in state.favoriteKeys,
+                    onShare = { share(activePane.selectedEntries) },
                     onDelete = { pendingTrash = state.activePane to activePane.selectedEntries },
                     onSend = {
                         onSend(activePane.selectedEntries)
                         viewModel.clearSelection(state.activePane)
                     },
                     tools = fileTools(state.activePane),
-                    onMergePdfs = { mergePdfsState = state.activePane to activePane.selectedEntries },
-                    onImagesToPdf = { imagesToPdfState = state.activePane to activePane.selectedEntries },
                 )
             } else if (isSearchActive) {
                 BrowserSearchBar(
@@ -471,6 +468,7 @@ fun BrowserScreen(
                         properties = viewModel::inspectProperties,
                         toggleFavorite = viewModel::toggleFavorite,
                         send = { onSend(listOf(it)) },
+                        share = { share(listOf(it)) },
                         tools = fileTools(paneId),
                     ),
                     onRetry = viewModel::refreshAll,
@@ -561,10 +559,11 @@ fun BrowserScreen(
     }
 
     compressDialogState?.let { (paneId, entries) ->
-        val defaultName = if (entries.size == 1) entries.first().name.substringBeforeLast('.') else "Archive"
-        CompressZipDialog(
-            defaultName = defaultName.ifBlank { "Archive" },
-            itemCount = entries.size,
+        ToolOutputDialog(
+            title = "Compress ${FileFormatters.count(entries.size, "item")}",
+            defaultName = suggestedOutputName(entries, "Archive"),
+            extension = "zip",
+            confirmLabel = "Compress",
             onDismiss = { compressDialogState = null },
             onConfirm = { name, password ->
                 compressDialogState = null
@@ -594,29 +593,29 @@ fun BrowserScreen(
     }
 
     mergePdfsState?.let { (paneId, entries) ->
-        OutputFileNameDialog(
+        ToolOutputDialog(
             title = "Merge ${entries.size} PDFs",
-            label = "Output PDF name",
-            defaultName = "Merged",
+            defaultName = suggestedOutputName(entries, "Merged"),
+            extension = "pdf",
             confirmLabel = "Merge",
             onDismiss = { mergePdfsState = null },
-            onConfirm = { name ->
+            onConfirm = { name, password ->
                 mergePdfsState = null
-                viewModel.mergePdfs(paneId, entries, name)
+                viewModel.mergePdfs(paneId, entries, name, password)
             },
         )
     }
 
     imagesToPdfState?.let { (paneId, entries) ->
-        OutputFileNameDialog(
+        ToolOutputDialog(
             title = "Create PDF from ${FileFormatters.count(entries.size, "image")}",
-            label = "PDF name",
-            defaultName = "Images",
+            defaultName = suggestedOutputName(entries, "Images"),
+            extension = "pdf",
             confirmLabel = "Create PDF",
             onDismiss = { imagesToPdfState = null },
-            onConfirm = { name ->
+            onConfirm = { name, password ->
                 imagesToPdfState = null
-                viewModel.createPdfFromImages(paneId, entries, name)
+                viewModel.createPdfFromImages(paneId, entries, name, password)
             },
         )
     }
@@ -736,12 +735,11 @@ private fun SelectionActionBar(
     onRename: () -> Unit,
     onProperties: () -> Unit,
     onFavorite: () -> Unit,
+    isFavorite: Boolean,
     onShare: () -> Unit,
     onDelete: () -> Unit,
     onSend: () -> Unit,
     tools: FileTools,
-    onMergePdfs: () -> Unit,
-    onImagesToPdf: () -> Unit,
 ) {
     val palette = AetherTheme.palette
     var showOverflow by remember { mutableStateOf(false) }
@@ -793,24 +791,6 @@ private fun SelectionActionBar(
                         },
                     )
                 }
-                if (selected.size == 1) {
-                    DropdownMenuItem(
-                        text = { Text("Properties") },
-                        leadingIcon = { Icon(Icons.Outlined.Info, null) },
-                        onClick = {
-                            showOverflow = false
-                            onProperties()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Toggle Favorite") },
-                        leadingIcon = { Icon(Icons.Outlined.StarOutline, null) },
-                        onClick = {
-                            showOverflow = false
-                            onFavorite()
-                        },
-                    )
-                }
                 if (selected.none { it.isDirectory }) {
                     DropdownMenuItem(
                         text = { Text("Share") },
@@ -822,32 +802,23 @@ private fun SelectionActionBar(
                     )
                 }
                 FileToolItems(selected, tools, close = { showOverflow = false })
-                val allLocal = selected.isNotEmpty() && selected.all {
-                    it.reference.providerId == LocalStorageProvider.PROVIDER_ID
-                }
-                if (allLocal) {
-                    val allPdfs = selected.all { !it.isDirectory && it.extension.equals("pdf", ignoreCase = true) }
-                    val allImages = selected.all { !it.isDirectory && it.category == FileCategory.IMAGES }
-                    if (allPdfs && selected.size >= 2) {
-                        DropdownMenuItem(
-                            text = { Text("Merge PDFs") },
-                            leadingIcon = { Icon(Icons.Outlined.PictureAsPdf, null) },
-                            onClick = {
-                                showOverflow = false
-                                onMergePdfs()
-                            },
-                        )
-                    }
-                    if (allImages) {
-                        DropdownMenuItem(
-                            text = { Text("Create PDF") },
-                            leadingIcon = { Icon(Icons.Outlined.PictureAsPdf, null) },
-                            onClick = {
-                                showOverflow = false
-                                onImagesToPdf()
-                            },
-                        )
-                    }
+                if (selected.size == 1) {
+                    DropdownMenuItem(
+                        text = { Text(if (isFavorite) "Remove Favorite" else "Add to Favorites") },
+                        leadingIcon = { Icon(if (isFavorite) Icons.Outlined.Star else Icons.Outlined.StarOutline, null) },
+                        onClick = {
+                            showOverflow = false
+                            onFavorite()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Properties") },
+                        leadingIcon = { Icon(Icons.Outlined.Info, null) },
+                        onClick = {
+                            showOverflow = false
+                            onProperties()
+                        },
+                    )
                 }
             }
         }
@@ -1065,55 +1036,49 @@ private class EntryActions(
     val properties: (FileEntry) -> Unit,
     val toggleFavorite: (FileEntry) -> Unit,
     val send: (FileEntry) -> Unit,
+    val share: (FileEntry) -> Unit,
     val tools: FileTools,
 )
 
-/** Zip, unzip, lock and unlock, shared by an item's menu and the selection bar. */
+/** Zip, unzip, merge, convert, lock and unlock, shared by an item's menu and the selection bar. */
 private class FileTools(
     val isArchive: (FileEntry) -> Boolean,
-    val isLocalPdf: (FileEntry) -> Boolean,
     val pdfLocked: suspend (FileEntry) -> Boolean?,
     val compress: (List<FileEntry>) -> Unit,
     val extract: (List<FileEntry>) -> Unit,
+    val mergePdfs: (List<FileEntry>) -> Unit,
+    val createPdf: (List<FileEntry>) -> Unit,
     val lockOrUnlock: (FileEntry) -> Unit,
 )
 
-/**
- * Only what fits [entries]: Extract when every one is an archive, otherwise Compress; and for a
- * single PDF, Lock or Unlock depending on whether it already has a password.
- */
+/** The tools [fileToolsFor] allows for [entries]; PDFs are checked for a password first. */
 @Composable
 private fun FileToolItems(entries: List<FileEntry>, tools: FileTools, close: () -> Unit) {
-    if (entries.isEmpty() || entries.any { it.reference.providerId != LocalStorageProvider.PROVIDER_ID }) return
-    val pdf = entries.singleOrNull()?.takeIf(tools.isLocalPdf)
-    val locked by produceState<Boolean?>(initialValue = null, pdf) { value = pdf?.let { tools.pdfLocked(it) } }
-    if (entries.all(tools.isArchive)) {
-        DropdownMenuItem(
-            text = { Text("Extract") },
-            leadingIcon = { Icon(Icons.Outlined.Unarchive, null) },
-            onClick = {
-                close()
-                tools.extract(entries)
-            },
-        )
-    } else {
-        DropdownMenuItem(
-            text = { Text("Compress to ZIP") },
-            leadingIcon = { Icon(Icons.Outlined.FolderZip, null) },
-            onClick = {
-                close()
-                tools.compress(entries)
-            },
-        )
+    val pdfs = if (entries.isNotEmpty() && entries.all { it.isPdf }) entries else emptyList()
+    val pdfLocked by produceState(initialValue = emptyMap<String, Boolean>(), pdfs) {
+        value = buildMap { pdfs.forEach { pdf -> tools.pdfLocked(pdf)?.let { put(pdf.reference.stableKey, it) } } }
     }
-    val isLocked = locked
-    if (pdf != null && isLocked != null) {
+    fileToolsFor(entries, tools.isArchive, pdfLocked).forEach { tool ->
+        val (label, icon) = when (tool) {
+            FileTool.EXTRACT -> "Extract" to Icons.Outlined.Unarchive
+            FileTool.COMPRESS -> "Compress to ZIP" to Icons.Outlined.FolderZip
+            FileTool.MERGE_PDFS -> "Merge PDFs" to Icons.Outlined.PictureAsPdf
+            FileTool.CREATE_PDF -> "Create PDF" to Icons.Outlined.PictureAsPdf
+            FileTool.LOCK_PDF -> "Lock PDF" to Icons.Outlined.Lock
+            FileTool.UNLOCK_PDF -> "Unlock PDF" to Icons.Outlined.LockOpen
+        }
         DropdownMenuItem(
-            text = { Text(if (isLocked) "Unlock PDF" else "Lock PDF") },
-            leadingIcon = { Icon(if (isLocked) Icons.Outlined.LockOpen else Icons.Outlined.Lock, null) },
+            text = { Text(label) },
+            leadingIcon = { Icon(icon, null) },
             onClick = {
                 close()
-                tools.lockOrUnlock(pdf)
+                when (tool) {
+                    FileTool.EXTRACT -> tools.extract(entries)
+                    FileTool.COMPRESS -> tools.compress(entries)
+                    FileTool.MERGE_PDFS -> tools.mergePdfs(entries)
+                    FileTool.CREATE_PDF -> tools.createPdf(entries)
+                    FileTool.LOCK_PDF, FileTool.UNLOCK_PDF -> tools.lockOrUnlock(entries.single())
+                }
             },
         )
     }
@@ -1204,6 +1169,13 @@ private fun FileListRow(
                             text = { Text("Rename") },
                             leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, null) },
                             onClick = menuAction(actions.rename),
+                        )
+                    }
+                    if (!entry.isDirectory) {
+                        DropdownMenuItem(
+                            text = { Text("Share") },
+                            leadingIcon = { Icon(Icons.Outlined.Share, null) },
+                            onClick = menuAction(actions.share),
                         )
                     }
                     FileToolItems(listOf(entry), actions.tools, close = { menuExpanded = false })

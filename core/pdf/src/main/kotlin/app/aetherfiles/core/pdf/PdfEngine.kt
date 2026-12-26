@@ -110,7 +110,7 @@ class PdfEngine @Inject constructor(
                 pageCount = 0,
             )
         } catch (e: Exception) {
-            throw PdfException("Couldn't read PDF: ${e.message ?: "corrupted file"}", e)
+            throw PdfException("Couldn't read ${file.name}. The file may be damaged.", e)
         }
     }
 
@@ -132,16 +132,13 @@ class PdfEngine @Inject constructor(
         if (password.isEmpty()) throw PdfException("Password cannot be empty.")
         val target = if (inPlace) source else siblingCopyFile(source, "locked")
         try {
-            PDDocument.load(source, "", tempMem()).use { doc ->
-                if (doc.isEncrypted) throw PdfException.AlreadyLocked()
-                currentCoroutineContext().ensureActive()
-                val permissions = AccessPermission()
-                val policy = StandardProtectionPolicy(password, password, permissions).apply {
-                    encryptionKeyLength = 256
-                    isPreferAES = true
+            saveAtomically(target) { part ->
+                PDDocument.load(source, "", tempMem()).use { doc ->
+                    if (doc.isEncrypted) throw PdfException.AlreadyLocked()
+                    currentCoroutineContext().ensureActive()
+                    doc.protect(protection(password))
+                    doc.save(part)
                 }
-                doc.protect(policy)
-                saveAtomically(doc, target)
             }
         } catch (e: PdfException) {
             throw e
@@ -164,11 +161,13 @@ class PdfEngine @Inject constructor(
         ensureInit()
         val target = if (inPlace) source else siblingCopyFile(source, "unlocked")
         try {
-            PDDocument.load(source, password, tempMem()).use { doc ->
-                if (!doc.isEncrypted) throw PdfException.NotLocked()
-                currentCoroutineContext().ensureActive()
-                doc.isAllSecurityToBeRemoved = true
-                saveAtomically(doc, target)
+            saveAtomically(target) { part ->
+                PDDocument.load(source, password, tempMem()).use { doc ->
+                    if (!doc.isEncrypted) throw PdfException.NotLocked()
+                    currentCoroutineContext().ensureActive()
+                    doc.isAllSecurityToBeRemoved = true
+                    doc.save(part)
+                }
             }
         } catch (e: PdfException) {
             throw e
@@ -183,9 +182,11 @@ class PdfEngine @Inject constructor(
     suspend fun decryptToTempFile(source: File, password: String, target: File): File = withContext(Dispatchers.IO) {
         ensureInit()
         try {
-            PDDocument.load(source, password, tempMem()).use { doc ->
-                doc.isAllSecurityToBeRemoved = true
-                saveAtomically(doc, target)
+            saveAtomically(target) { part ->
+                PDDocument.load(source, password, tempMem()).use { doc ->
+                    doc.isAllSecurityToBeRemoved = true
+                    doc.save(part)
+                }
             }
         } catch (_: InvalidPasswordException) {
             throw PdfException.WrongPassword()
@@ -232,20 +233,31 @@ class PdfEngine @Inject constructor(
     private fun passwordDigest(password: String): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(password.toByteArray(Charsets.UTF_8))
 
-    suspend fun mergePdfs(sources: List<File>, destination: File): File = withContext(Dispatchers.IO) {
+    /** Merges [sources] into [destination], encrypted with [password] when one is given. */
+    suspend fun mergePdfs(
+        sources: List<File>,
+        destination: File,
+        password: String? = null,
+    ): File = withContext(Dispatchers.IO) {
         ensureInit()
         if (sources.size < 2) throw PdfException("Select at least 2 PDF files to merge.")
         try {
-            AtomicFileWriter.write(destination) { part ->
-                val merger = PDFMergerUtility().apply {
-                    destinationFileName = part.absolutePath
+            if (password == null) {
+                saveAtomically(destination) { part -> merge(sources, part) }
+            } else {
+                val merged = File.createTempFile("merge", ".pdf", context.cacheDir)
+                try {
+                    merge(sources, merged)
+                    saveAtomically(destination) { part ->
+                        PDDocument.load(merged, "", tempMem()).use { doc ->
+                            doc.protect(protection(password))
+                            doc.save(part)
+                        }
+                    }
+                } finally {
+                    merged.delete()
                 }
-                sources.forEach { file ->
-                    currentCoroutineContext().ensureActive()
-                    merger.addSource(file)
-                }
-                merger.mergeDocuments(tempMem())
-            }.also(::forgetInspection)
+            }
         } catch (e: InvalidPasswordException) {
             throw PdfException("One of the selected PDFs is password-protected. Unlock it first.", e)
         } catch (e: PdfException) {
@@ -253,6 +265,15 @@ class PdfEngine @Inject constructor(
         } catch (e: Exception) {
             throw failure(e, "Couldn't merge PDFs")
         }
+    }
+
+    private suspend fun merge(sources: List<File>, destination: File) {
+        val merger = PDFMergerUtility().apply { destinationFileName = destination.absolutePath }
+        sources.forEach { file ->
+            currentCoroutineContext().ensureActive()
+            merger.addSource(file)
+        }
+        merger.mergeDocuments(tempMem())
     }
 
     suspend fun splitPdf(
@@ -263,14 +284,16 @@ class PdfEngine @Inject constructor(
     ): File = withContext(Dispatchers.IO) {
         ensureInit()
         try {
-            PDDocument.load(source, password, tempMem()).use { doc ->
-                val wanted = PageRangeParser.parse(pageSpec, doc.numberOfPages)
-                PDDocument(tempMem()).use { out ->
-                    wanted.forEach { oneBased ->
-                        currentCoroutineContext().ensureActive()
-                        out.importPage(doc.getPage(oneBased - 1))
+            saveAtomically(destination) { part ->
+                PDDocument.load(source, password, tempMem()).use { doc ->
+                    val wanted = PageRangeParser.parse(pageSpec, doc.numberOfPages)
+                    PDDocument(tempMem()).use { out ->
+                        wanted.forEach { oneBased ->
+                            currentCoroutineContext().ensureActive()
+                            out.importPage(doc.getPage(oneBased - 1))
+                        }
+                        out.save(part)
                     }
-                    saveAtomically(out, destination)
                 }
             }
         } catch (e: PdfException) {
@@ -292,17 +315,19 @@ class PdfEngine @Inject constructor(
         ensureInit()
         val target = if (inPlace) source else siblingCopyFile(source, "rotated")
         try {
-            PDDocument.load(source, password, tempMem()).use { doc ->
-                val total = doc.numberOfPages
-                val indices = pageIndicesOneBased ?: (1..total).toSet()
-                indices.forEach { p ->
-                    currentCoroutineContext().ensureActive()
-                    if (p in 1..total) {
-                        val page = doc.getPage(p - 1)
-                        page.rotation = ((page.rotation + degrees) % 360 + 360) % 360
+            saveAtomically(target) { part ->
+                PDDocument.load(source, password, tempMem()).use { doc ->
+                    val total = doc.numberOfPages
+                    val indices = pageIndicesOneBased ?: (1..total).toSet()
+                    indices.forEach { p ->
+                        currentCoroutineContext().ensureActive()
+                        if (p in 1..total) {
+                            val page = doc.getPage(p - 1)
+                            page.rotation = ((page.rotation + degrees) % 360 + 360) % 360
+                        }
                     }
+                    doc.save(part)
                 }
-                saveAtomically(doc, target)
             }
         } catch (e: PdfException) {
             throw e
@@ -323,17 +348,19 @@ class PdfEngine @Inject constructor(
         if (newOrderOneBased.isEmpty()) throw PdfException.InvalidPages("Keep at least one page.")
         val target = if (inPlace) source else siblingCopyFile(source, "reordered")
         try {
-            PDDocument.load(source, password, tempMem()).use { doc ->
-                val total = doc.numberOfPages
-                if (newOrderOneBased.any { it !in 1..total }) {
-                    throw PdfException.InvalidPages("Page order contains a page outside 1–$total.")
-                }
-                PDDocument(tempMem()).use { out ->
-                    newOrderOneBased.forEach { oneBased ->
-                        currentCoroutineContext().ensureActive()
-                        out.importPage(doc.getPage(oneBased - 1))
+            saveAtomically(target) { part ->
+                PDDocument.load(source, password, tempMem()).use { doc ->
+                    val total = doc.numberOfPages
+                    if (newOrderOneBased.any { it !in 1..total }) {
+                        throw PdfException.InvalidPages("Page order contains a page outside 1–$total.")
                     }
-                    saveAtomically(out, target)
+                    PDDocument(tempMem()).use { out ->
+                        newOrderOneBased.forEach { oneBased ->
+                            currentCoroutineContext().ensureActive()
+                            out.importPage(doc.getPage(oneBased - 1))
+                        }
+                        out.save(part)
+                    }
                 }
             }
         } catch (e: PdfException) {
@@ -345,7 +372,12 @@ class PdfEngine @Inject constructor(
         }
     }
 
-    suspend fun imagesToPdf(images: List<File>, destination: File): File = withContext(Dispatchers.IO) {
+    /** Writes one page per readable image to [destination], encrypted with [password] when one is given. */
+    suspend fun imagesToPdf(
+        images: List<File>,
+        destination: File,
+        password: String? = null,
+    ): File = withContext(Dispatchers.IO) {
         ensureInit()
         if (images.isEmpty()) throw PdfException("Select at least one image.")
         PDDocument(tempMem()).use { doc ->
@@ -367,7 +399,8 @@ class PdfEngine @Inject constructor(
                 }
             }
             if (added == 0) throw PdfException("None of the selected images could be read.")
-            saveAtomically(doc, destination)
+            if (password != null) doc.protect(protection(password))
+            saveAtomically(destination) { part -> doc.save(part) }
         }
     }
 
@@ -396,11 +429,21 @@ class PdfEngine @Inject constructor(
         return FileFormatters.uniqueSibling(parent, "$stem ($tag).pdf", isDirectory = false)
     }
 
-    private fun saveAtomically(doc: PDDocument, target: File): File =
-        AtomicFileWriter.write(target) { part -> doc.save(part) }.also(::forgetInspection)
+    /**
+     * Swaps the written part into [target] only after [write] returns, so callers must close every
+     * document they loaded inside [write]: replacing a file that is still open fails on shared storage.
+     */
+    private inline fun saveAtomically(target: File, write: (part: File) -> Unit): File =
+        AtomicFileWriter.write(target, write).also(::forgetInspection)
+
+    private fun protection(password: String) =
+        StandardProtectionPolicy(password, password, AccessPermission()).apply {
+            encryptionKeyLength = 256
+            isPreferAES = true
+        }
 
     private fun failure(e: Exception, action: String): Exception =
-        if (e is CancellationException) e else PdfException("$action: ${e.message ?: "error"}", e)
+        if (e is CancellationException) e else PdfException("$action. The file may be damaged.", e)
 
     private data class FileStamp(val lastModified: Long, val length: Long) {
         companion object {

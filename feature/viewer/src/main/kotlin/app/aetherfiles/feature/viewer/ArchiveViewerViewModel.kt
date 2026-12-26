@@ -107,7 +107,7 @@ class ArchiveViewerViewModel @Inject constructor(
                         isExtracting = false,
                         extractProgressText = null,
                         extractedDestination = ref,
-                        message = "Extracted ${FileFormatters.count(count, "file")} to ${destDir.name}.",
+                        message = "Extracted ${FileFormatters.count(count, "file")} from ${file.name}.",
                     )
                 }
             }.onFailure { err ->
@@ -119,7 +119,12 @@ class ArchiveViewerViewModel @Inject constructor(
                         it.copy(isExtracting = false, extractProgressText = null, needsPassword = true, passwordError = "Incorrect password.")
                     }
                     else -> _uiState.update {
-                        it.copy(isExtracting = false, extractProgressText = null, message = err.message ?: "Extraction failed.")
+                        val reason = if (err is ArchiveException.SecurityViolation) {
+                            "it isn't safe to open"
+                        } else {
+                            "it may be damaged or in an unsupported format"
+                        }
+                        it.copy(isExtracting = false, extractProgressText = null, message = "Couldn't extract ${file.name}: $reason.")
                     }
                 }
             }

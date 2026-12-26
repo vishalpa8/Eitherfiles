@@ -11,6 +11,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
@@ -19,22 +20,38 @@ import androidx.compose.ui.Modifier
  * A [TextFieldState] mirrored to a plain String, for screens that keep their text in a ViewModel or
  * a `remember`ed String: user edits are reported through [onValueChange], and outside changes to
  * [value] are written back into the field.
+ *
+ * A [value] that is only an earlier edit coming back is ignored: typing on while it was on its
+ * way would otherwise have the field jump back to it and lose the newer keys.
  */
 @Composable
 fun rememberSyncedTextFieldState(value: String, onValueChange: (String) -> Unit): TextFieldState {
     val state = rememberTextFieldState(value)
     val currentValue by rememberUpdatedState(value)
     val currentOnValueChange by rememberUpdatedState(onValueChange)
+    val reported = remember { ArrayDeque<String>() }
     LaunchedEffect(value) {
-        if (!state.text.contentEquals(value)) state.setTextAndPlaceCursorAtEnd(value)
+        val echo = reported.indexOf(value)
+        if (echo >= 0) {
+            repeat(echo + 1) { reported.removeFirst() }
+        } else if (!state.text.contentEquals(value)) {
+            reported.clear()
+            state.setTextAndPlaceCursorAtEnd(value)
+        }
     }
     LaunchedEffect(state) {
         snapshotFlow { state.text.toString() }.collect { text ->
-            if (text != currentValue) currentOnValueChange(text)
+            if (text != currentValue) {
+                reported.addLast(text)
+                if (reported.size > MAX_PENDING_ECHOES) reported.removeFirst()
+                currentOnValueChange(text)
+            }
         }
     }
     return state
 }
+
+private const val MAX_PENDING_ECHOES = 64
 
 /** Full-width single-line input with a label and an optional error line. */
 @Composable

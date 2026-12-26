@@ -120,7 +120,12 @@ fun TransfersScreen(
             )
         }
         items(batches, key = { "batch_${it.id}" }) { batch ->
-            BatchRow(batch = batch, sending = nearby.state.isSending, onCancel = { nearby.cancelBatch(batch.id) })
+            BatchRow(
+                batch = batch,
+                sending = nearby.state.isSending,
+                onCancel = { nearby.cancelBatch(batch) },
+                onSkip = { file -> nearby.skipFile(batch, file) },
+            )
         }
         items(state.pendingOperations, key = { "pending_${it.id}" }) { record ->
             ActionableTransferCard(

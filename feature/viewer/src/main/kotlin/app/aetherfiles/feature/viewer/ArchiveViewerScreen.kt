@@ -140,7 +140,7 @@ fun ArchiveViewerScreen(
                                     },
                                     modifier = Modifier.weight(1f),
                                 ) {
-                                    Text("Extract to folder")
+                                    Text("To new folder")
                                 }
                             }
                         }
@@ -222,7 +222,7 @@ fun ArchiveViewerScreen(
                         }
                     },
                 ) {
-                    Text("Unlock")
+                    Text(if (pendingExtractSubfolder != null) "Extract" else "Open")
                 }
             },
             dismissButton = { AetherCancelButton(onClick = viewModel::dismissPasswordPrompt) },

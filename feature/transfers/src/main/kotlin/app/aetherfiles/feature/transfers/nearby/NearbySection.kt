@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -63,6 +64,7 @@ import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.StorageReference
+import app.aetherfiles.core.nearby.BatchFile
 import app.aetherfiles.core.nearby.BatchState
 import app.aetherfiles.core.nearby.NearbyBatch
 import app.aetherfiles.core.nearby.NearbyPhase
@@ -85,10 +87,15 @@ internal class NearbyUi(
     val stop: () -> Unit,
     val done: () -> Unit,
     val unstage: (StagedFiles) -> Unit,
-    val cancelBatch: (Int) -> Unit,
+    val cancelBatch: (NearbyBatch) -> Unit,
+    val cancelAll: () -> Unit,
+    val skipFile: (NearbyBatch, BatchFile) -> Unit,
     val pickFiles: () -> Unit,
     val openFolder: () -> Unit,
 )
+
+/** A question asked before something that can't be undone. */
+private class Confirm(val title: String, val text: String, val action: String, val run: () -> Unit)
 
 /**
  * Runs the nearby connection for the Transfers tab: what [entry] asked for, the permission and
@@ -147,12 +154,13 @@ internal fun rememberNearbyUi(
             }
         }
     }
-    // Like Nearvolt, Send goes straight to the scanner unless a receiver is already connected.
+    // Send goes straight to the scanner unless a receiver is already connected.
     val send: () -> Unit = {
-        viewModel.prepareToSend()
-        whenReady {
-            val now = viewModel.state.value
-            if (now.isSending && now.phase == NearbyPhase.READY) scan()
+        if (viewModel.prepareToSend()) {
+            whenReady {
+                val now = viewModel.state.value
+                if (now.isSending && now.phase == NearbyPhase.READY) scan()
+            }
         }
     }
     val receive: () -> Unit = { whenReady(viewModel::startReceiving) }
@@ -179,10 +187,81 @@ internal fun rememberNearbyUi(
         onPauseOrDispose { tapReader?.let(TapToPair::stopReading) }
     }
 
+    var confirm by remember { mutableStateOf<Confirm?>(null) }
+    val who = state.peer ?: "the other device"
+    val stop: () -> Unit = {
+        val live = state.phase == NearbyPhase.CONNECTED || state.phase == NearbyPhase.RECONNECTING
+        if (live && state.unfinished.isNotEmpty()) {
+            confirm = Confirm(
+                title = "Disconnect from $who?",
+                text = if (state.isSending) {
+                    "Files that haven't finished won't be sent. What was already sent stays on $who."
+                } else {
+                    "Files that haven't finished won't be saved. What already arrived stays in Download/Aether Files."
+                },
+                action = "Disconnect",
+                run = viewModel::disconnect,
+            )
+        } else {
+            viewModel.disconnect()
+        }
+    }
+    val cancelBatch: (NearbyBatch) -> Unit = { batch ->
+        if (batch.state == BatchState.MOVING) {
+            confirm = Confirm(
+                title = "Cancel ${batch.title}?",
+                text = "Files of it that already finished stay. The rest ${if (state.isSending) "won't be sent" else "won't be saved"}.",
+                action = "Cancel it",
+                run = { viewModel.cancelBatch(batch.id) },
+            )
+        } else {
+            viewModel.cancelBatch(batch.id)
+        }
+    }
+    val cancelAll: () -> Unit = {
+        val count = state.unfinished.size
+        confirm = Confirm(
+            title = if (state.isSending) "Cancel everything left to send?" else "Cancel everything left to receive?",
+            text = "$count batches stop. Files that already finished stay, and you stay connected.",
+            action = "Cancel all",
+            run = viewModel::cancelAll,
+        )
+    }
+    val skipFile: (NearbyBatch, BatchFile) -> Unit = { batch, file ->
+        confirm = Confirm(
+            title = "Skip ${file.name}?",
+            text = "It ${if (state.isSending) "won't be sent" else "won't be saved"}. The other files carry on.",
+            action = "Skip",
+            run = { viewModel.skipFile(batch.id, file.index) },
+        )
+    }
+
+    LaunchedEffect(state.phase.isOpen) {
+        if (!state.phase.isOpen) confirm = null
+    }
+    confirm?.let { question ->
+        val palette = AetherTheme.palette
+        AetherDialog(
+            onDismissRequest = { confirm = null },
+            title = { Text(question.title, color = palette.inkPrimary) },
+            text = { Text(question.text, color = palette.inkSecondary) },
+            confirmButton = {
+                AetherButton(
+                    onClick = {
+                        confirm = null
+                        question.run()
+                    },
+                ) { Text(question.action) }
+            },
+            dismissButton = { AetherCancelButton(onClick = { confirm = null }, label = "Keep going") },
+        )
+    }
+
+    // Asked until answered: dismissing by accident would leave the sender waiting with no answer.
     state.request?.let { request ->
         val palette = AetherTheme.palette
         AetherDialog(
-            onDismissRequest = { viewModel.answer(false) },
+            onDismissRequest = {},
             title = { Text("Accept files from ${request.from}?", color = palette.inkPrimary) },
             text = {
                 Text(
@@ -230,10 +309,12 @@ internal fun rememberNearbyUi(
         send = send,
         receive = receive,
         scan = { whenReady(scan) },
-        stop = viewModel::disconnect,
+        stop = stop,
         done = viewModel::dismiss,
         unstage = viewModel::unstage,
-        cancelBatch = viewModel::cancelBatch,
+        cancelBatch = cancelBatch,
+        cancelAll = cancelAll,
+        skipFile = skipFile,
         pickFiles = onPickFiles,
         openFolder = { onOpenFolder(viewModel.receiveFolder) },
     )
@@ -262,7 +343,13 @@ internal fun LazyListScope.nearbyItems(ui: NearbyUi) {
             else -> item(key = "nearby_connecting") { ConnectingCard(state = state, onCancel = ui.stop) }
         }
         NearbyPhase.CONNECTED, NearbyPhase.RECONNECTING -> item(key = "nearby_live") {
-            LiveCard(state = state, onAddFiles = ui.pickFiles, onOpenFolder = ui.openFolder, onDisconnect = ui.stop)
+            LiveCard(
+                state = state,
+                onAddFiles = ui.pickFiles,
+                onOpenFolder = ui.openFolder,
+                onCancelAll = ui.cancelAll,
+                onDisconnect = ui.stop,
+            )
         }
         NearbyPhase.ENDED, NearbyPhase.FAILED -> item(key = "nearby_ended") {
             EndedCard(state = state, onDone = ui.done, onAgain = if (state.isSending) ui.send else ui.receive)
@@ -288,7 +375,7 @@ private fun StartCard(onSend: () -> Unit, onReceive: () -> Unit) {
     AetherCard(modifier = Modifier.fillMaxWidth()) {
         Text("Send to a nearby device", style = MaterialTheme.typography.titleMedium, color = palette.inkPrimary)
         Text(
-            text = "Phone to phone over Wi-Fi, no internet needed. Works with Aether Files and Nearvolt.",
+            text = "Phone to phone over Wi-Fi, no internet needed.",
             style = MaterialTheme.typography.bodySmall,
             color = palette.inkSecondary,
         )
@@ -323,7 +410,7 @@ private fun ReceiveCodeCard(state: NearbyState, activity: Activity?, onOpenFolde
             }
             Spacer(modifier = Modifier.height(AetherSpacing.sm))
             Text(
-                text = "Scan with Aether Files or Nearvolt on the other device",
+                text = "Scan this code on the other device",
                 style = MaterialTheme.typography.titleSmall,
                 color = palette.inkPrimary,
                 textAlign = TextAlign.Center,
@@ -446,7 +533,13 @@ private fun ConnectingCard(state: NearbyState, onCancel: () -> Unit) {
 }
 
 @Composable
-private fun LiveCard(state: NearbyState, onAddFiles: () -> Unit, onOpenFolder: () -> Unit, onDisconnect: () -> Unit) {
+private fun LiveCard(
+    state: NearbyState,
+    onAddFiles: () -> Unit,
+    onOpenFolder: () -> Unit,
+    onCancelAll: () -> Unit,
+    onDisconnect: () -> Unit,
+) {
     val palette = AetherTheme.palette
     AetherCard(modifier = Modifier.fillMaxWidth(), elevated = true) {
         Text(
@@ -471,12 +564,19 @@ private fun LiveCard(state: NearbyState, onAddFiles: () -> Unit, onOpenFolder: (
         if (progress != null && state.moving != null) {
             Spacer(modifier = Modifier.height(AetherSpacing.xs))
             AetherProgressBar(fraction = progress.fraction)
+            progress.timeLeft?.let {
+                Spacer(modifier = Modifier.height(AetherSpacing.xxs))
+                Text(it, style = MaterialTheme.typography.labelSmall, color = palette.accent)
+            }
         } else if (state.phase == NearbyPhase.RECONNECTING) {
             Spacer(modifier = Modifier.height(AetherSpacing.xs))
             AetherProgressBar(fraction = null)
         }
         Spacer(modifier = Modifier.height(AetherSpacing.sm))
-        Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
+            verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
+        ) {
             if (state.isSending) {
                 AetherButton(onClick = onAddFiles) {
                     Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -490,7 +590,15 @@ private fun LiveCard(state: NearbyState, onAddFiles: () -> Unit, onOpenFolder: (
                     Text("Open folder")
                 }
             }
-            AetherOutlinedButton(onClick = onDisconnect) { Text("Disconnect", color = palette.destructive) }
+            if (state.unfinished.size > 1) {
+                AetherOutlinedButton(onClick = onCancelAll) { Text("Cancel all", color = palette.inkSecondary) }
+            }
+            AetherOutlinedButton(onClick = onDisconnect) {
+                Text(
+                    text = if (state.phase == NearbyPhase.RECONNECTING) "Stop reconnecting" else "Disconnect",
+                    color = palette.destructive,
+                )
+            }
         }
     }
 }
@@ -535,7 +643,7 @@ private fun EndedCard(state: NearbyState, onDone: () -> Unit, onAgain: () -> Uni
 
 /** One batch of the nearby connection, among the Transfers tab's other activity. */
 @Composable
-internal fun BatchRow(batch: NearbyBatch, sending: Boolean, onCancel: () -> Unit) {
+internal fun BatchRow(batch: NearbyBatch, sending: Boolean, onCancel: () -> Unit, onSkip: (BatchFile) -> Unit) {
     val palette = AetherTheme.palette
     AetherCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = AetherSpacing.sm, vertical = AetherSpacing.xs)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -548,7 +656,11 @@ internal fun BatchRow(batch: NearbyBatch, sending: Boolean, onCancel: () -> Unit
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = batch.error ?: "${FileFormatters.count(batch.files, "file")} · ${FileFormatters.formatBytes(batch.bytes)}",
+                    text = batch.error ?: listOfNotNull(
+                        FileFormatters.count(batch.files, "file"),
+                        FileFormatters.formatBytes(batch.bytes),
+                        batch.skippedFiles.takeIf { it > 0 }?.let { "$it skipped" },
+                    ).joinToString(" · "),
                     style = MaterialTheme.typography.labelSmall,
                     color = if (batch.error != null) palette.destructive else palette.inkSecondary,
                     maxLines = 2,
@@ -570,6 +682,35 @@ internal fun BatchRow(batch: NearbyBatch, sending: Boolean, onCancel: () -> Unit
                 BatchState.CANCELLED -> AetherStatusChip("Cancelled", palette.inkSecondary, palette.surfaceSecondary)
             }
         }
+        if (batch.state == BatchState.MOVING) {
+            batch.movingRows.forEach { file -> MovingFileRow(file = file, onSkip = { onSkip(file) }) }
+        }
+    }
+}
+
+/** A file of the moving batch on its way, which can be left out without stopping the rest. */
+@Composable
+private fun MovingFileRow(file: BatchFile, onSkip: () -> Unit) {
+    val palette = AetherTheme.palette
+    Row(modifier = Modifier.padding(top = AetherSpacing.xxs), verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = file.name,
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.inkPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(modifier = Modifier.height(AetherSpacing.xxs))
+            AetherProgressBar(fraction = file.fraction)
+            Text(
+                text = "${FileFormatters.formatBytes(file.doneBytes)} of ${FileFormatters.formatBytes(file.size)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.inkSecondary,
+            )
+        }
+        Spacer(modifier = Modifier.width(AetherSpacing.xs))
+        AetherTextButton(onClick = onSkip) { Text("Skip", color = palette.accent) }
     }
 }
 

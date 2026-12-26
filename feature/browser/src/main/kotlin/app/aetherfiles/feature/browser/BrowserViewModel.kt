@@ -7,6 +7,7 @@ import app.aetherfiles.core.archive.ArchiveEngine
 import app.aetherfiles.core.archive.ArchiveException
 import app.aetherfiles.core.database.preferences.AppPreferencesRepository
 import app.aetherfiles.core.pdf.PdfEngine
+import app.aetherfiles.core.pdf.PdfException
 import app.aetherfiles.core.model.BreadcrumbSegment
 import app.aetherfiles.core.model.ClipboardMode
 import app.aetherfiles.core.model.ConflictDecision
@@ -31,6 +32,7 @@ import app.aetherfiles.core.indexing.FileIndexer
 import app.aetherfiles.core.indexing.IndexedSearch
 import app.aetherfiles.core.operations.LocalSearchEngine
 import app.aetherfiles.core.storage.StorageRegistry
+import app.aetherfiles.core.storage.hasFilePath
 import app.aetherfiles.core.storage.local.LocalStorageProvider
 import app.aetherfiles.core.storage.permissions.PermissionCoordinator
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -533,7 +535,7 @@ class BrowserViewModel @Inject constructor(
         viewModelScope.launch {
             val result = operationEngine.execute(FileOperation.CreateFolder(parent, name))
             showMessage(
-                if (result.status == OperationStatus.COMPLETED) "Created folder \"$name\"."
+                if (result.status == OperationStatus.COMPLETED) "Created folder $name."
                 else result.message ?: "Failed to create folder.",
             )
             openDirectory(paneId, parent, preserveFilter = true)
@@ -545,7 +547,7 @@ class BrowserViewModel @Inject constructor(
         viewModelScope.launch {
             val result = operationEngine.execute(FileOperation.CreateFile(parent, name))
             showMessage(
-                if (result.status == OperationStatus.COMPLETED) "Created file \"$name\"."
+                if (result.status == OperationStatus.COMPLETED) "Created $name."
                 else result.message ?: "Failed to create file.",
             )
             openDirectory(paneId, parent, preserveFilter = true)
@@ -557,7 +559,7 @@ class BrowserViewModel @Inject constructor(
         viewModelScope.launch {
             val result = operationEngine.execute(FileOperation.Rename(entry, newName))
             showMessage(
-                if (result.status == OperationStatus.COMPLETED) "Renamed to \"$newName\"."
+                if (result.status == OperationStatus.COMPLETED) "Renamed to $newName."
                 else result.message ?: "Rename failed.",
             )
             clearSelection(paneId)
@@ -678,21 +680,35 @@ class BrowserViewModel @Inject constructor(
     }
 
     fun isArchiveEntry(entry: FileEntry): Boolean =
-        !entry.isDirectory &&
-            entry.reference.providerId == LocalStorageProvider.PROVIDER_ID &&
-            archiveEngine.isArchive(entry.name)
+        !entry.isDirectory && entry.reference.hasFilePath && archiveEngine.isArchive(entry.name)
+
+    /** Where each item is on this device, for tools that read files directly; null if any has no path. */
+    private suspend fun filesOf(entries: List<FileEntry>): List<File>? =
+        entries.map { File(storageRegistry.localPathOf(it.reference) ?: return null) }
+
+    /** New files go in the open folder, or, in a media category, beside the first item they came from. */
+    private fun outputFolder(paneId: PaneId, sources: List<File>): File? {
+        val dir = _uiState.value.pane(paneId).currentDirectory
+        return if (dir?.providerId == LocalStorageProvider.PROVIDER_ID) File(dir.id) else sources.firstOrNull()?.parentFile
+    }
+
+    /** Shows a tool's new or changed file: in the open listing, and wherever its folder is shown. */
+    private fun showToolResult(paneId: PaneId, folder: File?) {
+        folder?.let { fileChangeNotifier.notifyChanged(listOf(StorageReference(LocalStorageProvider.PROVIDER_ID, it.path))) }
+        _uiState.value.pane(paneId).currentDirectory?.let { openDirectory(paneId, it, preserveFilter = true) }
+    }
 
     fun startPdfLockOrUnlock(paneId: PaneId, entry: FileEntry) {
-        if (entry.reference.providerId != LocalStorageProvider.PROVIDER_ID) return
         viewModelScope.launch {
+            val file = filesOf(listOf(entry))?.single() ?: return@launch
             runCatching {
-                pdfEngine.inspect(File(entry.reference.id))
+                pdfEngine.inspect(file)
             }.onSuccess { info ->
                 _uiState.update {
                     it.copy(pendingPdfLock = PdfLockPrompt(paneId, entry, isLocked = info.isEncrypted))
                 }
             }.onFailure { err ->
-                showMessage(err.message ?: "Unable to read PDF.")
+                showMessage(err.friendly("Couldn't read ${entry.name}. The file may be damaged."))
             }
         }
     }
@@ -705,47 +721,47 @@ class BrowserViewModel @Inject constructor(
         val prompt = _uiState.value.pendingPdfLock ?: return
         _uiState.update { it.copy(pendingPdfLock = null, toolBusyMessage = if (prompt.isLocked) "Unlocking PDF…" else "Locking PDF…") }
         clearSelection(prompt.paneId)
-        val dir = _uiState.value.pane(prompt.paneId).currentDirectory
         viewModelScope.launch {
-            val file = File(prompt.entry.reference.id)
+            val file = filesOf(listOf(prompt.entry))?.single() ?: return@launch
             runCatching {
                 if (prompt.isLocked) pdfEngine.unlockPdf(file, password, inPlace)
                 else pdfEngine.lockPdf(file, password, inPlace)
             }.onSuccess { out ->
                 _uiState.update { it.copy(toolBusyMessage = null) }
                 val msg = when {
-                    prompt.isLocked && inPlace -> "Unlocked \"${out.name}\"."
-                    prompt.isLocked -> "Saved unlocked copy \"${out.name}\"."
-                    inPlace -> "Locked \"${out.name}\"."
-                    else -> "Saved locked copy \"${out.name}\"."
+                    prompt.isLocked && inPlace -> "Unlocked ${out.name}."
+                    prompt.isLocked -> "Saved an unlocked copy as ${out.name}."
+                    inPlace -> "Locked ${out.name} with a password."
+                    else -> "Saved a locked copy as ${out.name}."
                 }
                 showMessage(msg)
-                if (dir != null) openDirectory(prompt.paneId, dir, preserveFilter = true)
+                showToolResult(prompt.paneId, out.parentFile)
             }.onFailure { err ->
                 _uiState.update { it.copy(toolBusyMessage = null) }
-                showMessage(err.message ?: "PDF action failed.")
+                val action = if (prompt.isLocked) "unlock" else "lock"
+                showMessage(err.friendly("Couldn't $action ${prompt.entry.name}. The file may be damaged."))
             }
         }
     }
 
     fun compressSelection(paneId: PaneId, entries: List<FileEntry>, archiveName: String, password: String?) {
-        val dir = _uiState.value.pane(paneId).currentDirectory ?: return
-        if (dir.providerId != LocalStorageProvider.PROVIDER_ID || entries.isEmpty()) return
-        val cleanName = archiveName.trim().let { if (it.endsWith(".zip", ignoreCase = true)) it else "$it.zip" }
+        if (entries.isEmpty()) return
+        val cleanName = withExtension(archiveName, "zip")
         clearSelection(paneId)
         viewModelScope.launch {
+            val sources = filesOf(entries) ?: return@launch
+            val folder = outputFolder(paneId, sources) ?: return@launch
             _uiState.update { it.copy(toolBusyMessage = "Compressing to $cleanName…") }
-            val destZip = FileFormatters.uniqueSibling(File(dir.id), cleanName, isDirectory = false)
-            val sources = entries.map { File(it.reference.id) }
             runCatching {
-                archiveEngine.compressToZip(sources, destZip, password?.takeIf { it.isNotEmpty() })
+                val destZip = FileFormatters.uniqueSibling(folder, cleanName, isDirectory = false)
+                archiveEngine.compressToZip(sources, destZip, password)
             }.onSuccess { out ->
                 _uiState.update { it.copy(toolBusyMessage = null) }
-                showMessage("Created \"${out.name}\".")
-                openDirectory(paneId, dir, preserveFilter = true)
+                showMessage("Compressed ${FileFormatters.count(entries.size, "item")} into ${out.name}.${passwordNote(password)}")
+                showToolResult(paneId, folder)
             }.onFailure { err ->
                 _uiState.update { it.copy(toolBusyMessage = null) }
-                showMessage(err.message ?: "Couldn't create ZIP archive.")
+                showMessage(err.friendly("Couldn't create $cleanName. Check that there's enough free space."))
             }
         }
     }
@@ -755,19 +771,20 @@ class BrowserViewModel @Inject constructor(
      * the run on a password prompt that holds the rest, so answering or skipping it carries on.
      */
     fun extractArchives(paneId: PaneId, entries: List<FileEntry>, toSubfolder: Boolean, firstPassword: String? = null) {
-        val dir = _uiState.value.pane(paneId).currentDirectory ?: return
         val archives = entries.filter(::isArchiveEntry)
         _uiState.update { it.copy(pendingExtractPassword = null) }
         if (archives.isEmpty()) return
         clearSelection(paneId)
         viewModelScope.launch {
+            val archiveFiles = filesOf(archives) ?: return@launch
             var extracted = 0
             var files = 0
-            var failure: String? = null
+            val failures = mutableListOf<String>()
+            var unsafe = false
             for ((index, entry) in archives.withIndex()) {
                 _uiState.update { it.copy(toolBusyMessage = "Extracting ${entry.name}…") }
-                val archive = File(entry.reference.id)
-                val parent = archive.parentFile ?: File(dir.id)
+                val archive = archiveFiles[index]
+                val parent = archive.parentFile ?: continue
                 val result = runCatching {
                     val dest = if (toSubfolder) {
                         FileFormatters.uniqueSibling(parent, archiveEngine.defaultExtractFolderName(archive.name), isDirectory = true)
@@ -790,27 +807,32 @@ class BrowserViewModel @Inject constructor(
                             ),
                         )
                     }
-                    if (extracted > 0) openDirectory(paneId, dir, preserveFilter = true)
+                    if (extracted > 0) showToolResult(paneId, archiveFiles.first().parentFile)
                     return@launch
                 }
                 if (error == null) {
                     extracted++
                     files += result.getOrThrow()
                 } else {
-                    failure = error.message ?: "Couldn't extract ${entry.name}."
+                    failures += entry.name
+                    if (error is ArchiveException.SecurityViolation) unsafe = true
                 }
             }
             _uiState.update { it.copy(toolBusyMessage = null) }
-            val failed = failure
+            val reason = if (unsafe) "it isn't safe to open" else "it may be damaged or in an unsupported format"
             showMessage(
                 when {
-                    failed != null && extracted == 0 -> failed
-                    failed != null -> "Extracted ${FileFormatters.count(extracted, "archive")}. $failed"
-                    archives.size == 1 -> "Extracted ${FileFormatters.count(files, "file")}."
-                    else -> "Extracted ${FileFormatters.count(extracted, "archive")} (${FileFormatters.count(files, "file")})."
+                    failures.isEmpty() && archives.size == 1 ->
+                        "Extracted ${FileFormatters.count(files, "file")} from ${archives.single().name}."
+                    failures.isEmpty() ->
+                        "Extracted ${FileFormatters.count(files, "file")} from ${FileFormatters.count(extracted, "archive")}."
+                    extracted == 0 && failures.size == 1 -> "Couldn't extract ${failures.single()}: $reason."
+                    extracted == 0 -> "Couldn't extract ${FileFormatters.count(failures.size, "archive")}: $reason."
+                    else -> "Extracted $extracted of ${extracted + failures.size} archives. " +
+                        "${FileFormatters.selectionTitle(failures)} couldn't be extracted."
                 },
             )
-            openDirectory(paneId, dir, preserveFilter = true)
+            showToolResult(paneId, archiveFiles.first().parentFile)
         }
     }
 
@@ -826,61 +848,66 @@ class BrowserViewModel @Inject constructor(
         extractArchives(prompt.paneId, listOf(prompt.entry) + prompt.remaining, prompt.toSubfolder, firstPassword = password)
     }
 
-    fun isLocalPdf(entry: FileEntry): Boolean =
-        !entry.isDirectory &&
-            entry.reference.providerId == LocalStorageProvider.PROVIDER_ID &&
-            entry.extension.equals("pdf", ignoreCase = true)
+    /** Whether a PDF on this device is password-locked, or null when it can't be read. */
+    suspend fun isPdfLocked(entry: FileEntry): Boolean? {
+        if (!entry.isPdf) return null
+        val file = filesOf(listOf(entry))?.single() ?: return null
+        return runCatching { pdfEngine.inspect(file).isEncrypted }.getOrNull()
+    }
 
-    /** Whether a local PDF is password-locked, or null when it can't be read. Cached per file version. */
-    suspend fun isPdfLocked(entry: FileEntry): Boolean? =
-        if (!isLocalPdf(entry)) null else runCatching { pdfEngine.inspect(File(entry.reference.id)).isEncrypted }.getOrNull()
+    fun mergePdfs(paneId: PaneId, entries: List<FileEntry>, outputName: String, password: String?) {
+        if (entries.size < 2) return
+        createPdf(paneId, entries, outputName, password, "Merging ${entries.size} PDFs…", pdfEngine::mergePdfs) { out ->
+            "Merged ${entries.size} PDFs into ${out.name}."
+        }
+    }
 
-    fun mergePdfs(paneId: PaneId, entries: List<FileEntry>, outputName: String) {
-        val dir = _uiState.value.pane(paneId).currentDirectory ?: return
-        if (dir.providerId != LocalStorageProvider.PROVIDER_ID || entries.size < 2) return
-        val cleanName = outputName.trim().let { if (it.endsWith(".pdf", ignoreCase = true)) it else "$it.pdf" }
+    fun createPdfFromImages(paneId: PaneId, entries: List<FileEntry>, outputName: String, password: String?) {
+        if (entries.isEmpty()) return
+        val images = FileFormatters.count(entries.size, "image")
+        createPdf(paneId, entries, outputName, password, "Creating a PDF from $images…", pdfEngine::imagesToPdf) { out ->
+            "Created ${out.name} from $images."
+        }
+    }
+
+    /** Merge and Create PDF alike: a new PDF beside the sources, locked when a password was given. */
+    private fun createPdf(
+        paneId: PaneId,
+        entries: List<FileEntry>,
+        outputName: String,
+        password: String?,
+        busy: String,
+        build: suspend (List<File>, File, String?) -> File,
+        done: (File) -> String,
+    ) {
+        val cleanName = withExtension(outputName, "pdf")
         clearSelection(paneId)
         viewModelScope.launch {
-            _uiState.update { it.copy(toolBusyMessage = "Merging ${entries.size} PDFs…") }
-            val dest = FileFormatters.uniqueSibling(File(dir.id), cleanName, isDirectory = false)
+            val sources = filesOf(entries) ?: return@launch
+            val folder = outputFolder(paneId, sources) ?: return@launch
+            _uiState.update { it.copy(toolBusyMessage = busy) }
             runCatching {
-                pdfEngine.mergePdfs(entries.map { File(it.reference.id) }, dest)
+                build(sources, FileFormatters.uniqueSibling(folder, cleanName, isDirectory = false), password)
             }.onSuccess { out ->
                 _uiState.update { it.copy(toolBusyMessage = null) }
-                showMessage("Created \"${out.name}\".")
-                openDirectory(paneId, dir, preserveFilter = true)
+                showMessage(done(out) + passwordNote(password))
+                showToolResult(paneId, folder)
             }.onFailure { err ->
                 _uiState.update { it.copy(toolBusyMessage = null) }
-                showMessage(err.message ?: "Couldn't merge PDFs.")
+                showMessage(err.friendly("Couldn't create $cleanName. One of the files may be damaged, or there isn't enough free space."))
             }
         }
     }
 
-    fun createPdfFromImages(paneId: PaneId, entries: List<FileEntry>, outputName: String) {
-        val dir = _uiState.value.pane(paneId).currentDirectory ?: return
-        if (dir.providerId != LocalStorageProvider.PROVIDER_ID || entries.isEmpty()) return
-        val cleanName = outputName.trim().let { if (it.endsWith(".pdf", ignoreCase = true)) it else "$it.pdf" }
-        clearSelection(paneId)
-        viewModelScope.launch {
-            _uiState.update { it.copy(toolBusyMessage = "Creating PDF from ${FileFormatters.count(entries.size, "image")}…") }
-            val dest = FileFormatters.uniqueSibling(File(dir.id), cleanName, isDirectory = false)
-            runCatching {
-                pdfEngine.imagesToPdf(entries.map { File(it.reference.id) }, dest)
-            }.onSuccess { out ->
-                _uiState.update { it.copy(toolBusyMessage = null) }
-                showMessage("Created \"${out.name}\".")
-                openDirectory(paneId, dir, preserveFilter = true)
-            }.onFailure { err ->
-                _uiState.update { it.copy(toolBusyMessage = null) }
-                showMessage(err.message ?: "Couldn't create PDF.")
-            }
-        }
-    }
+    private fun withExtension(name: String, extension: String): String =
+        name.trim().let { if (it.endsWith(".$extension", ignoreCase = true)) it else "$it.$extension" }
+
+    private fun passwordNote(password: String?): String = if (password != null) " It needs your password to open." else ""
 
     fun toggleFavorite(entry: FileEntry) {
         viewModelScope.launch {
             val added = storageRegistry.toggleFavorite(entry)
-            showMessage(if (added) "Added \"${entry.name}\" to Favorites." else "Removed from Favorites.")
+            showMessage(if (added) "Added ${entry.name} to Favorites." else "Removed ${entry.name} from Favorites.")
         }
     }
 
@@ -954,6 +981,10 @@ class BrowserViewModel @Inject constructor(
             updatePane(paneId) { it.copy(visibleEntries = visible) }
         }
     }
+
+    /** The PDF and archive engines word their own failures for people; anything else gets [fallback]. */
+    private fun Throwable.friendly(fallback: String): String =
+        if (this is PdfException || this is ArchiveException) message ?: fallback else fallback
 
     private fun showMessage(message: String) {
         _uiState.update { it.copy(snackbarMessage = message) }

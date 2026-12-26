@@ -26,6 +26,23 @@ enum class NearbyPhase {
 
 enum class BatchState { QUEUED, MOVING, DONE, FAILED, CANCELLED }
 
+enum class FileState { QUEUED, MOVING, DONE, SKIPPED }
+
+/** A file of a batch as the engine lists it: its path inside the batch and its size. */
+data class ListedFile(val path: String, val size: Long)
+
+/** One file of a batch, by its place in the batch. */
+data class BatchFile(
+    val index: Int,
+    val path: String,
+    val size: Long,
+    val doneBytes: Long = 0,
+    val state: FileState = FileState.QUEUED,
+) {
+    val name: String get() = path.substringAfterLast('/')
+    val fraction: Float get() = if (size <= 0) 0f else (doneBytes.toDouble() / size).toFloat().coerceIn(0f, 1f)
+}
+
 data class NearbyBatch(
     val id: Int,
     val title: String,
@@ -33,7 +50,12 @@ data class NearbyBatch(
     val bytes: Long,
     val state: BatchState = BatchState.QUEUED,
     val error: String? = null,
-)
+    /** The batch's files, as many as the engine lists; huge batches only list their first ones. */
+    val rows: List<BatchFile> = emptyList(),
+    val skippedFiles: Int = 0,
+) {
+    val movingRows: List<BatchFile> get() = rows.filter { it.state == FileState.MOVING }
+}
 
 data class NearbyRequest(val id: Long, val from: String, val code: String?)
 
@@ -48,6 +70,21 @@ data class NearbyProgress(
 ) {
     val fraction: Float
         get() = if (totalBytes <= 0) 0f else (doneBytes.toDouble() / totalBytes).toFloat().coerceIn(0f, 1f)
+
+    /** Roughly how long the rest takes at the current speed, such as "About 3 min left"; null until there is a speed. */
+    val timeLeft: String?
+        get() {
+            if (bytesPerSecond <= 0 || totalBytes <= doneBytes) return null
+            val seconds = (totalBytes - doneBytes) / bytesPerSecond
+            return when {
+                seconds < 60 -> "Less than a minute left"
+                seconds < 3_600 -> "About ${(seconds + 30) / 60} min left"
+                else -> {
+                    val minutes = (seconds + 30) / 60
+                    "About ${minutes / 60} h ${minutes % 60} min left"
+                }
+            }
+        }
 }
 
 /** Files picked before a connection was open; they go out as soon as it is. */
@@ -67,10 +104,15 @@ data class NearbyEvent(
     val totalBytes: Long = 0,
     val doneFiles: Long = 0,
     val totalFiles: Long = 0,
-    val paths: List<String> = emptyList(),
+    val listed: List<ListedFile> = emptyList(),
+    /** For [Kind.FILES]: files moving now, as (index, bytes done). */
+    val active: List<Pair<Int, Long>> = emptyList(),
+    /** For [Kind.FILES]: files that finished, and that were skipped, since the last report. */
+    val finished: List<Int> = emptyList(),
+    val skipped: List<Int> = emptyList(),
 ) {
     enum class Kind {
-        REQUEST, REQUEST_WITHDRAWN, LISTING, CODE, WAITING, CONNECTED, STARTED, PROGRESS,
+        REQUEST, REQUEST_WITHDRAWN, LISTING, FILES, CODE, WAITING, CONNECTED, STARTED, PROGRESS,
         COMPLETED, BATCH_FAILED, CONNECTION_LOST, PEER_LEFT, DISCONNECTED, FAILED,
         ;
 
@@ -115,6 +157,14 @@ data class NearbyState(
     val isSending: Boolean get() = role == NearbyRole.SEND
     val canQueue: Boolean get() = isSending && (phase == NearbyPhase.CONNECTED || phase == NearbyPhase.RECONNECTING)
 
+    /** Batches still waiting or moving: what cancelling everything, or disconnecting, would stop. */
+    val unfinished: List<NearbyBatch>
+        get() = batches.filter { it.state == BatchState.QUEUED || it.state == BatchState.MOVING }
+
+    /** Receiving from someone, or being asked to: starting to send now would cut them off. */
+    val busyReceiving: Boolean
+        get() = role == NearbyRole.RECEIVE && phase.isOpen && (everConnected || request != null)
+
     /** Brings the state up to date with one engine event. Events of another session are ignored. */
     fun reduce(event: NearbyEvent, nowMs: Long): NearbyState {
         if (event.session != session || role == null) return this
@@ -131,8 +181,10 @@ data class NearbyState(
                     title = batchTitle(event.text, event.totalFiles),
                     files = event.totalFiles,
                     bytes = event.totalBytes,
+                    rows = event.listed.toRows(),
                 )
             }
+            NearbyEvent.Kind.FILES -> copy(batches = batches.map { if (it.id == event.batch) it.withFiles(event) else it })
             NearbyEvent.Kind.CODE -> copy(phase = NearbyPhase.WAITING, code = event.code)
             NearbyEvent.Kind.WAITING -> copy(phase = NearbyPhase.WAITING)
             NearbyEvent.Kind.CONNECTED -> copy(
@@ -152,7 +204,15 @@ data class NearbyState(
                 )
             }.copy(progress = NearbyProgress(totalBytes = event.totalBytes, totalFiles = event.totalFiles, sampledAtMs = nowMs))
             NearbyEvent.Kind.PROGRESS -> progress?.let { copy(progress = it.advance(event, nowMs)) } ?: this
-            NearbyEvent.Kind.COMPLETED -> mark(event.batch, BatchState.DONE).copy(progress = null)
+            NearbyEvent.Kind.COMPLETED -> upsert(event.batch) { existing ->
+                val batch = existing ?: placeholder(event.batch ?: 0)
+                batch.copy(
+                    state = BatchState.DONE,
+                    rows = batch.rows.map {
+                        if (it.state == FileState.SKIPPED) it else it.copy(state = FileState.DONE, doneBytes = it.size)
+                    },
+                )
+            }.copy(progress = null)
             NearbyEvent.Kind.BATCH_FAILED -> if (event.failure == FAILURE_CANCELLED) {
                 mark(event.batch, BatchState.CANCELLED).copy(progress = null)
             } else {
@@ -182,12 +242,14 @@ data class NearbyState(
      * batches from 0 in the order they are queued, and may report one starting before
      * this runs; such a batch is named here instead of added twice.
      */
-    fun withQueued(title: String, parts: List<Pair<Long, Long>>): NearbyState {
+    fun withQueued(title: String, parts: List<QueuedBatch>): NearbyState {
         var next = this
-        parts.forEachIndexed { i, (files, bytes) ->
+        parts.forEachIndexed { i, part ->
             val name = if (parts.size == 1) title else "$title (part ${i + 1} of ${parts.size})"
+            val rows = part.listed.toRows()
             next = next.upsert(queuedCount + i) { existing ->
-                existing?.copy(title = name) ?: NearbyBatch(queuedCount + i, name, files, bytes)
+                existing?.copy(title = name, rows = existing.rows.ifEmpty { rows })
+                    ?: NearbyBatch(queuedCount + i, name, part.files, part.bytes, rows = rows)
             }
         }
         return next.copy(queuedCount = queuedCount + parts.size)
@@ -200,8 +262,11 @@ data class NearbyState(
         return copy(batches = if (existing == null) batches + next else batches.map { if (it.id == id) next else it })
     }
 
+    /** An outcome for a batch this state hasn't heard of yet still shows, instead of being lost. */
     private fun mark(id: Int?, state: BatchState, error: String? = null): NearbyState =
-        copy(batches = batches.map { if (it.id == id) it.copy(state = state, error = error) else it })
+        upsert(id) { (it ?: placeholder(id ?: 0)).copy(state = state, error = error) }
+
+    private fun placeholder(id: Int) = NearbyBatch(id, "Files", 0, 0)
 
     private fun cancelUnfinished(): List<NearbyBatch> = batches.map {
         if (it.state == BatchState.QUEUED || it.state == BatchState.MOVING) it.copy(state = BatchState.CANCELLED) else it
@@ -236,6 +301,27 @@ data class NearbyState(
     }
 }
 
+private fun List<ListedFile>.toRows(): List<BatchFile> = mapIndexed { i, file -> BatchFile(i, file.path, file.size) }
+
+/** Brings a batch's file rows up to date: which are moving and how far, which finished, which were skipped. */
+private fun NearbyBatch.withFiles(event: NearbyEvent): NearbyBatch {
+    val active = event.active.toMap()
+    val finished = event.finished.toSet()
+    val skipped = event.skipped.toSet()
+    return copy(
+        skippedFiles = skippedFiles + skipped.size,
+        rows = rows.map { row ->
+            when {
+                row.index in skipped -> row.copy(state = FileState.SKIPPED)
+                row.index in finished -> row.copy(state = FileState.DONE, doneBytes = row.size)
+                row.state == FileState.DONE || row.state == FileState.SKIPPED -> row
+                row.index in active -> row.copy(state = FileState.MOVING, doneBytes = active.getValue(row.index))
+                else -> row.copy(state = FileState.QUEUED)
+            }
+        },
+    )
+}
+
 /**
  * Every nearby-transfer message the app shows is worded here, and only here. The engine
  * reports what happened; this says it in plain words and, where there is one, what to do.
@@ -244,12 +330,22 @@ object NearbyText {
     const val GENERIC = "Something went wrong. Please try again."
     const val DIRECT_UNAVAILABLE =
         "The fast direct link couldn't open. Devices on the same Wi-Fi can still connect, but slower."
-    const val NOT_A_CODE = "That isn't an Aether Files or Nearvolt code. Scan the code on the receiving device."
+    const val NOT_A_CODE = "That isn't a transfer code. Scan the code shown under Receive on the other device."
     const val CONNECTION_ENDED = "The connection ended before the files could be sent."
     const val NOTHING_TO_SEND = "Those items can't be sent from here. Pick files on this device's storage."
+    const val BUSY_RECEIVING = "You're receiving files right now. You can send once this connection ends."
+    const val REQUEST_GONE = "That request is no longer waiting. Ask them to send again."
+    const val SKIP_UNSUPPORTED = "The other device needs an app update to skip single files."
 
     fun skipped(count: Long): String =
         if (count == 1L) "1 item couldn't be read and was left out." else "$count items couldn't be read and were left out."
+
+    fun notOnDevice(count: Int): String =
+        if (count == 1) {
+            "1 item isn't on this device's storage and was left out."
+        } else {
+            "$count items aren't on this device's storage and were left out."
+        }
 }
 
 fun friendlyFailure(kind: String?, peer: String?, receiving: Boolean): String {
@@ -302,12 +398,22 @@ fun batchTitle(firstItem: String?, files: Long): String {
 fun NearbyState.endedLine(): String {
     val finished = batches.filter { it.state == BatchState.DONE }.sumOf { it.files }
     val left = batches.filter { it.state == BatchState.CANCELLED || it.state == BatchState.FAILED }.sumOf { it.files }
+    val skipped = batches.sumOf { it.skippedFiles }
     val verb = if (isSending) "sent" else "received"
-    return when {
+    val line = when {
         left == 0L && finished == 0L -> "Nothing was $verb."
-        left == 0L -> if (isSending) "Everything was sent and verified." else "Everything was received, verified and saved."
+        left == 0L -> {
+            val what = if (skipped > 0) "Everything else" else "Everything"
+            if (isSending) "$what was sent and verified." else "$what was received, verified and saved."
+        }
         finished == 0L -> "Cancelled. ${FileFormatters.count(left, "file")} ${if (left == 1L) "wasn't" else "weren't"} $verb."
-        else -> "${FileFormatters.count(left, "file")} ${if (left == 1L) "wasn't" else "weren't"} $verb. What finished was verified."
+        else -> "${FileFormatters.count(left, "file")} ${if (left == 1L) "wasn't" else "weren't"} $verb. " +
+            if (isSending) "What finished was verified." else "What finished was verified and saved."
+    }
+    return when (skipped) {
+        0 -> line
+        1 -> "1 file was skipped. $line"
+        else -> "$skipped files were skipped. $line"
     }
 }
 

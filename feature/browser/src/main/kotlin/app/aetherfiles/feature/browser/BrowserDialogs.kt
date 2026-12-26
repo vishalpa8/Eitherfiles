@@ -87,26 +87,59 @@ internal fun RenameDialog(
     )
 }
 
+/**
+ * Names the file a tool makes, such as a ZIP or a PDF, with an optional password that has to be
+ * typed twice. Compress, Merge PDFs and Create PDF all ask the same way.
+ */
 @Composable
-internal fun OutputFileNameDialog(
+internal fun ToolOutputDialog(
     title: String,
-    label: String,
     defaultName: String,
+    extension: String,
     confirmLabel: String,
     onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit,
+    onConfirm: (name: String, password: String?) -> Unit,
 ) {
     var name by remember { mutableStateOf(defaultName) }
-    NameDialog(
-        title = title,
-        label = label,
-        name = name,
-        onNameChange = { name = it },
-        error = null,
-        confirmLabel = confirmLabel,
-        canConfirm = name.isNotBlank(),
-        onDismiss = onDismiss,
-        onConfirm = { onConfirm(name.trim()) },
+    var password by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+    val nameError = remember(name) {
+        if (name.isBlank()) null else FileFormatters.validateFileName(name.trim()).exceptionOrNull()?.message
+    }
+    val mismatch = confirmPassword.isNotEmpty() && password != confirmPassword
+    val canConfirm = name.isNotBlank() && nameError == null && (password.isEmpty() || password == confirmPassword)
+
+    AetherDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title, color = AetherTheme.palette.inkPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+                AetherTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = "File name (.$extension)",
+                    isError = nameError != null,
+                    supportingText = nameError,
+                )
+                AetherPasswordField(value = password, onValueChange = { password = it }, label = "Password (optional)")
+                if (password.isNotEmpty()) {
+                    AetherPasswordField(
+                        value = confirmPassword,
+                        onValueChange = { confirmPassword = it },
+                        label = "Confirm password",
+                        isError = mismatch,
+                        supportingText = if (mismatch) "Passwords don't match" else null,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            AetherButton(
+                enabled = canConfirm,
+                onClick = { onConfirm(name.trim(), password.takeIf { it.isNotEmpty() }) },
+            ) { Text(confirmLabel) }
+        },
+        dismissButton = { AetherCancelButton(onClick = onDismiss) },
     )
 }
 
@@ -309,35 +342,6 @@ internal fun ConflictResolutionDialog(
             }
         },
         confirmButton = {},
-    )
-}
-
-@Composable
-internal fun CompressZipDialog(
-    defaultName: String,
-    itemCount: Int,
-    onDismiss: () -> Unit,
-    onConfirm: (name: String, password: String?) -> Unit,
-) {
-    var name by remember { mutableStateOf(defaultName) }
-    var password by remember { mutableStateOf("") }
-
-    AetherDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Compress ${FileFormatters.count(itemCount, "item")}", color = AetherTheme.palette.inkPrimary) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
-                AetherTextField(value = name, onValueChange = { name = it }, label = "Archive name (.zip)")
-                AetherPasswordField(value = password, onValueChange = { password = it }, label = "Password (optional)")
-            }
-        },
-        confirmButton = {
-            AetherButton(
-                enabled = name.isNotBlank(),
-                onClick = { onConfirm(name.trim(), password.takeIf { it.isNotEmpty() }) },
-            ) { Text("Compress") }
-        },
-        dismissButton = { AetherCancelButton(onClick = onDismiss) },
     )
 }
 

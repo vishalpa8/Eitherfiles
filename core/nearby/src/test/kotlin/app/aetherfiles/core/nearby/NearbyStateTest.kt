@@ -65,7 +65,7 @@ class NearbyStateTest {
     fun `queued parts are numbered in order and merge with a batch that already started`() {
         val connected = sending.on(Kind.CONNECTED)
         val started = connected.on(Kind.STARTED) { copy(batch = 0, totalFiles = 3, totalBytes = 300) }
-        val queued = started.withQueued("Photos", listOf(3L to 300L, 2L to 50L))
+        val queued = started.withQueued("Photos", listOf(QueuedBatch(3, 300), QueuedBatch(2, 50)))
 
         assertEquals(2, queued.queuedCount)
         assertEquals(listOf(0, 1), queued.batches.map { it.id })
@@ -73,7 +73,7 @@ class NearbyStateTest {
         assertEquals(BatchState.MOVING, queued.batches[0].state)
         assertEquals(BatchState.QUEUED, queued.batches[1].state)
 
-        val more = queued.withQueued("Notes.txt", listOf(1L to 10L))
+        val more = queued.withQueued("Notes.txt", listOf(QueuedBatch(1, 10)))
         assertEquals(2, more.batches.last().id)
         assertEquals("Notes.txt", more.batches.last().title)
         assertEquals(3, more.queuedCount)
@@ -104,7 +104,7 @@ class NearbyStateTest {
 
     @Test
     fun `batch outcomes`() {
-        val two = sending.on(Kind.CONNECTED).withQueued("A", listOf(1L to 1L, 1L to 1L, 1L to 1L))
+        val two = sending.on(Kind.CONNECTED).withQueued("A", listOf(QueuedBatch(1, 1), QueuedBatch(1, 1), QueuedBatch(1, 1)))
             .on(Kind.STARTED) { copy(batch = 0, totalFiles = 1, totalBytes = 1) }
         val done = two.on(Kind.COMPLETED) { copy(batch = 0) }
         assertEquals(BatchState.DONE, done.batches[0].state)
@@ -129,7 +129,7 @@ class NearbyStateTest {
 
     @Test
     fun `ending cancels what was left and says so`() {
-        val ended = sending.on(Kind.CONNECTED).withQueued("A", listOf(2L to 2L, 3L to 3L))
+        val ended = sending.on(Kind.CONNECTED).withQueued("A", listOf(QueuedBatch(2, 2), QueuedBatch(3, 3)))
             .on(Kind.STARTED) { copy(batch = 0, totalFiles = 2, totalBytes = 2) }
             .on(Kind.COMPLETED) { copy(batch = 0) }
             .on(Kind.PEER_LEFT)
@@ -182,6 +182,61 @@ class NearbyStateTest {
 
         val reconnecting = moving.on(Kind.CONNECTION_LOST).note()
         assertEquals("Reconnecting to Pixel", reconnecting.title)
+    }
+
+    @Test
+    fun `file rows follow the engine's reports`() {
+        val listed = listOf(ListedFile("Trip/a.mp4", 100), ListedFile("Trip/b.jpg", 10), ListedFile("Trip/c.jpg", 10))
+        val moving = sending.on(Kind.CONNECTED)
+            .withQueued("Trip", listOf(QueuedBatch(3, 120, listed)))
+            .on(Kind.STARTED) { copy(batch = 0, totalFiles = 3, totalBytes = 120) }
+            .on(Kind.FILES) { copy(batch = 0, active = listOf(0 to 40L, 1 to 5L)) }
+        val batch = moving.batches.single()
+        assertEquals(listOf("a.mp4", "b.jpg"), batch.movingRows.map { it.name })
+        assertEquals(0.4f, batch.movingRows.first().fraction, 0.0001f)
+
+        val skipped = moving.on(Kind.FILES) { copy(batch = 0, active = listOf(2 to 1L), finished = listOf(1), skipped = listOf(0)) }
+            .batches.single()
+        assertEquals(listOf(FileState.SKIPPED, FileState.DONE, FileState.MOVING), skipped.rows.map { it.state })
+        assertEquals(1, skipped.skippedFiles)
+
+        val done = moving.on(Kind.FILES) { copy(batch = 0, skipped = listOf(0)) }
+            .on(Kind.COMPLETED) { copy(batch = 0) }
+            .copy(phase = NearbyPhase.ENDED)
+        assertEquals(listOf(FileState.SKIPPED, FileState.DONE, FileState.DONE), done.batches.single().rows.map { it.state })
+        assertEquals("1 file was skipped. Everything else was sent and verified.", done.endedLine())
+    }
+
+    @Test
+    fun `received batches list their files and outcomes of unknown batches still show`() {
+        val listed = receiving.on(Kind.CONNECTED)
+            .on(Kind.LISTING) { copy(batch = 0, text = "a.txt", totalFiles = 1, totalBytes = 5, listed = listOf(ListedFile("a.txt", 5))) }
+        assertEquals(listOf(BatchFile(0, "a.txt", 5)), listed.batches.single().rows)
+
+        val unknown = listed.on(Kind.BATCH_FAILED) { copy(batch = 4, failure = NearbyState.FAILURE_CANCELLED) }
+        assertEquals(BatchState.CANCELLED, unknown.batches.single { it.id == 4 }.state)
+    }
+
+    @Test
+    fun `unfinished batches and a busy receiver`() {
+        val state = sending.on(Kind.CONNECTED).withQueued("A", listOf(QueuedBatch(1, 1), QueuedBatch(1, 1), QueuedBatch(1, 1)))
+            .on(Kind.STARTED) { copy(batch = 0, totalFiles = 1, totalBytes = 1) }
+            .on(Kind.COMPLETED) { copy(batch = 0) }
+        assertEquals(listOf(1, 2), state.unfinished.map { it.id })
+
+        assertFalse(receiving.busyReceiving)
+        assertTrue(receiving.on(Kind.REQUEST) { copy(request = 1) }.busyReceiving)
+        assertTrue(receiving.on(Kind.CONNECTED).busyReceiving)
+        assertFalse(receiving.on(Kind.CONNECTED).on(Kind.DISCONNECTED).busyReceiving)
+    }
+
+    @Test
+    fun `time left`() {
+        assertNull(NearbyProgress(0, 1_000).timeLeft)
+        assertEquals("Less than a minute left", NearbyProgress(0, 1_000, bytesPerSecond = 100).timeLeft)
+        assertEquals("About 3 min left", NearbyProgress(0, 18_000, bytesPerSecond = 100).timeLeft)
+        assertEquals("About 1 h 30 min left", NearbyProgress(0, 540_000, bytesPerSecond = 100).timeLeft)
+        assertNull(NearbyProgress(1_000, 1_000, bytesPerSecond = 100).timeLeft)
     }
 
     @Test

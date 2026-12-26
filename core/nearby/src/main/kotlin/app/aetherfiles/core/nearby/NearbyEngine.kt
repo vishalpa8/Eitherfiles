@@ -15,12 +15,15 @@ data class TicketInfo(val name: String, val wifi: WifiGroup?)
 
 data class ReceiveTickets(val ticket: String, val tapTicket: String)
 
-/** Batches a queued selection was cut into, as (files, bytes), and how many items couldn't be read. */
-data class QueueResult(val batches: List<Pair<Long, Long>>, val skipped: Long)
+/** One batch a queued selection was cut into, with the files it lists. */
+data class QueuedBatch(val files: Long, val bytes: Long, val listed: List<ListedFile> = emptyList())
+
+/** Batches a queued selection was cut into, and how many items couldn't be read. */
+data class QueueResult(val batches: List<QueuedBatch>, val skipped: Long)
 
 class NearbyException(message: String) : Exception(message)
 
-/** Nearvolt's transfer engine, compatible with the Nearvolt app on other devices. */
+/** The native transfer engine: pairing, encrypted links, batches, resume and verification. */
 interface NearbyEngine {
     val events: Flow<NearbyEvent>
 
@@ -39,6 +42,9 @@ interface NearbyEngine {
     fun queue(paths: List<String>): QueueResult
     fun disconnect()
     fun cancelBatch(batch: Int, sending: Boolean): Boolean
+
+    /** Leaves one file of a batch out; false when the other device's version can't. */
+    fun skipFile(batch: Int, file: Int, sending: Boolean): Boolean
 }
 
 /** Talks to the Rust engine through [NearbyNative], one JSON command at a time. */
@@ -102,7 +108,7 @@ internal class NativeNearbyEngine @Inject constructor() : NearbyEngine {
         return QueueResult(
             batches = List(batches.length()) { i ->
                 val batch = batches.getJSONObject(i)
-                batch.getLong("files") to batch.getLong("bytes")
+                QueuedBatch(batch.getLong("files"), batch.getLong("bytes"), batch.optJSONArray("listed").toListed())
             },
             skipped = result.optLong("skipped"),
         )
@@ -115,6 +121,9 @@ internal class NativeNearbyEngine @Inject constructor() : NearbyEngine {
     override fun cancelBatch(batch: Int, sending: Boolean): Boolean =
         call("cancelBatch", JSONObject().put("batch", batch).put("sending", sending)).optBoolean("done")
 
+    override fun skipFile(batch: Int, file: Int, sending: Boolean): Boolean =
+        call("skipFile", JSONObject().put("batch", batch).put("file", file).put("sending", sending)).optBoolean("done")
+
     private fun call(method: String, args: JSONObject = JSONObject()): JSONObject {
         val result = JSONObject(NearbyNative.call(method, args.toString()))
         if (result.has("error")) throw NearbyException(result.getString("error"))
@@ -126,7 +135,7 @@ internal class NativeNearbyEngine @Inject constructor() : NearbyEngine {
     private fun parseEvent(text: String): NearbyEvent? = runCatching {
         val json = JSONObject(text)
         val kind = NearbyEvent.Kind.fromWire(json.getString("kind")) ?: return null
-        val paths = json.optJSONArray("paths")
+        val active = json.optJSONArray("active")
         NearbyEvent(
             session = json.getLong("session"),
             kind = kind,
@@ -140,11 +149,23 @@ internal class NativeNearbyEngine @Inject constructor() : NearbyEngine {
             totalBytes = json.optLong("totalBytes"),
             doneFiles = json.optLong("doneFiles"),
             totalFiles = json.optLong("totalFiles"),
-            paths = if (paths == null) emptyList() else List(paths.length(), paths::getString),
+            listed = json.optJSONArray("files").toListed(),
+            active = if (active == null) {
+                emptyList()
+            } else {
+                List(active.length()) { i -> active.getJSONArray(i).let { it.getInt(0) to it.getLong(1) } }
+            },
+            finished = json.optJSONArray("finished").toInts(),
+            skipped = json.optJSONArray("skipped").toInts(),
         )
     }.getOrNull()
 
     private fun JSONObject.optStringOrNull(name: String): String? = if (has(name) && !isNull(name)) getString(name) else null
+
+    private fun JSONArray?.toListed(): List<ListedFile> =
+        if (this == null) emptyList() else List(length()) { i -> getJSONObject(i).let { ListedFile(it.getString("path"), it.getLong("size")) } }
+
+    private fun JSONArray?.toInts(): List<Int> = if (this == null) emptyList() else List(length(), ::getInt)
 
     private companion object {
         const val EVENT_BUFFER = 256
