@@ -15,6 +15,7 @@ import app.aetherfiles.core.indexing.SizedEntry
 import app.aetherfiles.core.indexing.StorageAnalyzer
 import app.aetherfiles.core.model.FileCategory
 import app.aetherfiles.core.model.FileEntry
+import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.FileOperation
 import app.aetherfiles.core.model.OperationStatus
 import app.aetherfiles.core.model.runSuspendCatching
@@ -131,16 +132,16 @@ class StorageAnalyzerViewModel @Inject constructor(
         if (tab == AnalyzerTab.CLEANUP) scanCleanup()
     }
 
-    /** Clears every item of one cleanup group in a single operation. */
-    fun cleanUp(kind: CleanupKind) {
+    /** Clears [entries] of one cleanup group, or the whole group when null, in a single operation. */
+    fun cleanUp(kind: CleanupKind, entries: List<FileEntry>? = null) {
         val state = _uiState.value
         val root = state.selectedVolume?.path ?: return
         if (state.cleaning != null) return
-        val entries = state.cleanupGroups.firstOrNull { it.kind == kind }?.items?.map { it.entry }.orEmpty()
-        if (entries.isEmpty()) return
+        val chosen = entries ?: state.cleanupGroups.firstOrNull { it.kind == kind }?.items?.map { it.entry }.orEmpty()
+        if (chosen.isEmpty()) return
         _uiState.update { it.copy(cleaning = kind) }
         viewModelScope.launch {
-            val targets = cleanupFinder.stillClearable(kind, root, entries)
+            val targets = cleanupFinder.stillClearable(kind, root, chosen)
             if (targets.isEmpty()) {
                 _uiState.update { it.copy(cleaning = null, message = "Nothing left to clear.") }
                 scanCleanup()
@@ -150,11 +151,12 @@ class StorageAnalyzerViewModel @Inject constructor(
             operationEngine.enqueue(operation) { result ->
                 viewModelScope.launch {
                     val ok = result.status == OperationStatus.COMPLETED
-                    val done = if (kind.deletesPermanently) "Deleted" else "Moved to Recycle Bin:"
+                    val what = if (targets.size == 1) "\"${targets.first().name}\"" else FileFormatters.count(targets.size, "item")
+                    val done = if (kind.deletesPermanently) "Deleted $what." else "Moved $what to Recycle Bin."
                     _uiState.update {
                         it.copy(
                             cleaning = null,
-                            message = if (ok) "$done ${kind.title.lowercase()} (${targets.size})." else result.message ?: "Couldn't clear everything.",
+                            message = if (ok) done else result.message ?: "Couldn't clear everything.",
                         )
                     }
                     scanCleanup()
