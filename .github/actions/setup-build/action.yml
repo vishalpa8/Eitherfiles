@@ -4,7 +4,7 @@ description: JDK, Android SDK 37 and NDK, Rust with the Android targets, and car
 runs:
   using: composite
   steps:
-    - uses: actions/setup-java@v4
+    - uses: actions/setup-java@v6
       with:
         distribution: temurin
         java-version: '21'
