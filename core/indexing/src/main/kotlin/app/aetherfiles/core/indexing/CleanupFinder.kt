@@ -3,6 +3,7 @@ package app.aetherfiles.core.indexing
 import app.aetherfiles.core.database.dao.FileIndexDao
 import app.aetherfiles.core.model.FileCategory
 import app.aetherfiles.core.model.FileEntry
+import app.aetherfiles.core.model.RECYCLE_BIN_FOLDER_NAME
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -74,7 +75,7 @@ class CleanupFinder @Inject constructor(
         }
 
     private suspend fun emptyFolders(rootPath: String): List<SizedEntry> {
-        val folders = dao.visibleFolders(rootPath)
+        val folders = dao.allFolders(rootPath)
         val holdsFiles = HashSet<String>()
         for (path in dao.foldersWithFiles(rootPath)) {
             var current = path
@@ -111,23 +112,19 @@ class CleanupFinder @Inject constructor(
             .filter { !isProtected(rootPath, it.path) && File(it.path).isFile }
             .map { SizedEntry(it.toFileEntry(), it.sizeBytes, 0) }
 
-    /** Android/ belongs to the system and apps; standard top-level folders are expected to exist. */
+    /** Android/ belongs to the system and installed apps, and the Recycle Bin to Aether Files. */
     private fun isProtected(rootPath: String, path: String): Boolean {
         if (!path.startsWith("$rootPath/")) return true
-        val relative = path.removePrefix("$rootPath/")
-        val top = relative.substringBefore('/')
-        if (top.equals("Android", ignoreCase = true)) return true
-        if ('/' !in relative && STANDARD_FOLDERS.any { it.equals(top, ignoreCase = true) }) return true
-        return relative.split('/').any { it.startsWith('.') }
+        val top = path.removePrefix("$rootPath/").substringBefore('/')
+        return top.equals("Android", ignoreCase = true) || top == RECYCLE_BIN_FOLDER_NAME
     }
 
-    /** True only for a real folder whose whole tree holds nothing but empty, visible folders. */
+    /** True only for a real folder whose whole tree holds nothing but empty folders: not a single file. */
     private fun isEmptyTree(dir: File, budget: IntArray = intArrayOf(MAX_TREE_ENTRIES)): Boolean {
         if (!dir.isDirectory || Files.isSymbolicLink(dir.toPath())) return false
         val children = dir.listFiles() ?: return false
         for (child in children) {
             if (--budget[0] < 0) return false
-            if (child.name.startsWith('.')) return false
             if (!child.isDirectory || Files.isSymbolicLink(child.toPath())) return false
             if (!isEmptyTree(child, budget)) return false
         }
@@ -137,9 +134,5 @@ class CleanupFinder @Inject constructor(
     private companion object {
         const val MAX_ITEMS = 500
         const val MAX_TREE_ENTRIES = 2_000
-        val STANDARD_FOLDERS = listOf(
-            "Alarms", "Audiobooks", "DCIM", "Documents", "Download", "Movies", "Music",
-            "Notifications", "Pictures", "Podcasts", "Recordings", "Ringtones",
-        )
     }
 }
