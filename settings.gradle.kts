@@ -20,6 +20,15 @@ dependencyResolutionManagement {
     }
 }
 
+// CI keeps the build cache outside ~/.gradle/caches so it can be saved after every run.
+providers.environmentVariable("GRADLE_BUILD_CACHE_DIR").orNull?.let { dir ->
+    buildCache {
+        local {
+            directory = File(dir)
+        }
+    }
+}
+
 rootProject.name = "AetherFiles"
 
 include(":app")

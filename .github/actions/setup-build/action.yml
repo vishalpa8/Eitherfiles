@@ -10,6 +10,19 @@ runs:
         java-version: '21'
         cache: gradle
 
+    # setup-java saves ~/.gradle only when the build scripts change, so compiled output kept there
+    # goes stale and every run recompiles and re-lints unchanged modules. This cache is saved after
+    # every run and restores the newest one.
+    - name: Gradle build cache location
+      shell: bash
+      run: echo "GRADLE_BUILD_CACHE_DIR=$HOME/.gradle-build-cache" >> "$GITHUB_ENV"
+
+    - uses: actions/cache@v6
+      with:
+        path: ~/.gradle-build-cache
+        key: gradle-build-cache-${{ runner.os }}-${{ github.sha }}-${{ github.job }}
+        restore-keys: gradle-build-cache-${{ runner.os }}-
+
     - name: Android SDK 37 and NDK
       shell: bash
       run: |
