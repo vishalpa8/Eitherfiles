@@ -20,11 +20,14 @@ import app.aetherfiles.core.model.TrashItem
 import app.aetherfiles.core.storage.local.LocalRootDiscoverer
 import app.aetherfiles.core.storage.local.LocalRootInfo
 import app.aetherfiles.core.storage.local.LocalStorageProvider
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -40,6 +43,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicInteger
 
 class FileOperationEngineTest {
 
@@ -477,9 +481,21 @@ class FileOperationEngineTest {
         journal.upsertRecord(pausedRecord(opId, OperationType.COPY, destDir.reference, ConflictResolution.KEEP_BOTH))
         journal.upsertItem(queuedItem(opId, entry, destDir.reference))
 
-        assertTrue(engine.resumeOperation(opId))
-        assertFalse(engine.resumeOperation(opId))
-        assertFalse(engine.retryOperation(opId))
+        val completions = AtomicInteger(0)
+        val firstDone = CompletableDeferred<Unit>()
+        assertTrue(engine.resumeOperation(opId) { completions.incrementAndGet(); firstDone.complete(Unit) })
+        // A later tap may legitimately be accepted once the first run has finished;
+        // it must then find the journal no longer resumable and do nothing.
+        engine.resumeOperation(opId) { completions.incrementAndGet() }
+        engine.retryOperation(opId) { completions.incrementAndGet() }
+
+        withContext(Dispatchers.IO) {
+            withTimeout(10_000) { firstDone.await() }
+            Thread.sleep(300)
+        }
+
+        assertEquals(1, completions.get())
+        assertEquals(listOf("x.txt"), File(destDir.reference.id).list()!!.sorted())
     }
 
     @Test
