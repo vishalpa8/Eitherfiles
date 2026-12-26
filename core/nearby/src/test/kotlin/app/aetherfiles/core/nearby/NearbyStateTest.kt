@@ -163,7 +163,13 @@ class NearbyStateTest {
 
     @Test
     fun `notification text follows the state`() {
-        assertEquals(NearbyNote("Connecting", "Waiting for the other device…", null), sending.note())
+        assertEquals(NearbyNote("Connecting to the other device", "Reaching the receiver…", null), sending.note())
+        assertEquals(
+            NearbyNote("Ready to send", "Scan the receiver's code or tap the phones together", null),
+            sending.copy(phase = NearbyPhase.READY).note(),
+        )
+        assertEquals("Waiting for the other device", sending.copy(phase = NearbyPhase.WAITING).note().title)
+        assertEquals(NearbyNote("Ready to receive", "Waiting for a sender…", null), receiving.note())
 
         val moving = sending.on(Kind.CONNECTED) { copy(text = "Pixel") }
             .on(Kind.STARTED) { copy(batch = 0, totalFiles = 4, totalBytes = 2048) }
@@ -183,9 +189,6 @@ class NearbyStateTest {
         assertEquals("1 file", batchTitle(null, 1))
         assertEquals("a.jpg", batchTitle("a.jpg", 1))
         assertEquals("Camera · 40 files", batchTitle("Camera", 40))
-        assertEquals("Files", selectionTitle(emptyList()))
-        assertEquals("a.jpg", selectionTitle(listOf("a.jpg")))
-        assertEquals("a.jpg and 2 more", selectionTitle(listOf("a.jpg", "b", "c")))
         assertEquals("1 item couldn't be read and was left out.", NearbyText.skipped(1))
     }
 }

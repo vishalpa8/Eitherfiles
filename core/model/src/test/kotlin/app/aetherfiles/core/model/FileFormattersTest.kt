@@ -49,6 +49,13 @@ class FileFormattersTest {
     }
 
     @Test
+    fun selectionTitle_namesTheFirstItemAndCountsTheRest() {
+        assertEquals("Files", FileFormatters.selectionTitle(emptyList()))
+        assertEquals("a.jpg", FileFormatters.selectionTitle(listOf("a.jpg")))
+        assertEquals("a.jpg and 2 more", FileFormatters.selectionTitle(listOf("a.jpg", "b", "c")))
+    }
+
+    @Test
     fun generateUniqueName_predicateOverloadMatchesSetOverload() {
         val existing = setOf("a.txt", "a (1).txt", "a (2).txt")
         assertEquals("a (3).txt", FileFormatters.generateUniqueName("a.txt", false) { it in existing })

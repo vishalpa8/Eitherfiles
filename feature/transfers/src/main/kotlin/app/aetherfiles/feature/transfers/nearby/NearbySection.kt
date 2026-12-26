@@ -1,6 +1,10 @@
 package app.aetherfiles.feature.transfers.nearby
 
 import android.app.Activity
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -10,27 +14,25 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -45,7 +47,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aetherfiles.core.designsystem.components.AetherButton
@@ -56,11 +57,8 @@ import app.aetherfiles.core.designsystem.components.AetherIconButton
 import app.aetherfiles.core.designsystem.components.AetherOutlinedButton
 import app.aetherfiles.core.designsystem.components.AetherProgressBar
 import app.aetherfiles.core.designsystem.components.AetherQrCode
-import app.aetherfiles.core.designsystem.components.AetherSectionHeader
 import app.aetherfiles.core.designsystem.components.AetherStatusChip
 import app.aetherfiles.core.designsystem.components.AetherTextButton
-import app.aetherfiles.core.designsystem.components.AetherTopBar
-import app.aetherfiles.core.designsystem.theme.AetherLayout
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.FileFormatters
@@ -68,8 +66,8 @@ import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.nearby.BatchState
 import app.aetherfiles.core.nearby.NearbyBatch
 import app.aetherfiles.core.nearby.NearbyPhase
-import app.aetherfiles.core.nearby.NearbyRole
 import app.aetherfiles.core.nearby.NearbyState
+import app.aetherfiles.core.nearby.NearbySwitch
 import app.aetherfiles.core.nearby.NearbyText
 import app.aetherfiles.core.nearby.StagedFiles
 import app.aetherfiles.core.nearby.TapToPair
@@ -77,44 +75,92 @@ import app.aetherfiles.core.nearby.endedLine
 import app.aetherfiles.core.nearby.note
 import kotlinx.coroutines.launch
 
+/** The nearby connection as the Transfers tab shows it: its state and everything the cards can do. */
+internal class NearbyUi(
+    val state: NearbyState,
+    val activity: Activity?,
+    val send: () -> Unit,
+    val receive: () -> Unit,
+    val scan: () -> Unit,
+    val stop: () -> Unit,
+    val done: () -> Unit,
+    val unstage: (StagedFiles) -> Unit,
+    val cancelBatch: (Int) -> Unit,
+    val pickFiles: () -> Unit,
+    val openFolder: () -> Unit,
+)
+
+/**
+ * Runs the nearby connection for the Transfers tab: what [entry] asked for, the permission and
+ * switch checks before anything starts, tapping phones, and the dialogs that need an answer.
+ */
 @Composable
-fun NearbyScreen(
+internal fun rememberNearbyUi(
     entry: NearbyEntry,
     onEntryHandled: () -> Unit,
-    onBack: () -> Unit,
     onPickFiles: () -> Unit,
     onOpenFolder: (StorageReference) -> Unit,
-    modifier: Modifier = Modifier,
-    viewModel: NearbyViewModel = hiltViewModel(),
-) {
+    snackbar: SnackbarHostState,
+    viewModel: NearbyViewModel,
+): NearbyUi {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val activity = LocalActivity.current
     val scope = rememberCoroutineScope()
-    val snackbar = remember { SnackbarHostState() }
 
-    // The direct Wi-Fi link needs a permission; it's asked for once, and everything works without it.
+    // Before a transfer starts: the direct Wi-Fi link's permission is asked for (everything works
+    // without it), then Wi-Fi, and Location where Wi-Fi Direct needs it, have to be on.
     var afterPermission by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var afterSettings by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var switchPrompt by remember { mutableStateOf<Pair<NearbySwitch, () -> Unit>?>(null) }
+    fun checkSwitches(action: () -> Unit) {
+        scope.launch {
+            val off = viewModel.switchesOff().firstOrNull()
+            if (off == null) action() else switchPrompt = off to action
+        }
+    }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        afterPermission?.invoke()
+        afterPermission?.let(::checkSwitches)
         afterPermission = null
     }
-    fun withDirectLink(action: () -> Unit) {
+    val settingsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        afterSettings?.let(::checkSwitches)
+        afterSettings = null
+    }
+    fun whenReady(action: () -> Unit) {
         val missing = viewModel.directLinkPermissions()
         if (missing.isEmpty()) {
-            action()
+            checkSwitches(action)
         } else {
             afterPermission = action
             permissionLauncher.launch(missing.toTypedArray())
         }
     }
 
+    val scan: () -> Unit = {
+        if (activity is ComponentActivity) {
+            scope.launch {
+                when (val result = scanCode(activity)) {
+                    is ScanResult.Code -> viewModel.connect(result.value)
+                    ScanResult.Closed -> Unit
+                    is ScanResult.Failed -> snackbar.showSnackbar(result.message)
+                }
+            }
+        }
+    }
+    // Like Nearvolt, Send goes straight to the scanner unless a receiver is already connected.
+    val send: () -> Unit = {
+        viewModel.prepareToSend()
+        whenReady {
+            val now = viewModel.state.value
+            if (now.isSending && now.phase == NearbyPhase.READY) scan()
+        }
+    }
+    val receive: () -> Unit = { whenReady(viewModel::startReceiving) }
+
     LaunchedEffect(entry) {
         when (entry) {
-            NearbyEntry.RECEIVE -> withDirectLink(viewModel::startReceiving)
-            NearbyEntry.SEND -> {
-                viewModel.prepareToSend()
-                withDirectLink {}
-            }
+            NearbyEntry.RECEIVE -> receive()
+            NearbyEntry.SEND -> send()
             NearbyEntry.VIEW -> Unit
         }
         if (entry != NearbyEntry.VIEW) onEntryHandled()
@@ -133,81 +179,6 @@ fun NearbyScreen(
         onPauseOrDispose { tapReader?.let(TapToPair::stopReading) }
     }
 
-    val scan: () -> Unit = {
-        if (activity != null) scope.launch { scanCode(activity)?.let(viewModel::connect) }
-    }
-    val finish: () -> Unit = {
-        viewModel.dismiss()
-        onBack()
-    }
-
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
-        containerColor = AetherTheme.palette.canvas,
-        snackbarHost = { SnackbarHost(snackbar) },
-        topBar = {
-            AetherTopBar(
-                title = when (state.role) {
-                    NearbyRole.SEND -> "Send"
-                    NearbyRole.RECEIVE -> "Receive"
-                    null -> "Nearby"
-                },
-                subtitle = statusLine(state),
-                onBack = onBack,
-            )
-        },
-    ) { padding ->
-        Box(modifier = Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().widthIn(max = AetherLayout.MaxCardWidth),
-                contentPadding = PaddingValues(AetherSpacing.md),
-                verticalArrangement = Arrangement.spacedBy(AetherSpacing.sm),
-            ) {
-                when (state.phase) {
-                    NearbyPhase.IDLE -> item(key = "idle") {
-                        EndedCard(state = state, onDone = finish, onAgain = null)
-                    }
-                    NearbyPhase.READY, NearbyPhase.STARTING, NearbyPhase.WAITING -> when {
-                        state.isSending && state.phase == NearbyPhase.READY -> {
-                            item(key = "staged") {
-                                StagedCard(staged = state.staged, onAdd = onPickFiles, onRemove = viewModel::unstage)
-                            }
-                            item(key = "connect") { ConnectCard(activity = activity, onScan = scan) }
-                        }
-                        !state.isSending && state.phase != NearbyPhase.WAITING -> {
-                            item(key = "code") { ReceiveCodeCard(state = state, activity = activity) }
-                            item(key = "folder") { FolderLine(onOpen = { onOpenFolder(viewModel.receiveFolder) }) }
-                        }
-                        else -> item(key = "connecting") { ConnectingCard(state) }
-                    }
-                    NearbyPhase.CONNECTED, NearbyPhase.RECONNECTING -> item(key = "live") {
-                        LiveCard(
-                            state = state,
-                            onAddFiles = onPickFiles,
-                            onOpenFolder = { onOpenFolder(viewModel.receiveFolder) },
-                            onDisconnect = viewModel::disconnect,
-                        )
-                    }
-                    NearbyPhase.ENDED, NearbyPhase.FAILED -> item(key = "ended") {
-                        EndedCard(
-                            state = state,
-                            onDone = finish,
-                            onAgain = {
-                                if (state.isSending) viewModel.prepareToSend() else withDirectLink(viewModel::startReceiving)
-                            },
-                        )
-                    }
-                }
-                if (state.batches.isNotEmpty()) {
-                    item(key = "batches_header") { AetherSectionHeader(title = "Batches") }
-                    items(state.batches, key = { "batch_${it.id}" }) { batch ->
-                        BatchRow(batch = batch, sending = state.isSending, onCancel = { viewModel.cancelBatch(batch.id) })
-                    }
-                }
-            }
-        }
-    }
-
     state.request?.let { request ->
         val palette = AetherTheme.palette
         AetherDialog(
@@ -224,21 +195,121 @@ fun NearbyScreen(
             dismissButton = { AetherCancelButton(onClick = { viewModel.answer(false) }, label = "Decline") },
         )
     }
+
+    switchPrompt?.let { (switch, action) ->
+        val palette = AetherTheme.palette
+        AetherDialog(
+            onDismissRequest = { switchPrompt = null },
+            title = { Text(if (switch == NearbySwitch.WIFI) "Turn on Wi-Fi" else "Turn on Location", color = palette.inkPrimary) },
+            text = {
+                Text(
+                    text = if (switch == NearbySwitch.WIFI) {
+                        "Wi-Fi is off. Nearby transfers need it to send and receive."
+                    } else {
+                        "This Android version needs Location on to connect devices. It's never used to find where you are."
+                    },
+                    color = palette.inkSecondary,
+                )
+            },
+            confirmButton = {
+                AetherButton(
+                    onClick = {
+                        switchPrompt = null
+                        afterSettings = action
+                        settingsLauncher.launch(switch.settingsIntent())
+                    },
+                ) { Text("Turn on") }
+            },
+            dismissButton = { AetherCancelButton(onClick = { switchPrompt = null }, label = "Not now") },
+        )
+    }
+
+    return NearbyUi(
+        state = state,
+        activity = activity,
+        send = send,
+        receive = receive,
+        scan = { whenReady(scan) },
+        stop = viewModel::disconnect,
+        done = viewModel::dismiss,
+        unstage = viewModel::unstage,
+        cancelBatch = viewModel::cancelBatch,
+        pickFiles = onPickFiles,
+        openFolder = { onOpenFolder(viewModel.receiveFolder) },
+    )
 }
 
-private fun statusLine(state: NearbyState): String? = when (state.phase) {
+private fun NearbySwitch.settingsIntent(): Intent = when (this) {
+    NearbySwitch.WIFI -> Intent(
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Settings.Panel.ACTION_WIFI else Settings.ACTION_WIFI_SETTINGS,
+    )
+    NearbySwitch.LOCATION -> Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+}
+
+/** The top of the Transfers tab: Send and Receive, or the connection they opened. */
+internal fun LazyListScope.nearbyItems(ui: NearbyUi) {
+    val state = ui.state
+    when (state.phase) {
+        NearbyPhase.IDLE -> item(key = "nearby_start") { StartCard(onSend = ui.send, onReceive = ui.receive) }
+        NearbyPhase.READY, NearbyPhase.STARTING, NearbyPhase.WAITING -> when {
+            state.isSending && state.phase == NearbyPhase.READY -> {
+                item(key = "nearby_staged") { StagedCard(staged = state.staged, onAdd = ui.pickFiles, onRemove = ui.unstage) }
+                item(key = "nearby_connect") { ConnectCard(activity = ui.activity, onScan = ui.scan, onCancel = ui.stop) }
+            }
+            !state.isSending && state.phase != NearbyPhase.WAITING -> item(key = "nearby_code") {
+                ReceiveCodeCard(state = state, activity = ui.activity, onOpenFolder = ui.openFolder, onStop = ui.stop)
+            }
+            else -> item(key = "nearby_connecting") { ConnectingCard(state = state, onCancel = ui.stop) }
+        }
+        NearbyPhase.CONNECTED, NearbyPhase.RECONNECTING -> item(key = "nearby_live") {
+            LiveCard(state = state, onAddFiles = ui.pickFiles, onOpenFolder = ui.openFolder, onDisconnect = ui.stop)
+        }
+        NearbyPhase.ENDED, NearbyPhase.FAILED -> item(key = "nearby_ended") {
+            EndedCard(state = state, onDone = ui.done, onAgain = if (state.isSending) ui.send else ui.receive)
+        }
+    }
+}
+
+/** What the open connection is doing, in a few words, for the tab's subtitle. */
+internal fun NearbyState.statusLine(): String? = when (phase) {
     NearbyPhase.IDLE -> null
-    NearbyPhase.STARTING -> if (state.isSending) "Connecting…" else "Opening…"
-    NearbyPhase.READY -> if (state.isSending) "Scan or tap to connect" else "Waiting for a sender"
-    NearbyPhase.WAITING -> if (state.isSending) "Waiting for approval" else "Someone wants to connect"
-    NearbyPhase.CONNECTED -> listOfNotNull(state.peer, state.link).joinToString(" · ").ifEmpty { "Connected" }
+    NearbyPhase.STARTING -> if (isSending) "Connecting…" else "Opening…"
+    NearbyPhase.READY -> if (isSending) "Scan or tap to connect" else "Waiting for a sender"
+    NearbyPhase.WAITING -> if (isSending) "Waiting for approval" else "Someone wants to connect"
+    NearbyPhase.CONNECTED -> listOfNotNull(peer, link).joinToString(" · ").ifEmpty { "Connected" }
     NearbyPhase.RECONNECTING -> "Reconnecting…"
     NearbyPhase.ENDED -> "Disconnected"
     NearbyPhase.FAILED -> "Couldn't connect"
 }
 
 @Composable
-private fun ReceiveCodeCard(state: NearbyState, activity: Activity?) {
+private fun StartCard(onSend: () -> Unit, onReceive: () -> Unit) {
+    val palette = AetherTheme.palette
+    AetherCard(modifier = Modifier.fillMaxWidth()) {
+        Text("Send to a nearby device", style = MaterialTheme.typography.titleMedium, color = palette.inkPrimary)
+        Text(
+            text = "Phone to phone over Wi-Fi, no internet needed. Works with Aether Files and Nearvolt.",
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.inkSecondary,
+        )
+        Spacer(modifier = Modifier.height(AetherSpacing.sm))
+        Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+            AetherButton(onClick = onSend) {
+                Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(AetherSpacing.xxs))
+                Text("Send")
+            }
+            AetherOutlinedButton(onClick = onReceive) {
+                Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp), tint = palette.accent)
+                Spacer(modifier = Modifier.width(AetherSpacing.xxs))
+                Text("Receive", color = palette.accent)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReceiveCodeCard(state: NearbyState, activity: Activity?, onOpenFolder: () -> Unit, onStop: () -> Unit) {
     val palette = AetherTheme.palette
     AetherCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -275,20 +346,17 @@ private fun ReceiveCodeCard(state: NearbyState, activity: Activity?) {
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun FolderLine(onOpen: () -> Unit) {
-    val palette = AetherTheme.palette
-    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = AetherSpacing.xxs), verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            text = "Files are saved to Download/Aether Files",
-            style = MaterialTheme.typography.bodySmall,
-            color = palette.inkSecondary,
-            modifier = Modifier.weight(1f),
-        )
-        AetherTextButton(onClick = onOpen) { Text("Open", color = palette.accent) }
+        Spacer(modifier = Modifier.height(AetherSpacing.xs))
+        Row(modifier = Modifier.fillMaxWidth().padding(start = AetherSpacing.xxs), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "Saved to Download/Aether Files",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.inkSecondary,
+                modifier = Modifier.weight(1f),
+            )
+            AetherTextButton(onClick = onOpenFolder) { Text("Open", color = palette.accent) }
+            AetherCancelButton(onClick = onStop, label = "Stop")
+        }
     }
 }
 
@@ -327,7 +395,7 @@ private fun StagedCard(staged: List<StagedFiles>, onAdd: () -> Unit, onRemove: (
 }
 
 @Composable
-private fun ConnectCard(activity: Activity?, onScan: () -> Unit) {
+private fun ConnectCard(activity: Activity?, onScan: () -> Unit, onCancel: () -> Unit) {
     val palette = AetherTheme.palette
     AetherCard(modifier = Modifier.fillMaxWidth()) {
         Text("Connect to the receiver", style = MaterialTheme.typography.titleSmall, color = palette.inkPrimary)
@@ -338,16 +406,19 @@ private fun ConnectCard(activity: Activity?, onScan: () -> Unit) {
             color = palette.inkSecondary,
         )
         Spacer(modifier = Modifier.height(AetherSpacing.xs))
-        AetherButton(onClick = onScan) {
-            Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(AetherSpacing.xxs))
-            Text("Scan code")
+        Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs), verticalAlignment = Alignment.CenterVertically) {
+            AetherButton(onClick = onScan) {
+                Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(AetherSpacing.xxs))
+                Text("Scan code")
+            }
+            AetherCancelButton(onClick = onCancel)
         }
     }
 }
 
 @Composable
-private fun ConnectingCard(state: NearbyState) {
+private fun ConnectingCard(state: NearbyState, onCancel: () -> Unit) {
     val palette = AetherTheme.palette
     val who = state.peer ?: "the other device"
     AetherCard(modifier = Modifier.fillMaxWidth()) {
@@ -362,7 +433,9 @@ private fun ConnectingCard(state: NearbyState) {
                 },
                 style = MaterialTheme.typography.titleSmall,
                 color = palette.inkPrimary,
+                modifier = Modifier.weight(1f),
             )
+            AetherCancelButton(onClick = onCancel)
         }
         state.code?.let { code ->
             Spacer(modifier = Modifier.height(AetherSpacing.xs))
@@ -423,7 +496,7 @@ private fun LiveCard(state: NearbyState, onAddFiles: () -> Unit, onOpenFolder: (
 }
 
 @Composable
-private fun EndedCard(state: NearbyState, onDone: () -> Unit, onAgain: (() -> Unit)?) {
+private fun EndedCard(state: NearbyState, onDone: () -> Unit, onAgain: () -> Unit) {
     val palette = AetherTheme.palette
     val failed = state.phase == NearbyPhase.FAILED
     AetherCard(modifier = Modifier.fillMaxWidth()) {
@@ -438,7 +511,6 @@ private fun EndedCard(state: NearbyState, onDone: () -> Unit, onAgain: (() -> Un
             Text(
                 text = when {
                     failed -> "Couldn't finish"
-                    state.role == null -> "Nothing to show"
                     state.endedByPeer -> "${state.peer ?: "The other device"} disconnected"
                     else -> "Disconnected"
                 },
@@ -447,24 +519,23 @@ private fun EndedCard(state: NearbyState, onDone: () -> Unit, onAgain: (() -> Un
             )
         }
         Text(
-            text = if (failed) state.error ?: NearbyText.GENERIC else if (state.role == null) "Start a transfer from Transfers or Browse." else state.endedLine(),
+            text = if (failed) state.error ?: NearbyText.GENERIC else state.endedLine(),
             style = MaterialTheme.typography.bodySmall,
             color = palette.inkSecondary,
         )
         Spacer(modifier = Modifier.height(AetherSpacing.sm))
         Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
             AetherButton(onClick = onDone) { Text("Done") }
-            if (onAgain != null) {
-                AetherOutlinedButton(onClick = onAgain) {
-                    Text(if (state.isSending) "Send more" else "Receive again", color = palette.accent)
-                }
+            AetherOutlinedButton(onClick = onAgain) {
+                Text(if (state.isSending) "Send more" else "Receive again", color = palette.accent)
             }
         }
     }
 }
 
+/** One batch of the nearby connection, among the Transfers tab's other activity. */
 @Composable
-private fun BatchRow(batch: NearbyBatch, sending: Boolean, onCancel: () -> Unit) {
+internal fun BatchRow(batch: NearbyBatch, sending: Boolean, onCancel: () -> Unit) {
     val palette = AetherTheme.palette
     AetherCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = AetherSpacing.sm, vertical = AetherSpacing.xs)) {
         Row(verticalAlignment = Alignment.CenterVertically) {

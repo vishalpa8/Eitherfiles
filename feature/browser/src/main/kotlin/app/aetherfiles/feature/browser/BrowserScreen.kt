@@ -27,9 +27,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
@@ -50,6 +48,7 @@ import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PictureAsPdf
@@ -78,6 +77,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -145,7 +145,17 @@ fun BrowserScreen(
     var createDialogState by remember { mutableStateOf<Pair<PaneId, Boolean>?>(null) }
     var renameDialogState by remember { mutableStateOf<Pair<PaneId, FileEntry>?>(null) }
     var compressDialogState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
-    var extractDialogState by remember { mutableStateOf<Pair<PaneId, FileEntry>?>(null) }
+    var extractDialogState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
+    val fileTools: (PaneId) -> FileTools = { paneId ->
+        FileTools(
+            isArchive = viewModel::isArchiveEntry,
+            isLocalPdf = viewModel::isLocalPdf,
+            pdfLocked = viewModel::isPdfLocked,
+            compress = { compressDialogState = paneId to it },
+            extract = { extractDialogState = paneId to it },
+            lockOrUnlock = { viewModel.startPdfLockOrUnlock(paneId, it) },
+        )
+    }
     var mergePdfsState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
     var imagesToPdfState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
     var showFabMenu by remember { mutableStateOf(false) }
@@ -333,12 +343,7 @@ fun BrowserScreen(
                         onSend(activePane.selectedEntries)
                         viewModel.clearSelection(state.activePane)
                     },
-                    onCompress = { compressDialogState = state.activePane to activePane.selectedEntries },
-                    onLockUnlockPdf = {
-                        activePane.selectedEntries.singleOrNull()?.let {
-                            viewModel.startPdfLockOrUnlock(state.activePane, it)
-                        }
-                    },
+                    tools = fileTools(state.activePane),
                     onMergePdfs = { mergePdfsState = state.activePane to activePane.selectedEntries },
                     onImagesToPdf = { imagesToPdfState = state.activePane to activePane.selectedEntries },
                 )
@@ -465,10 +470,8 @@ fun BrowserScreen(
                         delete = { pendingTrash = paneId to listOf(it) },
                         properties = viewModel::inspectProperties,
                         toggleFavorite = viewModel::toggleFavorite,
-                        isArchive = viewModel::isArchiveEntry,
-                        extract = { extractDialogState = paneId to it },
-                        pdfLockUnlock = { viewModel.startPdfLockOrUnlock(paneId, it) },
                         send = { onSend(listOf(it)) },
+                        tools = fileTools(paneId),
                     ),
                     onRetry = viewModel::refreshAll,
                     onGrantPermission = {
@@ -570,13 +573,13 @@ fun BrowserScreen(
         )
     }
 
-    extractDialogState?.let { (paneId, entry) ->
+    extractDialogState?.let { (paneId, entries) ->
         ExtractArchiveDialog(
-            archiveName = entry.name,
+            archives = entries,
             onDismiss = { extractDialogState = null },
             onExtract = { toSubfolder ->
                 extractDialogState = null
-                viewModel.extractArchive(paneId, entry, toSubfolder)
+                viewModel.extractArchives(paneId, entries, toSubfolder)
             },
         )
     }
@@ -586,9 +589,7 @@ fun BrowserScreen(
             archiveName = prompt.entry.name,
             error = prompt.error,
             onDismiss = viewModel::dismissExtractPasswordPrompt,
-            onConfirm = { pwd ->
-                viewModel.extractArchive(prompt.paneId, prompt.entry, prompt.toSubfolder, password = pwd)
-            },
+            onConfirm = viewModel::submitExtractPassword,
         )
     }
 
@@ -738,8 +739,7 @@ private fun SelectionActionBar(
     onShare: () -> Unit,
     onDelete: () -> Unit,
     onSend: () -> Unit,
-    onCompress: () -> Unit,
-    onLockUnlockPdf: () -> Unit,
+    tools: FileTools,
     onMergePdfs: () -> Unit,
     onImagesToPdf: () -> Unit,
 ) {
@@ -821,30 +821,13 @@ private fun SelectionActionBar(
                         },
                     )
                 }
+                FileToolItems(selected, tools, close = { showOverflow = false })
                 val allLocal = selected.isNotEmpty() && selected.all {
                     it.reference.providerId == LocalStorageProvider.PROVIDER_ID
                 }
                 if (allLocal) {
-                    DropdownMenuItem(
-                        text = { Text("Compress to ZIP") },
-                        leadingIcon = { Icon(Icons.Outlined.FolderZip, null) },
-                        onClick = {
-                            showOverflow = false
-                            onCompress()
-                        },
-                    )
                     val allPdfs = selected.all { !it.isDirectory && it.extension.equals("pdf", ignoreCase = true) }
                     val allImages = selected.all { !it.isDirectory && it.category == FileCategory.IMAGES }
-                    if (allPdfs && selected.size == 1) {
-                        DropdownMenuItem(
-                            text = { Text("Lock / Unlock PDF") },
-                            leadingIcon = { Icon(Icons.Outlined.Lock, null) },
-                            onClick = {
-                                showOverflow = false
-                                onLockUnlockPdf()
-                            },
-                        )
-                    }
                     if (allPdfs && selected.size >= 2) {
                         DropdownMenuItem(
                             text = { Text("Merge PDFs") },
@@ -1081,11 +1064,60 @@ private class EntryActions(
     val delete: (FileEntry) -> Unit,
     val properties: (FileEntry) -> Unit,
     val toggleFavorite: (FileEntry) -> Unit,
-    val isArchive: (FileEntry) -> Boolean,
-    val extract: (FileEntry) -> Unit,
-    val pdfLockUnlock: (FileEntry) -> Unit,
     val send: (FileEntry) -> Unit,
+    val tools: FileTools,
 )
+
+/** Zip, unzip, lock and unlock, shared by an item's menu and the selection bar. */
+private class FileTools(
+    val isArchive: (FileEntry) -> Boolean,
+    val isLocalPdf: (FileEntry) -> Boolean,
+    val pdfLocked: suspend (FileEntry) -> Boolean?,
+    val compress: (List<FileEntry>) -> Unit,
+    val extract: (List<FileEntry>) -> Unit,
+    val lockOrUnlock: (FileEntry) -> Unit,
+)
+
+/**
+ * Only what fits [entries]: Extract when every one is an archive, otherwise Compress; and for a
+ * single PDF, Lock or Unlock depending on whether it already has a password.
+ */
+@Composable
+private fun FileToolItems(entries: List<FileEntry>, tools: FileTools, close: () -> Unit) {
+    if (entries.isEmpty() || entries.any { it.reference.providerId != LocalStorageProvider.PROVIDER_ID }) return
+    val pdf = entries.singleOrNull()?.takeIf(tools.isLocalPdf)
+    val locked by produceState<Boolean?>(initialValue = null, pdf) { value = pdf?.let { tools.pdfLocked(it) } }
+    if (entries.all(tools.isArchive)) {
+        DropdownMenuItem(
+            text = { Text("Extract") },
+            leadingIcon = { Icon(Icons.Outlined.Unarchive, null) },
+            onClick = {
+                close()
+                tools.extract(entries)
+            },
+        )
+    } else {
+        DropdownMenuItem(
+            text = { Text("Compress to ZIP") },
+            leadingIcon = { Icon(Icons.Outlined.FolderZip, null) },
+            onClick = {
+                close()
+                tools.compress(entries)
+            },
+        )
+    }
+    val isLocked = locked
+    if (pdf != null && isLocked != null) {
+        DropdownMenuItem(
+            text = { Text(if (isLocked) "Unlock PDF" else "Lock PDF") },
+            leadingIcon = { Icon(if (isLocked) Icons.Outlined.LockOpen else Icons.Outlined.Lock, null) },
+            onClick = {
+                close()
+                tools.lockOrUnlock(pdf)
+            },
+        )
+    }
+}
 
 private fun keysBetween(entries: List<FileEntry>, fromKey: String, toKey: String): Set<String> {
     val from = entries.indexOfFirst { it.reference.stableKey == fromKey }
@@ -1174,23 +1206,7 @@ private fun FileListRow(
                             onClick = menuAction(actions.rename),
                         )
                     }
-                    if (!entry.isDirectory &&
-                        entry.reference.providerId == LocalStorageProvider.PROVIDER_ID &&
-                        entry.extension.equals("pdf", ignoreCase = true)
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Lock / Unlock PDF") },
-                            leadingIcon = { Icon(Icons.Outlined.Lock, null) },
-                            onClick = menuAction(actions.pdfLockUnlock),
-                        )
-                    }
-                    if (actions.isArchive(entry)) {
-                        DropdownMenuItem(
-                            text = { Text("Extract") },
-                            leadingIcon = { Icon(Icons.Outlined.Unarchive, null) },
-                            onClick = menuAction(actions.extract),
-                        )
-                    }
+                    FileToolItems(listOf(entry), actions.tools, close = { menuExpanded = false })
                     DropdownMenuItem(
                         text = { Text(if (isFavorite) "Remove Favorite" else "Add to Favorites") },
                         leadingIcon = { Icon(if (isFavorite) Icons.Outlined.Star else Icons.Outlined.StarOutline, null) },

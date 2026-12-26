@@ -298,13 +298,6 @@ fun batchTitle(firstItem: String?, files: Long): String {
     return if (firstItem.isNullOrBlank()) count else if (files <= 1L) firstItem else "$firstItem · $count"
 }
 
-/** A selection is named after its first item, plus how many others there are. */
-fun selectionTitle(names: List<String>): String = when (names.size) {
-    0 -> "Files"
-    1 -> names.first()
-    else -> "${names.first()} and ${names.size - 1} more"
-}
-
 /** The line under a connection that has ended: what finished and what didn't. */
 fun NearbyState.endedLine(): String {
     val finished = batches.filter { it.state == BatchState.DONE }.sumOf { it.files }
@@ -338,7 +331,14 @@ fun NearbyState.note(): NearbyNote {
         )
     }
     if (!everConnected) {
-        return NearbyNote(if (isSending) "Connecting" else "Ready to receive", "Waiting for the other device…", null)
+        return when {
+            !isSending && phase == NearbyPhase.WAITING ->
+                NearbyNote("Ready to receive", "${who.replaceFirstChar(Char::uppercaseChar)} wants to send you files", null)
+            !isSending -> NearbyNote("Ready to receive", "Waiting for a sender…", null)
+            phase == NearbyPhase.STARTING -> NearbyNote("Connecting to $who", "Reaching the receiver…", null)
+            phase == NearbyPhase.WAITING -> NearbyNote("Waiting for $who", "Waiting for them to accept…", null)
+            else -> NearbyNote("Ready to send", "Scan the receiver's code or tap the phones together", null)
+        }
     }
     val done = batches.filter { it.state == BatchState.DONE }.sumOf { it.files }
     val waiting = batches.count { it.state == BatchState.QUEUED }

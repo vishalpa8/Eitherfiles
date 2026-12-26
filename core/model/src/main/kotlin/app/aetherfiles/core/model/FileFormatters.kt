@@ -64,6 +64,13 @@ object FileFormatters {
 
     fun count(count: Int, noun: String): String = count(count.toLong(), noun)
 
+    /** A selection named after its first item, plus how many others there are. */
+    fun selectionTitle(names: List<String>): String = when (names.size) {
+        0 -> "Files"
+        1 -> names.first()
+        else -> "${names.first()} and ${names.size - 1} more"
+    }
+
     fun formatTimestamp(epochMs: Long, includeTime: Boolean = false): String {
         if (epochMs <= 0L) return "Unknown"
         val zoned = Instant.ofEpochMilli(epochMs).atZone(ZoneId.systemDefault())

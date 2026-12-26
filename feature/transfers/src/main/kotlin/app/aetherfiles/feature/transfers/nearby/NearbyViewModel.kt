@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.nearby.NearbyController
 import app.aetherfiles.core.nearby.NearbyState
+import app.aetherfiles.core.nearby.NearbySwitch
 import app.aetherfiles.core.nearby.StagedFiles
 import app.aetherfiles.core.storage.local.LocalStorageProvider
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -21,6 +22,8 @@ class NearbyViewModel @Inject constructor(private val controller: NearbyControll
         get() = controller.receiveDir.let { StorageReference(LocalStorageProvider.PROVIDER_ID, it.path, it.path) }
 
     fun directLinkPermissions(): List<String> = controller.directLinkPermissions()
+
+    suspend fun switchesOff(): List<NearbySwitch> = controller.switchesOff()
 
     fun startReceiving() {
         controller.startReceiving()

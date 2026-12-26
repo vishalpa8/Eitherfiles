@@ -79,7 +79,6 @@ import app.aetherfiles.feature.transfers.RecycleBinScreen
 import app.aetherfiles.feature.transfers.RecycleProgressOverlay
 import app.aetherfiles.feature.transfers.TransfersScreen
 import app.aetherfiles.feature.transfers.nearby.NearbyEntry
-import app.aetherfiles.feature.transfers.nearby.NearbyScreen
 import app.aetherfiles.feature.viewer.ArchiveViewerScreen
 import app.aetherfiles.feature.viewer.ImageViewerScreen
 import app.aetherfiles.feature.viewer.PdfViewerScreen
@@ -98,7 +97,6 @@ private enum class AppRoute {
     STORAGE_ANALYZER,
     DUPLICATES,
     VIEWER,
-    NEARBY,
 }
 
 private val fullScreenRoutes = setOf(
@@ -107,7 +105,6 @@ private val fullScreenRoutes = setOf(
     AppRoute.STORAGE_ANALYZER,
     AppRoute.DUPLICATES,
     AppRoute.VIEWER,
-    AppRoute.NEARBY,
 )
 
 /** A page inside the safe area, centred and no wider than [AetherLayout.MaxContentWidth] unless [fullWidth]. */
@@ -189,11 +186,6 @@ fun AetherAppRoot(
         pendingBrowseTarget = reference
         browseRequestId++
         navigateTo(AppRoute.BROWSE)
-    }
-
-    val openNearby: (NearbyEntry) -> Unit = { entry ->
-        nearbyEntry = entry
-        navigateTo(AppRoute.NEARBY)
     }
 
     val openFile: (FileEntry) -> Unit = { entry ->
@@ -417,13 +409,6 @@ fun AetherAppRoot(
                             onBack = ::navigateBack,
                             onOpenFile = openFile,
                         )
-                        AppRoute.NEARBY -> NearbyScreen(
-                            entry = nearbyEntry,
-                            onEntryHandled = { nearbyEntry = NearbyEntry.VIEW },
-                            onBack = ::navigateBack,
-                            onPickFiles = { navigateTo(AppRoute.BROWSE) },
-                            onOpenFolder = navigateToLocation,
-                        )
                         AppRoute.VIEWER -> {
                             val entry = viewedEntry
                             when {
@@ -513,12 +498,16 @@ fun AetherAppRoot(
                                     onOpenFileExternal = openFile,
                                     onSend = { entries ->
                                         navViewModel.sendNearby(entries)
-                                        openNearby(NearbyEntry.VIEW)
+                                        nearbyEntry = NearbyEntry.SEND
+                                        navigateTo(AppRoute.TRANSFERS)
                                     },
                                 )
                                 AppRoute.TRANSFERS -> TransfersScreen(
+                                    nearbyEntry = nearbyEntry,
+                                    onNearbyEntryHandled = { nearbyEntry = NearbyEntry.VIEW },
                                     onOpenDrawer = openDrawer,
-                                    onOpenNearby = openNearby,
+                                    onPickFiles = { navigateTo(AppRoute.BROWSE) },
+                                    onOpenFolder = navigateToLocation,
                                 )
                                 AppRoute.TOOLS -> ToolsAndSettingsScreen(
                                     appVersionName = appVersionName,

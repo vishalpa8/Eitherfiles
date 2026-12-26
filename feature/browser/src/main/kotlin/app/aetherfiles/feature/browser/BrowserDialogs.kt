@@ -343,17 +343,22 @@ internal fun CompressZipDialog(
 
 @Composable
 internal fun ExtractArchiveDialog(
-    archiveName: String,
+    archives: List<FileEntry>,
     onDismiss: () -> Unit,
     onExtract: (toSubfolder: Boolean) -> Unit,
 ) {
     val palette = AetherTheme.palette
     AetherDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Extract archive", color = palette.inkPrimary) },
+        title = {
+            Text(
+                if (archives.size == 1) "Extract archive" else "Extract ${FileFormatters.count(archives.size, "archive")}",
+                color = palette.inkPrimary,
+            )
+        },
         text = {
             Text(
-                text = archiveName,
+                text = FileFormatters.selectionTitle(archives.map { it.name }),
                 style = MaterialTheme.typography.bodyMedium,
                 color = palette.inkSecondary,
                 maxLines = 2,

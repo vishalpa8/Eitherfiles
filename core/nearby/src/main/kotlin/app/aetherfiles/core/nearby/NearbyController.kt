@@ -3,13 +3,17 @@ package app.aetherfiles.core.nearby
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.media.MediaScannerConnection
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
 import app.aetherfiles.core.model.FileChangeNotifier
 import app.aetherfiles.core.model.FileEntry
+import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.storage.StorageRegistry
 import app.aetherfiles.core.storage.local.LocalStorageProvider
@@ -77,6 +81,26 @@ class NearbyController @Inject internal constructor(
             listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
         }.filterNot(::granted)
 
+    /**
+     * Switches the person has to turn on before a transfer can start: Wi-Fi always, and Location
+     * on versions where Wi-Fi Direct needs it. Wi-Fi takes a moment to come up after being
+     * turned on, so a radio still starting is waited for.
+     */
+    suspend fun switchesOff(): List<NearbySwitch> {
+        val wifi = context.getSystemService(WifiManager::class.java)
+        var tries = 0
+        while (wifi?.wifiState == WifiManager.WIFI_STATE_ENABLING && tries++ < WIFI_SETTLE_TRIES) delay(WIFI_SETTLE_MS)
+        val location = context.getSystemService(LocationManager::class.java)
+        return buildList {
+            if (wifi != null && !wifi.isWifiEnabled) add(NearbySwitch.WIFI)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
+                location != null && !LocationManagerCompat.isLocationEnabled(location)
+            ) {
+                add(NearbySwitch.LOCATION)
+            }
+        }
+    }
+
     fun startReceiving() = scope.launch {
         if (_state.value.phase.isOpen) end()
         _state.value = NearbyState(role = NearbyRole.RECEIVE, phase = NearbyPhase.STARTING)
@@ -140,7 +164,7 @@ class NearbyController @Inject internal constructor(
     /** Sends browser items: files, and folders with everything inside, from this device's storage. */
     fun send(entries: List<FileEntry>) = scope.launch {
         val paths = entries.mapNotNull { storage.localPathOf(it.reference) }
-        send(paths, selectionTitle(entries.map { it.name }))
+        send(paths, FileFormatters.selectionTitle(entries.map { it.name }))
     }
 
     /** Sends files and folders (absolute paths), or keeps them until a connection is open. */
@@ -164,13 +188,17 @@ class NearbyController @Inject internal constructor(
     }
 
     /**
-     * Ends the connection; the other device is told. Receive closes at once, and a Send
-     * that never reached anyone just closes, with the files it was holding.
+     * Ends the connection; the other device is told. One that never reached anyone just
+     * closes, with the files it was holding, so Send and Receive show again.
      */
     fun disconnect() = scope.launch {
         val state = _state.value
         when {
             state.isSending && state.phase == NearbyPhase.READY -> _state.value = NearbyState()
+            state.phase.isOpen && !state.everConnected -> {
+                end()
+                _state.value = NearbyState()
+            }
             state.phase.isOpen -> end()
             else -> dismiss()
         }
@@ -319,5 +347,10 @@ class NearbyController @Inject internal constructor(
         const val RECEIVE_FOLDER = "Aether Files"
         const val NOTIFY_INTERVAL_MS = 1_000L
         const val RECEIVE_IDLE_MS = 10 * 60_000L
+        const val WIFI_SETTLE_TRIES = 30
+        const val WIFI_SETTLE_MS = 100L
     }
 }
+
+/** A system switch a nearby transfer can't work without. */
+enum class NearbySwitch { WIFI, LOCATION }

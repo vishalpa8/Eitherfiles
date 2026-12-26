@@ -10,10 +10,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Cancel
-import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -21,9 +18,11 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
@@ -46,29 +45,49 @@ import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.OperationJournalRecord
 import app.aetherfiles.core.model.OperationProgress
 import app.aetherfiles.core.model.OperationStatus
-import app.aetherfiles.core.nearby.NearbyState
-import app.aetherfiles.core.nearby.endedLine
-import app.aetherfiles.core.nearby.note
+import app.aetherfiles.core.model.StorageReference
+import app.aetherfiles.feature.transfers.nearby.BatchRow
 import app.aetherfiles.feature.transfers.nearby.NearbyEntry
+import app.aetherfiles.feature.transfers.nearby.NearbyViewModel
+import app.aetherfiles.feature.transfers.nearby.nearbyItems
+import app.aetherfiles.feature.transfers.nearby.rememberNearbyUi
+import app.aetherfiles.feature.transfers.nearby.statusLine
 
+/**
+ * Everything that moves files, in one place: Send and Receive with a nearby device at the top,
+ * then one list of nearby batches and copy and move operations.
+ */
 @Composable
 fun TransfersScreen(
+    nearbyEntry: NearbyEntry,
+    onNearbyEntryHandled: () -> Unit,
     onOpenDrawer: () -> Unit,
-    onOpenNearby: (NearbyEntry) -> Unit,
+    onPickFiles: () -> Unit,
+    onOpenFolder: (StorageReference) -> Unit,
     modifier: Modifier = Modifier,
     viewModel: TransfersViewModel = hiltViewModel(),
+    nearbyViewModel: NearbyViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+    val nearby = rememberNearbyUi(
+        entry = nearbyEntry,
+        onEntryHandled = onNearbyEntryHandled,
+        onPickFiles = onPickFiles,
+        onOpenFolder = onOpenFolder,
+        snackbar = snackbar,
+        viewModel = nearbyViewModel,
+    )
+    val batches = nearby.state.batches
 
     AetherTabPage(
         title = "Transfers",
-        subtitle = "Send nearby, copy, move and resume",
+        subtitle = nearby.state.statusLine() ?: "Send, receive, copy and move",
         onOpenMenu = onOpenDrawer,
         modifier = modifier,
+        snackbarHostState = snackbar,
     ) {
-        item(key = "nearby") {
-            NearbyCard(state = state.nearby, onOpen = onOpenNearby)
-        }
+        nearbyItems(nearby)
 
         if (state.recoveredCount > 0) {
             item(key = "recovery_banner") {
@@ -81,98 +100,35 @@ fun TransfersScreen(
             }
         }
 
-        if (state.activeOperations.isNotEmpty()) {
-            item(key = "active_header") {
-                AetherSectionHeader(title = "In Progress (${state.activeOperations.size})")
-            }
-            items(state.activeOperations, key = { "active_${it.operationId}" }) { op ->
-                ActiveTransferCard(
-                    progress = op,
-                    onPause = { viewModel.pauseOperation(op.operationId) },
-                    onCancel = { viewModel.cancelOperation(op.operationId) },
-                )
-            }
-        }
-
-        if (state.pendingOperations.isNotEmpty()) {
-            item(key = "pending_header") {
-                AetherSectionHeader(title = "Paused & Attention Needed")
-            }
-            items(state.pendingOperations, key = { "pending_${it.id}" }) { record ->
-                ActionableTransferCard(
-                    record = record,
-                    onResume = { viewModel.resumeOperation(record.id) },
-                    onRetry = { viewModel.retryOperation(record.id) },
-                    onDismiss = { viewModel.cancelOperation(record.id) },
-                )
-            }
-        }
-
-        if (state.activeOperations.isEmpty() && state.pendingOperations.isEmpty()) {
+        if (state.activeOperations.isEmpty() && state.pendingOperations.isEmpty() && batches.isEmpty()) {
             item(key = "empty") {
                 AetherEmptyState(
-                    title = "No copy or move running",
-                    subtitle = "Running or paused copy and move operations appear here while in progress.",
+                    title = "Nothing moving right now",
+                    subtitle = "Files you send, receive, copy or move show here while they go.",
                     icon = Icons.Outlined.SwapHoriz,
                 )
             }
+            return@AetherTabPage
         }
-    }
-}
 
-/** Send and Receive with a nearby device; while a connection is open, a live summary that opens it. */
-@Composable
-private fun NearbyCard(state: NearbyState, onOpen: (NearbyEntry) -> Unit) {
-    val palette = AetherTheme.palette
-    if (state.role == null) {
-        AetherCard {
-            Text("Send to a nearby device", style = MaterialTheme.typography.titleMedium, color = palette.inkPrimary)
-            Text(
-                text = "Phone to phone over Wi-Fi, no internet needed. Works with Aether Files and Nearvolt.",
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.inkSecondary,
+        item(key = "activity_header") { AetherSectionHeader(title = "Activity") }
+        items(state.activeOperations, key = { "active_${it.operationId}" }) { op ->
+            ActiveTransferCard(
+                progress = op,
+                onPause = { viewModel.pauseOperation(op.operationId) },
+                onCancel = { viewModel.cancelOperation(op.operationId) },
             )
-            Spacer(modifier = Modifier.height(AetherSpacing.sm))
-            Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
-                AetherButton(onClick = { onOpen(NearbyEntry.SEND) }) {
-                    Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(AetherSpacing.xxs))
-                    Text("Send")
-                }
-                AetherOutlinedButton(onClick = { onOpen(NearbyEntry.RECEIVE) }) {
-                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp), tint = palette.accent)
-                    Spacer(modifier = Modifier.width(AetherSpacing.xxs))
-                    Text("Receive", color = palette.accent)
-                }
-            }
         }
-        return
-    }
-    val note = state.note()
-    AetherCard(elevated = true, onClick = { onOpen(NearbyEntry.VIEW) }) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (state.phase.isOpen) note.title else if (state.isSending) "Sending ended" else "Receiving ended",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = palette.inkPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = if (state.phase.isOpen) note.text else state.error ?: state.endedLine(),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.inkSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = "Open", tint = palette.inkSecondary)
+        items(batches, key = { "batch_${it.id}" }) { batch ->
+            BatchRow(batch = batch, sending = nearby.state.isSending, onCancel = { nearby.cancelBatch(batch.id) })
         }
-        val percent = note.percent
-        if (state.phase.isOpen && percent != null) {
-            Spacer(modifier = Modifier.height(AetherSpacing.xs))
-            AetherProgressBar(fraction = if (percent < 0) null else percent / 100f)
+        items(state.pendingOperations, key = { "pending_${it.id}" }) { record ->
+            ActionableTransferCard(
+                record = record,
+                onResume = { viewModel.resumeOperation(record.id) },
+                onRetry = { viewModel.retryOperation(record.id) },
+                onDismiss = { viewModel.cancelOperation(record.id) },
+            )
         }
     }
 }

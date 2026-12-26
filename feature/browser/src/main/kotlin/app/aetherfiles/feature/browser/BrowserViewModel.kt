@@ -125,6 +125,8 @@ data class ExtractPasswordPrompt(
     val entry: FileEntry,
     val toSubfolder: Boolean,
     val error: String? = null,
+    /** Archives picked together with this one, extracted after it. */
+    val remaining: List<FileEntry> = emptyList(),
 )
 
 @HiltViewModel
@@ -748,44 +750,90 @@ class BrowserViewModel @Inject constructor(
         }
     }
 
-    fun extractArchive(paneId: PaneId, entry: FileEntry, toSubfolder: Boolean, password: String? = null) {
+    /**
+     * Extracts [entries] one after another; [firstPassword] opens the first. A locked archive pauses
+     * the run on a password prompt that holds the rest, so answering or skipping it carries on.
+     */
+    fun extractArchives(paneId: PaneId, entries: List<FileEntry>, toSubfolder: Boolean, firstPassword: String? = null) {
         val dir = _uiState.value.pane(paneId).currentDirectory ?: return
-        if (entry.reference.providerId != LocalStorageProvider.PROVIDER_ID) return
-        val archiveFile = File(entry.reference.id)
-        val parentDir = archiveFile.parentFile ?: File(dir.id)
-        val destDir = if (toSubfolder) {
-            FileFormatters.uniqueSibling(parentDir, archiveEngine.defaultExtractFolderName(archiveFile.name), isDirectory = true)
-        } else {
-            parentDir
-        }
-
-        _uiState.update { it.copy(pendingExtractPassword = null, toolBusyMessage = "Extracting ${entry.name}…") }
+        val archives = entries.filter(::isArchiveEntry)
+        _uiState.update { it.copy(pendingExtractPassword = null) }
+        if (archives.isEmpty()) return
         clearSelection(paneId)
         viewModelScope.launch {
-            runCatching {
-                archiveEngine.extract(archiveFile, destDir, password = password)
-            }.onSuccess { count ->
-                _uiState.update { it.copy(toolBusyMessage = null) }
-                showMessage("Extracted ${FileFormatters.count(count, "file")}.")
-                openDirectory(paneId, dir, preserveFilter = true)
-            }.onFailure { err ->
-                _uiState.update { it.copy(toolBusyMessage = null) }
-                when (err) {
-                    is ArchiveException.PasswordRequired -> _uiState.update {
-                        it.copy(pendingExtractPassword = ExtractPasswordPrompt(paneId, entry, toSubfolder, error = null))
+            var extracted = 0
+            var files = 0
+            var failure: String? = null
+            for ((index, entry) in archives.withIndex()) {
+                _uiState.update { it.copy(toolBusyMessage = "Extracting ${entry.name}…") }
+                val archive = File(entry.reference.id)
+                val parent = archive.parentFile ?: File(dir.id)
+                val result = runCatching {
+                    val dest = if (toSubfolder) {
+                        FileFormatters.uniqueSibling(parent, archiveEngine.defaultExtractFolderName(archive.name), isDirectory = true)
+                    } else {
+                        parent
                     }
-                    is ArchiveException.WrongPassword -> _uiState.update {
-                        it.copy(pendingExtractPassword = ExtractPasswordPrompt(paneId, entry, toSubfolder, error = "Incorrect password."))
+                    archiveEngine.extract(archive, dest, password = firstPassword.takeIf { index == 0 })
+                }
+                val error = result.exceptionOrNull()
+                if (error is ArchiveException.PasswordRequired || error is ArchiveException.WrongPassword) {
+                    _uiState.update {
+                        it.copy(
+                            toolBusyMessage = null,
+                            pendingExtractPassword = ExtractPasswordPrompt(
+                                paneId = paneId,
+                                entry = entry,
+                                toSubfolder = toSubfolder,
+                                error = "Incorrect password.".takeIf { error is ArchiveException.WrongPassword },
+                                remaining = archives.drop(index + 1),
+                            ),
+                        )
                     }
-                    else -> showMessage(err.message ?: "Extraction failed.")
+                    if (extracted > 0) openDirectory(paneId, dir, preserveFilter = true)
+                    return@launch
+                }
+                if (error == null) {
+                    extracted++
+                    files += result.getOrThrow()
+                } else {
+                    failure = error.message ?: "Couldn't extract ${entry.name}."
                 }
             }
+            _uiState.update { it.copy(toolBusyMessage = null) }
+            val failed = failure
+            showMessage(
+                when {
+                    failed != null && extracted == 0 -> failed
+                    failed != null -> "Extracted ${FileFormatters.count(extracted, "archive")}. $failed"
+                    archives.size == 1 -> "Extracted ${FileFormatters.count(files, "file")}."
+                    else -> "Extracted ${FileFormatters.count(extracted, "archive")} (${FileFormatters.count(files, "file")})."
+                },
+            )
+            openDirectory(paneId, dir, preserveFilter = true)
         }
     }
 
+    /** Skips the locked archive; the ones queued after it are still extracted. */
     fun dismissExtractPasswordPrompt() {
+        val prompt = _uiState.value.pendingExtractPassword ?: return
         _uiState.update { it.copy(pendingExtractPassword = null) }
+        if (prompt.remaining.isNotEmpty()) extractArchives(prompt.paneId, prompt.remaining, prompt.toSubfolder)
     }
+
+    fun submitExtractPassword(password: String) {
+        val prompt = _uiState.value.pendingExtractPassword ?: return
+        extractArchives(prompt.paneId, listOf(prompt.entry) + prompt.remaining, prompt.toSubfolder, firstPassword = password)
+    }
+
+    fun isLocalPdf(entry: FileEntry): Boolean =
+        !entry.isDirectory &&
+            entry.reference.providerId == LocalStorageProvider.PROVIDER_ID &&
+            entry.extension.equals("pdf", ignoreCase = true)
+
+    /** Whether a local PDF is password-locked, or null when it can't be read. Cached per file version. */
+    suspend fun isPdfLocked(entry: FileEntry): Boolean? =
+        if (!isLocalPdf(entry)) null else runCatching { pdfEngine.inspect(File(entry.reference.id)).isEncrypted }.getOrNull()
 
     fun mergePdfs(paneId: PaneId, entries: List<FileEntry>, outputName: String) {
         val dir = _uiState.value.pane(paneId).currentDirectory ?: return

@@ -1,3 +1,8 @@
+# ML Kit (Google's code scanner) creates its component registrars by reflection. The rule shipped
+# with firebase-components keeps the classes but not their constructors, which R8 full mode then
+# removes, and the scanner crashes the app the moment it opens.
+-keep class * implements com.google.firebase.components.ComponentRegistrar { <init>(); }
+
 # Keep Room & Hilt generated classes
 -keep class * extends androidx.room.RoomDatabase
 -dontwarn androidx.room.paging.**
