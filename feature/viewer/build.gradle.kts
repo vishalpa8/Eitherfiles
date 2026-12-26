@@ -42,6 +42,7 @@ dependencies {
     implementation(project(":core:indexing"))
     implementation(project(":core:archive"))
     implementation(project(":core:pdf"))
+    implementation(project(":core:operations"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.exifinterface)

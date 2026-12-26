@@ -9,9 +9,11 @@ import app.aetherfiles.core.archive.ArchiveFormat
 import app.aetherfiles.core.indexing.FileIndexer
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.StorageReference
+import app.aetherfiles.core.operations.ToolJobRunner
 import app.aetherfiles.core.storage.local.LocalStorageProvider
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,6 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
 
@@ -46,6 +49,7 @@ data class ArchiveViewerUiState(
 class ArchiveViewerViewModel @Inject constructor(
     private val archiveEngine: ArchiveEngine,
     private val fileIndexer: FileIndexer,
+    private val toolJobs: ToolJobRunner,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ArchiveViewerUiState())
@@ -78,22 +82,26 @@ class ArchiveViewerViewModel @Inject constructor(
             _uiState.update { it.copy(needsPassword = true, passwordError = null) }
             return
         }
-        val destDir = if (toSubfolder) {
-            FileFormatters.uniqueSibling(parent, archiveEngine.defaultExtractFolderName(file.name), isDirectory = true)
-        } else {
-            parent
-        }
+        if (_uiState.value.isExtracting) return
 
         viewModelScope.launch {
             _uiState.update { it.copy(isExtracting = true, extractProgressText = "Extracting…", passwordError = null) }
+            var destDir = parent
             runCatching {
-                archiveEngine.extract(file, destDir, password = pwd) { progress ->
-                    val label = if (progress.totalEntries > 0) {
-                        "Extracting ${progress.processedEntries} / ${progress.totalEntries} · ${progress.currentEntry}"
-                    } else {
-                        "Extracting ${progress.processedEntries} · ${progress.currentEntry}"
+                toolJobs.run("Extract ${file.name}") {
+                    if (toSubfolder) {
+                        destDir = withContext(Dispatchers.IO) {
+                            FileFormatters.uniqueSibling(parent, archiveEngine.defaultExtractFolderName(file.name), isDirectory = true)
+                        }
                     }
-                    _uiState.update { it.copy(extractProgressText = label) }
+                    archiveEngine.extract(file, destDir, password = pwd) { progress ->
+                        val label = if (progress.totalEntries > 0) {
+                            "Extracting ${progress.processedEntries} / ${progress.totalEntries} · ${progress.currentEntry}"
+                        } else {
+                            "Extracting ${progress.processedEntries} · ${progress.currentEntry}"
+                        }
+                        _uiState.update { it.copy(extractProgressText = label) }
+                    }
                 }
             }.onSuccess { count ->
                 parent.absolutePath.let(fileIndexer::refreshDirectory)

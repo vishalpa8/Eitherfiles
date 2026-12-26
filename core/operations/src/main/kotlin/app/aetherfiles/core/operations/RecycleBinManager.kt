@@ -13,8 +13,10 @@ import app.aetherfiles.core.model.TrashItem
 import app.aetherfiles.core.storage.local.LocalRootDiscoverer
 import app.aetherfiles.core.storage.local.LocalStorageProvider
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -113,6 +115,8 @@ class RecycleBinManager(
     // Unlinking on shared storage goes through FUSE, so several in flight finish far sooner than one at a time.
     private val deleteDispatcher = ioDispatcher.limitedParallelism(DELETE_WORKERS)
 
+    private val stagingIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
     private val _progress = MutableStateFlow<Map<String, RecycleProgress>>(emptyMap())
 
     /** Running Recycle Bin jobs keyed by job id; a job disappears once it finishes or fails. */
@@ -151,44 +155,55 @@ class RecycleBinManager(
                 val binRoot = if (isLocal) trashRootProvider.trashRootFor(File(entry.reference.id)) else fallbackRoot
                 val stagingContainer = File(binRoot, itemId)
                 val payloadTarget = File(stagingContainer, "payload")
+                val item = TrashItem(
+                    id = itemId,
+                    originalReference = entry.reference,
+                    originalParentReference = entry.parentReference,
+                    originalName = entry.name,
+                    trashedLocalPath = payloadTarget.absolutePath,
+                    isDirectory = entry.isDirectory,
+                    sizeBytes = entry.sizeBytes.coerceAtLeast(0L),
+                    mimeType = entry.mimeType,
+                    deletedAtEpochMs = now,
+                    expiresAtEpochMs = expiresAt,
+                )
+                var registered = false
 
                 try {
                     if (isLocal && isInsideBin(File(entry.reference.id))) {
                         throw IOException("'${entry.name}' is part of the Recycle Bin.")
                     }
                     if (!stagingContainer.mkdirs()) throw IOException("Unable to prepare the Recycle Bin for '${entry.name}'.")
-                    val copiedSize = stageIntoTrash(entry, payloadTarget, tracker)
-                    val item = TrashItem(
-                        id = itemId,
-                        originalReference = entry.reference,
-                        originalParentReference = entry.parentReference,
-                        originalName = entry.name,
-                        trashedLocalPath = payloadTarget.absolutePath,
-                        isDirectory = entry.isDirectory,
-                        sizeBytes = copiedSize ?: entry.sizeBytes.coerceAtLeast(0L),
-                        mimeType = entry.mimeType,
-                        deletedAtEpochMs = now,
-                        expiresAtEpochMs = expiresAt,
-                    )
-                    // Visible in the bin and gone from its folder right away; the real size follows.
+                    stagingIds += itemId
+                    // Recorded before anything moves: a crash mid-move then leaves an entry that owns the
+                    // payload, never an unclaimed bin folder that emptying the bin would delete.
                     trashStore.upsert(item)
+                    registered = true
+                    val staged = stageIntoTrash(entry, payloadTarget, binRoot, tracker)
                     succeeded++
                     changeNotifier.notifyChanged(listOf(entry.parentReference))
+                    staged.leftover?.let { reason -> failures += OperationItemFailure(entry.reference, entry.name, reason) }
                     // Past this point the item is safely binned; a sizing hiccup must not undo that.
-                    if (copiedSize == null) {
-                        runCatching {
-                            val moved = measureLocal(payloadTarget)
-                            tracker.addTotals(moved, completed = true)
-                            if (moved.bytes != item.sizeBytes) trashStore.upsert(item.copy(sizeBytes = moved.bytes))
-                        }
+                    runCatching {
+                        val bytes = staged.copiedBytes ?: measureLocal(payloadTarget).also {
+                            tracker.addTotals(it, completed = true)
+                        }.bytes
+                        if (bytes != item.sizeBytes) trashStore.upsert(item.copy(sizeBytes = bytes))
                     }
                 } catch (err: Throwable) {
-                    runCatching { deleteRecursively(stagingContainer) }
+                    // Staging only throws while the original is still complete, so the bin copy can go.
+                    withContext(NonCancellable) {
+                        runCatching { deleteRecursively(stagingContainer) }
+                        if (registered) runCatching { trashStore.deleteById(itemId) }
+                    }
+                    if (err is CancellationException) throw err
                     failures += OperationItemFailure(
                         sourceReference = entry.reference,
                         itemName = entry.name,
                         reason = err.message ?: "Unable to move '${entry.name}' to Recycle Bin.",
                     )
+                } finally {
+                    stagingIds -= itemId
                 }
             }
         }
@@ -255,14 +270,32 @@ class RecycleBinManager(
                     val destFile = File(File(destParent.id), item.originalName)
                     if (destFile.exists()) throw RestoreConflictException(destFile.name, folderLabel(destParent))
                     if (!tryFastMove(staged, destFile)) {
-                        tracker.addTotals(measureLocal(staged))
-                        copyLocalRecursive(staged, destFile, tracker)
-                        deleteRecursively(staged)
+                        val measure = measureLocal(staged)
+                        ensureFreeSpace(File(destParent.id), measure.bytes, "restore '${item.originalName}'")
+                        tracker.addTotals(measure)
+                        try {
+                            copyLocalRecursive(staged, destFile, tracker)
+                        } catch (err: Throwable) {
+                            // The bin copy is untouched; don't leave a half-restored item behind.
+                            withContext(NonCancellable) { runCatching { deleteRecursively(destFile) } }
+                            throw err
+                        }
+                        runCatching { deleteRecursively(staged) }
                     }
                     StorageReference(LocalStorageProvider.PROVIDER_ID, destFile.absolutePath, destFile.absolutePath)
                 } else {
                     tracker.addTotals(measureLocal(staged))
-                    copyLocalTreeToProvider(staged, dstProvider, destParent, item.originalName, item.mimeType, tracker)
+                    try {
+                        copyLocalTreeToProvider(staged, dstProvider, destParent, item.originalName, item.mimeType, tracker)
+                    } catch (err: Throwable) {
+                        withContext(NonCancellable) {
+                            // Nothing had this name before the restore, so whatever has it now is the partial copy.
+                            dstProvider.resolveChild(destParent, item.originalName)
+                                ?.takeIf { dstProvider.exists(it) }
+                                ?.let { runCatching { dstProvider.delete(it) } }
+                        }
+                        throw err
+                    }
                 }
 
                 // Cleanup trash container and DB entry only after successful restore.
@@ -287,8 +320,10 @@ class RecycleBinManager(
     }
 
     suspend fun emptyTrash(): Int = withContext(ioDispatcher) {
-        val all = trashStore.getAll()
-        trashStore.deleteAll()
+        // Items still being moved in stay: their files are only partly in the bin yet.
+        val staging = stagingIds.toSet()
+        val all = trashStore.getAll().filterNot { it.id in staging }
+        if (staging.isEmpty()) trashStore.deleteAll() else all.forEach { trashStore.deleteById(it.id) }
         withProgress(UUID.randomUUID().toString(), RecycleProgress.Kind.DELETE, "Emptying Recycle Bin") { tracker ->
             tracker.addTotals(LocalMeasure(all.sumOf { it.sizeBytes.coerceAtLeast(0L) }, 0))
             purgeContainers(all.map(::containerOf) + leftoverContainers(), tracker)
@@ -398,25 +433,101 @@ class RecycleBinManager(
     private suspend fun stageIntoTrash(
         entry: FileEntry,
         payloadTarget: File,
+        binRoot: File,
         tracker: ProgressTracker,
-    ): Long? {
+    ): StagingOutcome {
         if (entry.reference.providerId == LocalStorageProvider.PROVIDER_ID) {
             val src = File(entry.reference.id)
             if (!src.exists()) throw IOException("Source no longer exists: ${entry.name}")
-            if (tryFastMove(src, payloadTarget)) return null
+            if (tryFastMove(src, payloadTarget)) return StagingOutcome(copiedBytes = null, leftover = null)
             val measure = measureLocal(src)
+            ensureFreeSpace(binRoot, measure.bytes, "keep '${entry.name}' in the Recycle Bin")
             tracker.addTotals(measure)
             copyLocalRecursive(src, payloadTarget, tracker)
-            deleteRecursively(src)
-            return measure.bytes
+            val removal = withContext(NonCancellable) { Removal().also { removeCopiedLocal(src, payloadTarget, it) } }
+            return StagingOutcome(measure.bytes, leftoverReason(entry, removal))
         }
 
         // Cross-provider (SAF / MediaStore): stream into trash staging first, verify, then delete source.
         val provider = providerLookup.providerFor(entry.reference.providerId)
+        ensureFreeSpace(binRoot, entry.sizeBytes, "keep '${entry.name}' in the Recycle Bin")
         tracker.addTotals(LocalMeasure(entry.sizeBytes.coerceAtLeast(0L), 1))
         val stagedBytes = copyProviderTreeToLocal(provider, entry, payloadTarget, tracker)
-        provider.delete(entry.reference).getOrThrow()
-        return stagedBytes
+        val removal = withContext(NonCancellable) { Removal().also { removeCopiedFromProvider(provider, entry, payloadTarget, it) } }
+        return StagingOutcome(stagedBytes, leftoverReason(entry, removal))
+    }
+
+    /**
+     * Nothing removed means the original is whole, so the move simply failed (the bin copy is undone).
+     * Once part of it is gone, the bin copy is the only copy of that part and is kept.
+     */
+    private fun leftoverReason(entry: FileEntry, removal: Removal): String? = when {
+        removal.left == 0 -> null
+        removal.removed == 0 -> throw IOException("Couldn't remove '${entry.name}' from its folder, so it wasn't moved to the Recycle Bin.")
+        else -> "Moved '${entry.name}' to Recycle Bin, but ${FileFormatters.count(removal.left, "item")} stayed in the original folder " +
+            "(added or changed during the move, or protected)."
+    }
+
+    /**
+     * Deletes the originals the bin copy holds, file by file. Files added or changed while copying
+     * aren't in the copy (or differ in size) and stay where they are; folders go only once empty.
+     */
+    private fun removeCopiedLocal(source: File, copy: File, removal: Removal) {
+        if (source.isDirectory && !isSymlink(source)) {
+            source.listFiles()?.forEach { child -> removeCopiedLocal(child, File(copy, child.name), removal) }
+            if (runCatching { Files.delete(source.toPath()) }.isSuccess) removal.removed++ else if (source.exists()) removal.left++
+            return
+        }
+        if (!copy.exists() || (copy.isFile && copy.length() != source.length())) {
+            removal.left++
+            return
+        }
+        if (runCatching { Files.deleteIfExists(source.toPath()) }.isSuccess) removal.removed++ else removal.left++
+    }
+
+    private suspend fun removeCopiedFromProvider(
+        provider: app.aetherfiles.core.model.StorageProvider,
+        entry: FileEntry,
+        copy: File,
+        removal: Removal,
+    ) {
+        if (entry.isDirectory) {
+            val children = provider.listChildren(entry.reference, showHidden = true).getOrElse {
+                removal.left++
+                return
+            }
+            val leftBefore = removal.left
+            for (child in children) {
+                val name = safeChildName(child.name)
+                if (name == null) {
+                    removal.left++
+                    continue
+                }
+                removeCopiedFromProvider(provider, child, File(copy, name), removal)
+            }
+            if (removal.left == leftBefore && provider.deleteEmptyDirectory(entry.reference).isSuccess) removal.removed++ else removal.left++
+            return
+        }
+        if (!copy.isFile || (entry.sizeBytes > 0L && copy.length() != entry.sizeBytes)) {
+            removal.left++
+            return
+        }
+        if (provider.delete(entry.reference).isSuccess) removal.removed++ else removal.left++
+    }
+
+    /** A provider-supplied name used as a local file name; anything that could leave the folder is refused. */
+    private fun safeChildName(name: String): String? =
+        FileFormatters.validateFileName(name).getOrNull()?.takeIf { it == name }
+
+    private fun ensureFreeSpace(dir: File, neededBytes: Long, purpose: String) {
+        if (neededBytes <= 0L) return
+        val usable = runCatching { dir.usableSpace }.getOrDefault(0L)
+        if (usable in 1 until neededBytes) {
+            throw IOException(
+                "Not enough free space to $purpose: needs ${FileFormatters.formatBytes(neededBytes)}, " +
+                    "${FileFormatters.formatBytes(usable)} free.",
+            )
+        }
     }
 
     // A bare rename only: it fails across volumes instead of silently copying, and the caller then
@@ -453,11 +564,15 @@ class RecycleBinManager(
         tracker: ProgressTracker,
     ): Long {
         if (entry.isDirectory) {
-            destination.mkdirs()
+            if (!destination.isDirectory && !destination.mkdirs()) {
+                throw IOException("Unable to create staging directory: ${destination.path}")
+            }
             var total = 0L
             val children = provider.listChildren(entry.reference, showHidden = true).getOrThrow()
             for (child in children) {
-                total += copyProviderTreeToLocal(provider, child, File(destination, child.name), tracker)
+                val name = safeChildName(child.name)
+                    ?: throw IOException("'${entry.name}' contains an item with an unsafe name (${child.name}).")
+                total += copyProviderTreeToLocal(provider, child, File(destination, name), tracker)
             }
             return total
         }
@@ -488,10 +603,13 @@ class RecycleBinManager(
             return createdDir.reference
         }
         val createdFile = dstProvider.createFile(dstParent, targetName, mimeType ?: "application/octet-stream").getOrThrow()
-        Files.newInputStream(localSource.toPath()).use { input ->
+        val written = Files.newInputStream(localSource.toPath()).use { input ->
             dstProvider.openOutputStream(createdFile.reference, append = false).getOrThrow().use { output ->
                 copier.copy(input, output, onBytesDelta = tracker::addBytes)
             }
+        }
+        if (written != localSource.length()) {
+            throw IOException("Incomplete restore of '${localSource.name}' ($written of ${localSource.length()} bytes).")
         }
         tracker.addItems(1)
         return createdFile.reference
@@ -539,6 +657,11 @@ class RecycleBinManager(
     }
 
     private data class LocalMeasure(val bytes: Long, val files: Int)
+
+    /** [copiedBytes] is null after a same-volume rename, which measures nothing. */
+    private data class StagingOutcome(val copiedBytes: Long?, val leftover: String?)
+
+    private class Removal(var removed: Int = 0, var left: Int = 0)
 
     private inner class ProgressTracker(@Volatile private var state: RecycleProgress) {
         private var lastPublishMs = 0L

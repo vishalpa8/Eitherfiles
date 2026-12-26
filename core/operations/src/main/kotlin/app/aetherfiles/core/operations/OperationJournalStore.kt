@@ -70,6 +70,9 @@ interface OperationJournalStore {
     suspend fun deleteRecord(operationId: String)
 
     suspend fun clearFinishedHistory()
+
+    /** Removes completed and cancelled records, and failed ones last touched before [olderThanEpochMs]. */
+    suspend fun pruneFinishedHistory(olderThanEpochMs: Long)
 }
 
 @Singleton
@@ -175,6 +178,10 @@ class RoomOperationJournalStore @Inject constructor(
 
     override suspend fun clearFinishedHistory() {
         dao.clearFinishedHistory()
+    }
+
+    override suspend fun pruneFinishedHistory(olderThanEpochMs: Long) {
+        dao.pruneFinishedHistory(olderThanEpochMs)
     }
 }
 

@@ -110,8 +110,14 @@ object FileFormatters {
         if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\u0000')) {
             return Result.failure(IllegalArgumentException("Name contains invalid path characters."))
         }
+        // Android file systems cap a name at 255 bytes of UTF-8, so emoji and CJK names hit it well before 255 characters.
+        if (trimmed.toByteArray(Charsets.UTF_8).size > MAX_NAME_BYTES) {
+            return Result.failure(IllegalArgumentException("Name is too long. Use a shorter name."))
+        }
         return Result.success(trimmed)
     }
+
+    const val MAX_NAME_BYTES = 255
 
     /**
      * Generates a collision-free name such as `report (1).pdf` or `Photos (2)`.

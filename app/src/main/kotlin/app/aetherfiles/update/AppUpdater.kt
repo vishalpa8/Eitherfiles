@@ -20,6 +20,7 @@ import app.aetherfiles.core.model.AppUpdateState
 import app.aetherfiles.core.nearby.NearbyService
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.operations.RecycleBinManager
+import app.aetherfiles.core.operations.ToolJobRunner
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -53,6 +54,7 @@ class AppUpdater @Inject constructor(
     @ApplicationContext private val context: Context,
     private val operationEngine: FileOperationEngine,
     private val recycleBin: RecycleBinManager,
+    private val toolJobs: ToolJobRunner,
 ) : AppUpdateManager {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -185,6 +187,7 @@ class AppUpdater @Inject constructor(
     private fun isBusy(): Boolean =
         operationEngine.activeOperations.value.isNotEmpty() ||
             recycleBin.progress.value.isNotEmpty() ||
+            toolJobs.running.value.isNotEmpty() ||
             NearbyService.active
 
     /**

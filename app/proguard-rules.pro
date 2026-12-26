@@ -19,4 +19,10 @@
 -keep class com.github.luben.zstd.** { *; }
 -dontwarn com.github.luben.zstd.**
 -dontwarn net.lingala.zip4j.**
+# Archive formats only run when a user opens that kind of file, so a class R8 stripped or renamed
+# would surface as a crash on one format long after release. Kept whole rather than guessed at.
+-keep class org.apache.commons.compress.** { *; }
+-keep class org.tukaani.xz.** { *; }
+-dontwarn org.tukaani.xz.**
+-keep class net.lingala.zip4j.** { *; }
 

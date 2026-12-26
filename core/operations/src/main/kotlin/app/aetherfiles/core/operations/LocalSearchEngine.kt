@@ -17,6 +17,8 @@ data class SearchSnapshot(
     val matches: List<FileEntry>,
     val scannedCount: Int,
     val isComplete: Boolean,
+    /** The search stopped at its result limit; more matches may exist. */
+    val isTruncated: Boolean = false,
 )
 
 /**
@@ -68,12 +70,21 @@ class LocalSearchEngine @Inject constructor(
             }
         }
 
-        emit(SearchSnapshot(matches = matches.toList(), scannedCount = scanned, isComplete = true))
+        emit(
+            SearchSnapshot(
+                matches = matches.toList(),
+                scannedCount = scanned,
+                isComplete = true,
+                isTruncated = matches.size >= maxResults,
+            ),
+        )
     }.flowOn(Dispatchers.IO)
 
     companion object {
         const val DEFAULT_MAX_RESULTS = 500
-        const val DEFAULT_MAX_DEPTH = 10
+
+        // Deep enough for real folder trees; it only stops folder links that loop back up.
+        const val DEFAULT_MAX_DEPTH = 64
         private const val EMIT_INTERVAL_MS = 120L
     }
 }

@@ -81,7 +81,12 @@ class DuplicateFinder @Inject constructor(
         val candidates = rows
             .mapNotNull { row ->
                 val attrs = File(row.path).readAttributesOrNull(followLinks = false)
-                if (attrs == null || !attrs.isRegularFile || attrs.size() != size) null else row to attrs.fileKey()
+                // The time read here (before hashing) lets a later delete check the file is still what was hashed.
+                if (attrs == null || !attrs.isRegularFile || attrs.size() != size) {
+                    null
+                } else {
+                    row.copy(modifiedEpochMs = attrs.lastModifiedTime().toMillis()) to attrs.fileKey()
+                }
             }
             // Hard links share a file key; removing one of them frees nothing.
             .distinctBy { (row, fileKey) -> fileKey ?: row.path }

@@ -164,7 +164,78 @@ class BufferedStreamCopier(
         return position
     }
 
+    /**
+     * Whether the last [windowBytes] of the first [length] bytes of [partial] equal the same range of
+     * [source]: a cheap check that a partial copy left by an earlier run is still intact.
+     */
+    fun prefixTailMatches(source: File, partial: File, length: Long, windowBytes: Long): Boolean = runCatching {
+        if (length <= 0L || source.length() < length || partial.length() < length) return@runCatching false
+        val start = (length - windowBytes).coerceAtLeast(0L)
+        FileChannel.open(source.toPath(), StandardOpenOption.READ).use { a ->
+            FileChannel.open(partial.toPath(), StandardOpenOption.READ).use { b ->
+                rangesEqual(a, b, start, length - start)
+            }
+        }
+    }.getOrDefault(false)
+
+    private fun rangesEqual(a: FileChannel, b: FileChannel, start: Long, count: Long): Boolean {
+        val bufA = ByteBuffer.allocate(COMPARE_CHUNK_BYTES)
+        val bufB = ByteBuffer.allocate(COMPARE_CHUNK_BYTES)
+        var position = start
+        val end = start + count
+        while (position < end) {
+            val want = minOf(COMPARE_CHUNK_BYTES.toLong(), end - position).toInt()
+            bufA.clear()
+            bufA.limit(want)
+            bufB.clear()
+            bufB.limit(want)
+            if (!readFully(a, bufA, position) || !readFully(b, bufB, position)) return false
+            bufA.flip()
+            bufB.flip()
+            if (bufA != bufB) return false
+            position += want
+        }
+        return true
+    }
+
+    private fun readFully(channel: FileChannel, buffer: ByteBuffer, position: Long): Boolean {
+        var offset = position
+        while (buffer.hasRemaining()) {
+            val read = channel.read(buffer, offset)
+            if (read <= 0) return false
+            offset += read
+        }
+        return true
+    }
+
+    /** Byte-for-byte comparison of two streams to their end. */
+    suspend fun streamsEqual(a: InputStream, b: InputStream, bufferBytes: Int = defaultBufferBytes): Boolean {
+        val size = bufferBytes.coerceIn(MIN_BUFFER_BYTES, MAX_BUFFER_BYTES)
+        val bufA = ByteArray(size)
+        val bufB = ByteArray(size)
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val readA = readUpTo(a, bufA)
+            val readB = readUpTo(b, bufB)
+            if (readA != readB) return false
+            for (i in 0 until readA) if (bufA[i] != bufB[i]) return false
+            if (readA < size) return true
+        }
+    }
+
+    /** Fills [buffer] unless the stream ends first; returns how many bytes were read. */
+    private fun readUpTo(input: InputStream, buffer: ByteArray): Int {
+        var filled = 0
+        while (filled < buffer.size) {
+            val read = input.read(buffer, filled, buffer.size - filled)
+            if (read < 0) break
+            filled += read
+        }
+        return filled
+    }
+
     companion object {
+        private const val COMPARE_CHUNK_BYTES = 256 * 1024
         const val MIN_BUFFER_BYTES = 64 * 1024
         const val DEFAULT_BUFFER_BYTES = 256 * 1024
         const val MAX_BUFFER_BYTES = 1024 * 1024

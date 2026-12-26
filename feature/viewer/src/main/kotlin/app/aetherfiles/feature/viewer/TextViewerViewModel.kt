@@ -14,6 +14,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.nio.charset.Charset
 import java.util.Locale
 import javax.inject.Inject
@@ -59,19 +60,30 @@ class TextViewerViewModel @Inject constructor() : ViewModel() {
     private var currentFile: File? = null
     private var charset: Charset = Charsets.UTF_8
     private var bom: ByteArray = ByteArray(0)
+    private var isExact: Boolean = false
+
+    /** Size and time of the file as loaded or last saved, to notice another app changing it meanwhile. */
+    private var loadedStamp: Pair<Long, Long>? = null
+    private var saving = false
 
     fun load(file: File) {
         if (currentFile?.absolutePath == file.absolutePath && !_uiState.value.isLoading) return
         currentFile = file
+        isExact = false
+        loadedStamp = null
         val ext = file.extension.lowercase(Locale.ROOT)
         _uiState.value = TextViewerUiState(fileName = file.name, extension = ext, isLoading = true)
         viewModelScope.launch {
             runCatching {
-                readBounded(file)
-            }.onSuccess { (decoded, truncated) ->
+                val stamp = withContext(Dispatchers.IO) { stampOf(file) }
+                readBounded(file) to stamp
+            }.onSuccess { (read, stamp) ->
+                val (decoded, truncated) = read
                 val text = decoded.text
                 charset = decoded.charset
                 bom = decoded.bom
+                isExact = decoded.isExact
+                loadedStamp = stamp
                 val formattedJson = if (ext == "json" && !truncated) {
                     withContext(Dispatchers.Default) { formatJsonOrNull(text) }
                 } else {
@@ -100,11 +112,20 @@ class TextViewerViewModel @Inject constructor() : ViewModel() {
     }
 
     fun setEditing(editing: Boolean) {
-        if (_uiState.value.isTruncated && editing) {
-            _uiState.update { it.copy(message = "Large truncated files are read-only.") }
-            return
+        if (editing) {
+            readOnlyReason()?.let { reason ->
+                _uiState.update { it.copy(message = reason) }
+                return
+            }
         }
         _uiState.update { it.copy(isEditing = editing) }
+    }
+
+    private fun readOnlyReason(): String? = when {
+        _uiState.value.isLoading -> "Wait until the file finishes loading."
+        _uiState.value.isTruncated -> "Large truncated files are read-only."
+        !isExact -> "This file has characters that can't be saved back exactly, so it's read-only."
+        else -> null
     }
 
     fun updateContent(newContent: String) {
@@ -113,20 +134,31 @@ class TextViewerViewModel @Inject constructor() : ViewModel() {
 
     fun save() {
         val file = currentFile ?: return
+        readOnlyReason()?.let { reason ->
+            _uiState.update { it.copy(message = reason) }
+            return
+        }
+        if (saving) return
+        saving = true
         val text = _uiState.value.content
         val saveCharset = charset
         val saveBom = bom
+        val expectedStamp = loadedStamp
         viewModelScope.launch {
             runCatching {
                 withContext(Dispatchers.IO) {
+                    if (expectedStamp != null && stampOf(file) != expectedStamp) {
+                        throw IOException("${file.name} was changed by another app after you opened it. Reopen it to edit the new version.")
+                    }
                     AtomicFileWriter.write(file) { part ->
                         part.outputStream().use { out ->
                             out.write(saveBom)
                             out.write(text.toByteArray(saveCharset))
                         }
                     }
+                    loadedStamp = stampOf(file)
                 }
-            }.onSuccess {
+            }.also { saving = false }.onSuccess {
                 val formattedJson = if (_uiState.value.isJson) {
                     withContext(Dispatchers.Default) { formatJsonOrNull(text) }
                 } else {
@@ -165,6 +197,8 @@ class TextViewerViewModel @Inject constructor() : ViewModel() {
         }
         TextDecoding.decode(buf, off, truncated) to truncated
     }
+
+    private fun stampOf(file: File): Pair<Long, Long> = file.length() to file.lastModified()
 
     private fun formatJsonOrNull(raw: String): String? = runCatching {
         val trimmed = raw.trim()

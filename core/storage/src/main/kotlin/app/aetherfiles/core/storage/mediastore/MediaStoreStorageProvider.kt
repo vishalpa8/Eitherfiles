@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.provider.MediaStore
 import androidx.core.net.toUri
 import app.aetherfiles.core.model.BreadcrumbSegment
+import app.aetherfiles.core.model.CappedListing
 import app.aetherfiles.core.model.FileCapabilities
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
@@ -61,7 +62,9 @@ class MediaStoreStorageProvider @Inject constructor(
         runCatching {
             val categoryRoot = MediaCategoryRoot.entries.firstOrNull { it.id == directory.id }
                 ?: throw IOException("Unsupported MediaStore container: ${directory.id}")
-            queryCategory(categoryRoot, limit = 500, showHidden = showHidden)
+            // One extra row tells whether the category holds more than is listed.
+            val rows = queryCategory(categoryRoot, limit = CATEGORY_LIST_CAP + 1, showHidden = showHidden)
+            if (rows.size > CATEGORY_LIST_CAP) CappedListing(rows.take(CATEGORY_LIST_CAP), CATEGORY_LIST_CAP) else rows
         }
     }
 
@@ -329,6 +332,7 @@ class MediaStoreStorageProvider @Inject constructor(
 
     companion object {
         const val PROVIDER_ID = "mediastore"
+        const val CATEGORY_LIST_CAP = 10_000
         private val MEDIA_CAPABILITIES = FileCapabilities(
             canRead = true,
             canWrite = false,

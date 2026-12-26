@@ -73,6 +73,16 @@ interface OperationRecordDao {
 
     @Query("DELETE FROM operation_records WHERE status NOT IN ('QUEUED', 'RUNNING', 'PAUSED')")
     suspend fun clearFinishedHistory()
+
+    /** Drops finished records the user can no longer act on: done or cancelled ones, and old failures. */
+    @Query(
+        """
+        DELETE FROM operation_records
+        WHERE status IN ('COMPLETED', 'CANCELLED')
+           OR (status NOT IN ('QUEUED', 'RUNNING', 'PAUSED') AND updatedAtEpochMs < :olderThanEpochMs)
+        """,
+    )
+    suspend fun pruneFinishedHistory(olderThanEpochMs: Long)
 }
 
 @Dao

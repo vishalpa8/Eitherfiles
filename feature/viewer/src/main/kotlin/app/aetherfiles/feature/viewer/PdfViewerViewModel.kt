@@ -10,6 +10,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.aetherfiles.core.indexing.FileIndexer
 import app.aetherfiles.core.model.FileFormatters
+import app.aetherfiles.core.operations.ToolJobRunner
 import app.aetherfiles.core.pdf.PdfEngine
 import app.aetherfiles.core.pdf.PdfException
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -48,6 +49,7 @@ data class PdfViewerUiState(
 class PdfViewerViewModel @Inject constructor(
     private val pdfEngine: PdfEngine,
     private val fileIndexer: FileIndexer,
+    private val toolJobs: ToolJobRunner,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(PdfViewerUiState())
@@ -90,7 +92,7 @@ class PdfViewerViewModel @Inject constructor(
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             runCatching {
-                pdfEngine.lockPdf(file, password, inPlace)
+                toolJobs.run("Lock ${file.name}") { pdfEngine.lockPdf(file, password, inPlace) }
             }.onSuccess { out ->
                 file.parentFile?.absolutePath?.let(fileIndexer::refreshDirectory)
                 if (inPlace) {
@@ -111,7 +113,7 @@ class PdfViewerViewModel @Inject constructor(
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             runCatching {
-                pdfEngine.unlockPdf(file, password, inPlace)
+                toolJobs.run("Unlock ${file.name}") { pdfEngine.unlockPdf(file, password, inPlace) }
             }.onSuccess { out ->
                 file.parentFile?.absolutePath?.let(fileIndexer::refreshDirectory)
                 if (inPlace) {
@@ -133,11 +135,14 @@ class PdfViewerViewModel @Inject constructor(
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             val stem = file.name.removeSuffix(".pdf").removeSuffix(".PDF")
+            val password = currentPassword
             runCatching {
-                val dest = withContext(Dispatchers.IO) {
-                    FileFormatters.uniqueSibling(parent, "$stem (pages).pdf", isDirectory = false)
+                toolJobs.run("Extract pages from ${file.name}") {
+                    val dest = withContext(Dispatchers.IO) {
+                        FileFormatters.uniqueSibling(parent, "$stem (pages).pdf", isDirectory = false)
+                    }
+                    pdfEngine.splitPdf(file, pageSpec, dest, password)
                 }
-                pdfEngine.splitPdf(file, pageSpec, dest, currentPassword)
             }.onSuccess { out ->
                 parent.absolutePath.let(fileIndexer::refreshDirectory)
                 _uiState.update { it.copy(isBusy = false, message = "Saved the pages as ${out.name}.") }
@@ -151,8 +156,11 @@ class PdfViewerViewModel @Inject constructor(
         val file = sourceFile ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
+            val password = currentPassword
             runCatching {
-                pdfEngine.rotatePages(file, degrees, pageIndicesOneBased = null, inPlace = true, password = currentPassword)
+                toolJobs.run("Rotate ${file.name}") {
+                    pdfEngine.rotatePages(file, degrees, pageIndicesOneBased = null, inPlace = true, password = password)
+                }
             }.onSuccess {
                 file.parentFile?.absolutePath?.let(fileIndexer::refreshDirectory)
                 openInternal(currentPassword)
@@ -168,9 +176,12 @@ class PdfViewerViewModel @Inject constructor(
         val total = _uiState.value.pageCount
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
+            val password = currentPassword
             runCatching {
                 val order = app.aetherfiles.core.pdf.PageRangeParser.parse(orderSpec, total)
-                pdfEngine.reorderPages(file, order, inPlace = true, password = currentPassword)
+                toolJobs.run("Reorder pages of ${file.name}") {
+                    pdfEngine.reorderPages(file, order, inPlace = true, password = password)
+                }
             }.onSuccess {
                 file.parentFile?.absolutePath?.let(fileIndexer::refreshDirectory)
                 openInternal(currentPassword)

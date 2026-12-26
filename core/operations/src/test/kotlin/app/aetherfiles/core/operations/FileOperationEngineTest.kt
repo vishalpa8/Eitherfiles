@@ -371,6 +371,275 @@ class FileOperationEngineTest {
         assertFalse(localProvider.exists(deletable.reference))
     }
 
+    @Test
+    fun resumedMove_keepsOriginalWhenSameNamedDestinationFileHasDifferentBytes() = runTest {
+        val destDir = File(rootDir, "Dest").apply { mkdirs() }
+        val source = File(rootDir, "contract.pdf").apply { writeText("ORIGINAL-1") }
+        // A different file of the user's: same name, same size, unrelated content.
+        File(destDir, "contract.pdf").writeText("STRANGER-2")
+        val entry = localProvider.stat(StorageReference(LocalStorageProvider.PROVIDER_ID, source.absolutePath)).getOrThrow().entry
+        val destRef = StorageReference(LocalStorageProvider.PROVIDER_ID, destDir.absolutePath, destDir.absolutePath)
+        val opId = "op-move-resume"
+        journal.upsertRecord(pausedRecord(opId, OperationType.MOVE, destRef, ConflictResolution.KEEP_BOTH))
+        journal.upsertItem(queuedItem(opId, entry, destRef))
+
+        val result = engine.resumeOperationAndAwait(opId)
+
+        assertEquals(OperationStatus.COMPLETED, result.status)
+        assertEquals("STRANGER-2", File(destDir, "contract.pdf").readText())
+        assertEquals("ORIGINAL-1", File(destDir, "contract (1).pdf").readText())
+        assertFalse(source.exists())
+    }
+
+    @Test
+    fun folderMove_keepsFilesAddedToTheSourceWhileItRuns() = runTest {
+        val album = File(rootDir, "Album").apply { mkdirs() }
+        File(album, "a.jpg").writeText("a")
+        val late = File(album, "late.jpg")
+        var albumListings = 0
+        // The first listing sizes the job, the second drives the copy; the new file lands after that.
+        val hooked = ListingHookProvider(localProvider) { dir ->
+            if (dir == album.absolutePath && ++albumListings == 2) late.writeText("arrived during the move")
+        }
+        val engine = engineWith(hooked)
+        val albumEntry = hooked.stat(StorageReference(hooked.providerId, album.absolutePath)).getOrThrow().entry
+        val destDir = localProvider.createDirectory(rootRef, "Moved").getOrThrow()
+
+        val result = engine.execute(FileOperation.Move(listOf(albumEntry), destDir.reference, ConflictResolution.KEEP_BOTH))
+
+        assertEquals(OperationStatus.PARTIAL_FAILURE, result.status)
+        assertEquals("a", File(destDir.reference.id, "Album/a.jpg").readText())
+        assertFalse(File(album, "a.jpg").exists())
+        assertEquals("arrived during the move", late.readText())
+    }
+
+    @Test
+    fun replaceOnDocumentProvider_keepsTheOldFileWhenTheNewCopyFails() = runTest {
+        val docs = MemoryDocumentProvider()
+        docs.files["report.txt"] = "old but precious".toByteArray()
+        docs.failWrites = true
+        val engine = engineWith(docs)
+        val src = File(rootDir, "report.txt").apply { writeText("new version") }
+        val entry = localProvider.stat(StorageReference(LocalStorageProvider.PROVIDER_ID, src.absolutePath)).getOrThrow().entry
+
+        val result = engine.execute(FileOperation.Copy(listOf(entry), docs.dirRef, ConflictResolution.REPLACE))
+
+        assertEquals(OperationStatus.FAILED, result.status)
+        assertEquals("old but precious", String(docs.files.getValue("report.txt")))
+        assertEquals(setOf("report.txt"), docs.files.keys)
+    }
+
+    @Test
+    fun replaceOnDocumentProvider_publishesOnlyAfterTheCopyIsComplete() = runTest {
+        val docs = MemoryDocumentProvider()
+        docs.files["report.txt"] = "old".toByteArray()
+        val engine = engineWith(docs)
+        val src = File(rootDir, "report.txt").apply { writeText("new version") }
+        val entry = localProvider.stat(StorageReference(LocalStorageProvider.PROVIDER_ID, src.absolutePath)).getOrThrow().entry
+
+        val result = engine.execute(FileOperation.Copy(listOf(entry), docs.dirRef, ConflictResolution.REPLACE))
+
+        assertEquals(OperationStatus.COMPLETED, result.status)
+        assertEquals("new version", String(docs.files.getValue("report.txt")))
+        assertEquals(setOf("report.txt"), docs.files.keys)
+    }
+
+    @Test
+    fun byteOffsetResume_restartsWhenThePartialFileNoLongerMatches() = runTest {
+        val destDir = localProvider.createDirectory(rootRef, "Dest").getOrThrow()
+        val payload = ByteArray(150_000) { (it % 241).toByte() }
+        val src = File(rootDir, "movie.bin").apply { writeBytes(payload) }
+        val entry = localProvider.stat(StorageReference(LocalStorageProvider.PROVIDER_ID, src.absolutePath)).getOrThrow().entry
+        val temp = File(destDir.reference.id, ".aetherpart-stale").apply { writeBytes(ByteArray(60_000) { 7 }) }
+        val opId = "op-stale-temp"
+        journal.upsertRecord(pausedRecord(opId, OperationType.COPY, destDir.reference, ConflictResolution.REPLACE))
+        journal.upsertItem(
+            queuedItem(opId, entry, destDir.reference).copy(
+                status = OperationStatus.PAUSED,
+                completedBytes = 60_000L,
+                tempReference = temp.absolutePath,
+            ),
+        )
+
+        val result = engine.resumeOperationAndAwait(opId)
+
+        assertEquals(OperationStatus.COMPLETED, result.status)
+        assertArrayEquals(payload, File(destDir.reference.id, "movie.bin").readBytes())
+        assertFalse(temp.exists())
+    }
+
+    @Test
+    fun resumeTappedTwice_runsTheJournalOnce() = runTest {
+        val destDir = localProvider.createDirectory(rootRef, "Dest").getOrThrow()
+        val src = File(rootDir, "x.txt").apply { writeText("x") }
+        val entry = localProvider.stat(StorageReference(LocalStorageProvider.PROVIDER_ID, src.absolutePath)).getOrThrow().entry
+        val opId = "op-double-tap"
+        journal.upsertRecord(pausedRecord(opId, OperationType.COPY, destDir.reference, ConflictResolution.KEEP_BOTH))
+        journal.upsertItem(queuedItem(opId, entry, destDir.reference))
+
+        assertTrue(engine.resumeOperation(opId))
+        assertFalse(engine.resumeOperation(opId))
+        assertFalse(engine.retryOperation(opId))
+    }
+
+    @Test
+    fun startupRecovery_keepsRecentFailuresRetryable() = runTest {
+        val now = System.currentTimeMillis()
+        val dest = rootRef
+        journal.upsertRecord(pausedRecord("recent-fail", OperationType.COPY, dest, ConflictResolution.ASK).copy(status = OperationStatus.FAILED, updatedAtEpochMs = now))
+        journal.upsertRecord(pausedRecord("old-fail", OperationType.COPY, dest, ConflictResolution.ASK).copy(status = OperationStatus.FAILED, updatedAtEpochMs = 1L))
+
+        engine.recoverInterruptedOperations()
+
+        assertNotNull(journal.getRecord("recent-fail"))
+        assertEquals(null, journal.getRecord("old-fail"))
+    }
+
+    private fun engineWith(extra: StorageProvider): FileOperationEngine {
+        val lookup = ProviderLookup { id ->
+            when (id) {
+                LocalStorageProvider.PROVIDER_ID -> localProvider
+                extra.providerId -> extra
+                else -> error("Unknown provider $id")
+            }
+        }
+        return FileOperationEngine(
+            providerLookup = lookup,
+            journalStore = journal,
+            checksumCalculator = ChecksumCalculator(lookup),
+            recycleBinManager = RecycleBinManager(TrashRootProvider { trashDir }, SimpleTrashStore(), lookup, { 30 }, Dispatchers.IO),
+            bufferBytesProvider = { 64 * 1024 },
+            ioDispatcher = Dispatchers.IO,
+        )
+    }
+
+    private fun pausedRecord(id: String, type: OperationType, dest: StorageReference, policy: ConflictResolution) =
+        OperationJournalRecord(
+            id = id,
+            type = type,
+            status = OperationStatus.PAUSED,
+            checksumAlgorithm = ChecksumAlgorithm.NONE,
+            conflictPolicy = policy,
+            title = id,
+            sourceSummary = id,
+            destinationSummary = dest.displayPath,
+            destinationReference = dest,
+            totalItems = 1,
+            completedItems = 0,
+            totalBytes = 0L,
+            completedBytes = 0L,
+            errorMessage = null,
+            createdAtEpochMs = 1_000L,
+            updatedAtEpochMs = 2_000L,
+        )
+
+    private fun queuedItem(opId: String, entry: FileEntry, dest: StorageReference) = OperationItemRecord(
+        operationId = opId,
+        sourceReference = entry.reference,
+        destinationReference = dest,
+        itemName = entry.name,
+        isDirectory = entry.isDirectory,
+        expectedBytes = entry.sizeBytes,
+        completedBytes = 0L,
+        status = OperationStatus.QUEUED,
+        sourceFingerprint = "${entry.sizeBytes}:${entry.lastModifiedEpochMs}",
+    )
+
+    /** The local provider under another id (so moves stream), running [onList] after each listing. */
+    private class ListingHookProvider(
+        private val local: LocalStorageProvider,
+        private val onList: (String) -> Unit,
+    ) : StorageProvider by local {
+        override val providerId: String = "hooked_local"
+
+        private fun StorageReference.asLocal() = copy(providerId = LocalStorageProvider.PROVIDER_ID)
+        private fun StorageReference.asHooked() = copy(providerId = this@ListingHookProvider.providerId)
+        private fun FileEntry.asHooked() = copy(reference = reference.asHooked(), parentReference = parentReference?.asHooked())
+
+        override suspend fun listChildren(directory: StorageReference, showHidden: Boolean): Result<List<FileEntry>> =
+            local.listChildren(directory.asLocal(), showHidden).map { list -> list.map { it.asHooked() } }
+                .also { onList(directory.id) }
+        override suspend fun stat(reference: StorageReference) =
+            local.stat(reference.asLocal()).map { it.copy(entry = it.entry.asHooked()) }
+        override suspend fun exists(reference: StorageReference) = local.exists(reference.asLocal())
+        override suspend fun delete(reference: StorageReference) = local.delete(reference.asLocal())
+        override suspend fun deleteEmptyDirectory(reference: StorageReference) = local.deleteEmptyDirectory(reference.asLocal())
+        override suspend fun openInputStream(reference: StorageReference) = local.openInputStream(reference.asLocal())
+        override suspend fun moveNative(source: StorageReference, targetParent: StorageReference, targetName: String, replace: Boolean): Result<FileEntry>? = null
+    }
+
+    /** A single-folder document store with SAF-like rules: no overwrite on create or rename. */
+    private class MemoryDocumentProvider : StorageProvider {
+        override val providerId: String = "memory_docs"
+        override val providerType: StorageProviderType = StorageProviderType.SAF
+        val files = linkedMapOf<String, ByteArray>()
+        var failWrites = false
+        val dirRef = StorageReference(providerId, "dir", "Docs")
+
+        private fun ref(name: String) = StorageReference(providerId, "dir/$name", "Docs/$name")
+        private fun nameOf(reference: StorageReference) = reference.id.substringAfter("dir/")
+        private fun entry(name: String) = FileEntry(
+            reference = ref(name),
+            name = name,
+            parentReference = dirRef,
+            isDirectory = false,
+            sizeBytes = files[name]?.size?.toLong() ?: 0L,
+            lastModifiedEpochMs = 0L,
+            mimeType = null,
+            extension = "",
+            category = FileCategory.OTHER,
+            isHidden = name.startsWith('.'),
+            capabilities = FileCapabilities.SAF_TREE,
+        )
+
+        override suspend fun listLocations(): List<StorageLocation> = emptyList()
+        override suspend fun listChildren(directory: StorageReference, showHidden: Boolean) = Result.success(files.keys.map(::entry))
+        override suspend fun stat(reference: StorageReference): Result<FileMetadata> =
+            if (reference == dirRef || reference.id == dirRef.id) {
+                Result.success(FileMetadata(entry(".").copy(reference = dirRef, isDirectory = true)))
+            } else if (files.containsKey(nameOf(reference))) {
+                Result.success(FileMetadata(entry(nameOf(reference))))
+            } else {
+                Result.failure(IOException("Not found"))
+            }
+        override suspend fun exists(reference: StorageReference) = files.containsKey(nameOf(reference))
+        override suspend fun resolveChild(parent: StorageReference, name: String) = ref(name)
+        override suspend fun createDirectory(parent: StorageReference, name: String) = Result.failure<FileEntry>(IOException("Unsupported"))
+        override suspend fun createFile(parent: StorageReference, name: String, mimeType: String): Result<FileEntry> {
+            if (files.containsKey(name)) return Result.failure(IOException("Exists"))
+            files[name] = ByteArray(0)
+            return Result.success(entry(name))
+        }
+        override suspend fun rename(reference: StorageReference, newName: String): Result<FileEntry> {
+            if (files.containsKey(newName)) return Result.failure(IOException("Exists"))
+            val bytes = files.remove(nameOf(reference)) ?: return Result.failure(IOException("Gone"))
+            files[newName] = bytes
+            return Result.success(entry(newName))
+        }
+        override suspend fun delete(reference: StorageReference): Result<Unit> {
+            files.remove(nameOf(reference))
+            return Result.success(Unit)
+        }
+        override suspend fun openInputStream(reference: StorageReference): Result<InputStream> =
+            Result.success(ByteArrayInputStream(files[nameOf(reference)] ?: ByteArray(0)))
+        override suspend fun openOutputStream(reference: StorageReference, append: Boolean): Result<OutputStream> {
+            val name = nameOf(reference)
+            return Result.success(
+                object : ByteArrayOutputStream() {
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        if (failWrites) throw IOException("Simulated write failure")
+                        super.write(b, off, len)
+                    }
+                    override fun close() {
+                        files[name] = toByteArray()
+                    }
+                },
+            )
+        }
+        override suspend fun capabilitiesOf(reference: StorageReference) = FileCapabilities.SAF_TREE
+        override suspend fun getBreadcrumbs(reference: StorageReference): List<BreadcrumbSegment> = emptyList()
+    }
+
     private class InMemoryJournalStore : OperationJournalStore {
         val records = MutableStateFlow<List<OperationJournalRecord>>(emptyList())
         private val items = mutableListOf<OperationItemRecord>()
@@ -431,6 +700,14 @@ class FileOperationEngineTest {
         override suspend fun clearFinishedHistory() {
             records.value = records.value.filter {
                 it.status == OperationStatus.QUEUED || it.status == OperationStatus.RUNNING || it.status == OperationStatus.PAUSED
+            }
+        }
+
+        override suspend fun pruneFinishedHistory(olderThanEpochMs: Long) {
+            val live = setOf(OperationStatus.QUEUED, OperationStatus.RUNNING, OperationStatus.PAUSED)
+            records.value = records.value.filterNot {
+                it.status == OperationStatus.COMPLETED || it.status == OperationStatus.CANCELLED ||
+                    (it.status !in live && it.updatedAtEpochMs < olderThanEpochMs)
             }
         }
     }

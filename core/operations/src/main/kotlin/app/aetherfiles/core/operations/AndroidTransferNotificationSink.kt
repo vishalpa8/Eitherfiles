@@ -3,7 +3,9 @@ package app.aetherfiles.core.operations
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
@@ -14,6 +16,7 @@ import app.aetherfiles.core.model.OperationProgress
 import app.aetherfiles.core.model.OperationStatus
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -28,8 +31,34 @@ class AndroidTransferNotificationSink @Inject constructor(
 
     private val lastNotifiedMs = ConcurrentHashMap<String, Long>()
 
+    // Hashing operation ids into a small range let two transfers share (and overwrite) one notification.
+    private val notificationIds = ConcurrentHashMap<String, Int>()
+    private val nextNotificationId = AtomicInteger(FIRST_NOTIFICATION_ID)
+
+    private val openAppIntent: PendingIntent? by lazy {
+        context.packageManager.getLaunchIntentForPackage(context.packageName)?.let { launch ->
+            PendingIntent.getActivity(
+                context,
+                0,
+                launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+        }
+    }
+
     init {
         ensureChannel()
+        clearStaleProgress()
+    }
+
+    /** Progress notifications are ongoing; one left by a process that died would never go away. */
+    private fun clearStaleProgress() {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        runCatching {
+            manager.activeNotifications
+                .filter { it.notification.channelId == CHANNEL_ID && it.isOngoing && it.id in FIRST_NOTIFICATION_ID..LAST_NOTIFICATION_ID }
+                .forEach { manager.cancel(it.id) }
+        }
     }
 
     override fun onProgress(progress: OperationProgress) {
@@ -48,6 +77,7 @@ class AndroidTransferNotificationSink @Inject constructor(
             .setOnlyAlertOnce(true)
             .setProgress(100, pct, progress.totalItems == 0)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(openAppIntent)
             .build()
 
         notifySafely(notificationIdFor(progress.operationId), notification)
@@ -60,6 +90,7 @@ class AndroidTransferNotificationSink @Inject constructor(
         val notifId = notificationIdFor(record.id)
         if (record.status == OperationStatus.CANCELLED) {
             NotificationManagerCompat.from(context).cancel(notifId)
+            notificationIds.remove(record.id)
             return
         }
 
@@ -84,6 +115,7 @@ class AndroidTransferNotificationSink @Inject constructor(
             .setOngoing(false)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(openAppIntent)
             .build()
 
         notifySafely(notifId, notification)
@@ -125,10 +157,15 @@ class AndroidTransferNotificationSink @Inject constructor(
         return NotificationManagerCompat.from(context).areNotificationsEnabled()
     }
 
-    private fun notificationIdFor(operationId: String): Int = 40_000 + (operationId.hashCode() and 0x7FFF)
+    private fun notificationIdFor(operationId: String): Int =
+        notificationIds.computeIfAbsent(operationId) {
+            nextNotificationId.getAndUpdate { if (it >= LAST_NOTIFICATION_ID) FIRST_NOTIFICATION_ID else it + 1 }
+        }
 
     companion object {
         const val CHANNEL_ID = "aether_transfers"
         private const val NOTIFY_THROTTLE_MS = 500L
+        private const val FIRST_NOTIFICATION_ID = 40_000
+        private const val LAST_NOTIFICATION_ID = 79_999
     }
 }

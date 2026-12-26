@@ -36,6 +36,18 @@ interface StorageProvider {
 
     suspend fun delete(reference: StorageReference): Result<Unit>
 
+    /**
+     * Removes a folder only while it is empty, so nothing added to it meanwhile is lost. Providers
+     * without such a call check the listing first and fall back to [delete].
+     */
+    suspend fun deleteEmptyDirectory(reference: StorageReference): Result<Unit> {
+        val children = listChildren(reference, showHidden = true).getOrElse { return Result.failure(it) }
+        if (children.isNotEmpty()) {
+            return Result.failure(java.io.IOException("The folder isn't empty (${children.size} items)."))
+        }
+        return delete(reference)
+    }
+
     suspend fun openInputStream(reference: StorageReference): Result<InputStream>
 
     suspend fun openOutputStream(

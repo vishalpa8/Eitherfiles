@@ -1,7 +1,9 @@
 package app.aetherfiles
 
 import android.app.Application
+import android.os.Build
 import android.util.Log
+import app.aetherfiles.core.operations.BackgroundWorkKeeper
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.operations.TrashCleanupWorker
 import app.aetherfiles.core.pdf.PdfEngine
@@ -23,11 +25,15 @@ class AetherApplication : Application() {
     @Inject
     lateinit var pdfEngine: PdfEngine
 
+    @Inject
+    lateinit var backgroundWorkKeeper: BackgroundWorkKeeper
+
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
         installCrashRecorder()
+        backgroundWorkKeeper.start()
         // Inspect Room journal for any operations interrupted by process death or reboot.
         appScope.launch {
             runCatching { operationEngine.recoverInterruptedOperations() }
@@ -43,7 +49,8 @@ class AetherApplication : Application() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             runCatching {
-                val dir = getExternalFilesDir(null) ?: filesDir
+                // Traces can name the user's files. The external app folder is private only from Android 11.
+                val dir = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) getExternalFilesDir(null) ?: filesDir else filesDir
                 File(dir, "last-crash.txt").writeText(
                     "${Date()} on ${thread.name}\n${Log.getStackTraceString(error)}",
                 )

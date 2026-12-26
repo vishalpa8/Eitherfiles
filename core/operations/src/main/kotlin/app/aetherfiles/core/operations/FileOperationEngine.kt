@@ -26,8 +26,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -117,8 +119,13 @@ class FileOperationEngine(
     private var runningCount = 0
 
     private val activeJobs = ConcurrentHashMap<String, Job>()
+
+    /** Operations queued or running; a second Resume or Retry tap must not run the same journal twice. */
+    private val scheduledIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val pauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val conflictMutex = Mutex()
+
+    @Volatile
     private var pendingConflictDeferred: CompletableDeferred<ConflictDecision>? = null
 
     private val _activeOperations = MutableStateFlow<List<OperationProgress>>(emptyList())
@@ -155,6 +162,13 @@ class FileOperationEngine(
         pauseFlags.computeIfAbsent(operationId) { AtomicBoolean(false) }.set(true)
     }
 
+    /** Pauses every running copy and move; each keeps its journal and resumes where it stopped. */
+    fun pauseAllTransfers() {
+        _activeOperations.value
+            .filter { it.type == OperationType.COPY || it.type == OperationType.MOVE }
+            .forEach { pauseOperation(it.operationId) }
+    }
+
     fun cancelOperation(operationId: String) {
         pauseFlags.remove(operationId)
         val active = activeJobs[operationId]
@@ -166,6 +180,7 @@ class FileOperationEngine(
                 val removedQueued = queueMutex.withLock {
                     pendingQueue.removeIf { it.operationId == operationId }
                 }
+                if (removedQueued) scheduledIds.remove(operationId)
                 val record = journalStore.getRecord(operationId)
                 if (removedQueued || record != null) {
                     cleanupTempFilesForOperation(operationId)
@@ -180,6 +195,9 @@ class FileOperationEngine(
         journalStore.clearFinishedHistory()
     }
 
+    /** True while [operationId] is queued or running. */
+    fun isScheduled(operationId: String): Boolean = operationId in scheduledIds
+
     fun dismissRecoveryBanner() {
         _recoveredCount.value = 0
     }
@@ -190,12 +208,13 @@ class FileOperationEngine(
      * instead of being silently dropped; non-resumable jobs are marked FAILED with explanation.
      */
     suspend fun recoverInterruptedOperations(): Int = withContext(ioDispatcher) {
-        journalStore.clearFinishedHistory()
+        val now = System.currentTimeMillis()
+        // Failed and partly failed transfers stay retryable for a while; only old ones are dropped.
+        journalStore.pruneFinishedHistory(olderThanEpochMs = now - FINISHED_HISTORY_RETENTION_MS)
         val inFlight = journalStore.getInFlightRecords()
         var recovered = 0
-        val now = System.currentTimeMillis()
         for (record in inFlight) {
-            if (activeJobs.containsKey(record.id)) continue
+            if (activeJobs.containsKey(record.id) || record.id in scheduledIds) continue
             if (record.type == OperationType.TRASH) {
                 journalStore.deleteRecord(record.id)
                 continue
@@ -243,6 +262,7 @@ class FileOperationEngine(
             onComplete = onComplete,
         )
 
+        scheduledIds += operationId
         engineScope.launch {
             if (operation !is FileOperation.Trash) publishProgress(
                 OperationProgress(
@@ -275,24 +295,7 @@ class FileOperationEngine(
     fun resumeOperation(
         operationId: String,
         onComplete: ((OperationResult) -> Unit)? = null,
-    ): Boolean {
-        if (activeJobs.containsKey(operationId)) return false
-        engineScope.launch {
-            val record = journalStore.getRecord(operationId) ?: return@launch
-            if (!record.isResumable) return@launch
-            pauseFlags.remove(operationId)
-            val task = QueuedTask(
-                operationId = operationId,
-                priority = record.priority,
-                sequence = sequenceGen.incrementAndGet(),
-                runner = { executeResumeOrRetry(record, isRetry = false) },
-                onComplete = onComplete,
-            )
-            queueMutex.withLock { pendingQueue.add(task) }
-            pumpQueue()
-        }
-        return true
-    }
+    ): Boolean = scheduleFromJournal(operationId, isRetry = false, onComplete = onComplete)
 
     /**
      * Retries a FAILED, PARTIAL_FAILURE, or CANCELLED Copy/Move operation from its journal.
@@ -300,17 +303,31 @@ class FileOperationEngine(
     fun retryOperation(
         operationId: String,
         onComplete: ((OperationResult) -> Unit)? = null,
+    ): Boolean = scheduleFromJournal(operationId, isRetry = true, onComplete = onComplete)
+
+    private fun scheduleFromJournal(
+        operationId: String,
+        isRetry: Boolean,
+        onComplete: ((OperationResult) -> Unit)?,
     ): Boolean {
-        if (activeJobs.containsKey(operationId)) return false
+        if (!scheduledIds.add(operationId)) return false
         engineScope.launch {
-            val record = journalStore.getRecord(operationId) ?: return@launch
-            if (!record.isRetryable) return@launch
+            val record = journalStore.getRecord(operationId)
+            val allowed = record != null && if (isRetry) record.isRetryable else record.isResumable
+            if (!allowed) {
+                scheduledIds.remove(operationId)
+                return@launch
+            }
             pauseFlags.remove(operationId)
             val task = QueuedTask(
                 operationId = operationId,
                 priority = record.priority,
                 sequence = sequenceGen.incrementAndGet(),
-                runner = { executeResumeOrRetry(record, isRetry = true) },
+                // Read again when the task starts: an earlier run may have advanced the journal meanwhile.
+                runner = {
+                    val latest = journalStore.getRecord(operationId) ?: record
+                    executeResumeOrRetry(latest, isRetry = isRetry)
+                },
                 onComplete = onComplete,
             )
             queueMutex.withLock { pendingQueue.add(task) }
@@ -332,33 +349,32 @@ class FileOperationEngine(
     /**
      * Deterministic suspend version of resume for tests and callers awaiting completion.
      */
-    suspend fun resumeOperationAndAwait(operationId: String): OperationResult = withContext(ioDispatcher) {
-        val record = journalStore.getRecord(operationId)
-            ?: return@withContext OperationResult(
-                operationId = operationId,
-                status = OperationStatus.FAILED,
-                succeededCount = 0,
-                skippedCount = 0,
-                failedItems = emptyList(),
-                message = "Operation record not found.",
-            )
-        pauseFlags.remove(operationId)
-        executeResumeOrRetry(record, isRetry = false)
-    }
+    suspend fun resumeOperationAndAwait(operationId: String): OperationResult =
+        runFromJournalAndAwait(operationId, isRetry = false)
 
-    suspend fun retryOperationAndAwait(operationId: String): OperationResult = withContext(ioDispatcher) {
-        val record = journalStore.getRecord(operationId)
-            ?: return@withContext OperationResult(
+    suspend fun retryOperationAndAwait(operationId: String): OperationResult =
+        runFromJournalAndAwait(operationId, isRetry = true)
+
+    private suspend fun runFromJournalAndAwait(operationId: String, isRetry: Boolean): OperationResult =
+        withContext(ioDispatcher) {
+            fun failed(message: String) = OperationResult(
                 operationId = operationId,
                 status = OperationStatus.FAILED,
                 succeededCount = 0,
                 skippedCount = 0,
                 failedItems = emptyList(),
-                message = "Operation record not found.",
+                message = message,
             )
-        pauseFlags.remove(operationId)
-        executeResumeOrRetry(record, isRetry = true)
-    }
+            if (!scheduledIds.add(operationId)) return@withContext failed("This transfer is already running.")
+            try {
+                val record = journalStore.getRecord(operationId) ?: return@withContext failed("Operation record not found.")
+                pauseFlags.remove(operationId)
+                executeResumeOrRetry(record, isRetry = isRetry)
+            } finally {
+                scheduledIds.remove(operationId)
+                pauseFlags.remove(operationId)
+            }
+        }
 
     private suspend fun pumpQueue() {
         val maxConcurrent = runCatching { maxConcurrencyProvider() }.getOrDefault(2).coerceIn(1, 4)
@@ -371,19 +387,25 @@ class FileOperationEngine(
             }
         }
         for (task in toStart) {
-            val job = engineScope.launch {
+            // Registered before it starts, so a job that finishes at once can't leave a stale entry behind.
+            val job = engineScope.launch(start = CoroutineStart.LAZY) {
                 try {
                     val result = task.runner()
                     task.onComplete?.invoke(result)
                 } finally {
-                    activeJobs.remove(task.operationId)
-                    pauseFlags.remove(task.operationId)
-                    _activeOperations.update { list -> list.filterNot { it.operationId == task.operationId } }
-                    queueMutex.withLock { runningCount = (runningCount - 1).coerceAtLeast(0) }
-                    pumpQueue()
+                    // A cancelled job must still free its slot, or the queue stops starting work.
+                    withContext(NonCancellable) {
+                        activeJobs.remove(task.operationId)
+                        pauseFlags.remove(task.operationId)
+                        scheduledIds.remove(task.operationId)
+                        _activeOperations.update { list -> list.filterNot { it.operationId == task.operationId } }
+                        queueMutex.withLock { runningCount = (runningCount - 1).coerceAtLeast(0) }
+                    }
+                    engineScope.launch { pumpQueue() }
                 }
             }
             activeJobs[task.operationId] = job
+            job.start()
         }
     }
 
@@ -673,7 +695,9 @@ class FileOperationEngine(
             persistFinish(operationId, finalStatus, succeeded, total, 0L, 0L, errMsg)
             return OperationResult(operationId, finalStatus, succeeded, 0, failures, message = errMsg)
         } catch (cancel: CancellationException) {
-            persistFinish(operationId, OperationStatus.CANCELLED, succeeded, total, 0L, 0L, "Cancelled by user")
+            withContext(NonCancellable) {
+                persistFinish(operationId, OperationStatus.CANCELLED, succeeded, total, 0L, 0L, "Cancelled by user")
+            }
             throw cancel
         }
     }
@@ -757,6 +781,7 @@ class FileOperationEngine(
             resumeItems = existingItemsBySource,
             topLevelKeys = sources.mapTo(HashSet()) { it.reference.stableKey },
             journal = journal,
+            bufferSize = bufferSize,
             operationId = operationId,
             type = type,
             priority = priority,
@@ -842,16 +867,18 @@ class FileOperationEngine(
                 message = "Paused by user",
             )
         } catch (cancel: CancellationException) {
-            cleanupTempFilesForOperation(operationId)
-            persistFinish(
-                operationId = operationId,
-                status = OperationStatus.CANCELLED,
-                completedItems = state.completedItems,
-                totalItems = state.totalItems,
-                completedBytes = state.completedBytes,
-                totalBytes = state.totalBytes,
-                errorMessage = "Cancelled by user",
-            )
+            withContext(NonCancellable) {
+                cleanupTempFilesForOperation(operationId)
+                persistFinish(
+                    operationId = operationId,
+                    status = OperationStatus.CANCELLED,
+                    completedItems = state.completedItems,
+                    totalItems = state.totalItems,
+                    completedBytes = state.completedBytes,
+                    totalBytes = state.totalBytes,
+                    errorMessage = "Cancelled by user",
+                )
+            }
             throw cancel
         }
     }
@@ -866,49 +893,30 @@ class FileOperationEngine(
         existingItem: OperationItemRecord?,
         state: TransferCounters,
     ) {
-        if (alreadyTransferred(dstProvider, source, targetDirectory, state)) {
-            if (deleteSourceAfterVerify) srcProvider.delete(source.reference)
-            saveItemState(state = state, source = source, destination = targetDirectory, completedBytes = source.sizeBytes, status = OperationStatus.COMPLETED)
+        // Resuming: the folder this job created (or chose with Keep Both) keeps receiving the rest,
+        // never a same-named folder of the user's.
+        val journaledFolder = existingItem
+            ?.takeIf { source.isDirectory && it.isDirectory }
+            ?.destinationReference
+            ?.takeIf { it.stableKey != targetDirectory.stableKey && dstProvider.exists(it) }
+        if (journaledFolder != null) {
+            transferDirectoryInto(srcProvider, dstProvider, source, journaledFolder, state)
             return
+        }
+        if (!source.isDirectory) {
+            val arrived = findTransferredCopy(srcProvider, dstProvider, source, targetDirectory, state)
+            if (arrived != null) {
+                if (deleteSourceAfterVerify && !removeMovedSource(srcProvider, source, state)) return
+                saveItemState(state = state, source = source, destination = arrived, completedBytes = source.sizeBytes, status = OperationStatus.COMPLETED)
+                return
+            }
         }
         val targetDecision = resolveTargetName(dstProvider, source, targetDirectory, state) ?: return
         val (targetName, replaceExisting) = targetDecision
 
-        // Same-volume native atomic move (skip if checksum verification was explicitly requested on a single file
-        // only when moving across providers; on same FileStore an atomic rename preserves identical inode/blocks).
-        if (deleteSourceAfterVerify &&
-            srcProvider.providerId == dstProvider.providerId &&
-            state.checksumAlgorithm == ChecksumAlgorithm.NONE
-        ) {
-            val nativeAttempt = srcProvider.moveNative(
-                source = source.reference,
-                targetParent = targetDirectory,
-                targetName = targetName,
-                replace = replaceExisting,
-            )
-            if (nativeAttempt != null) {
-                nativeAttempt.fold(
-                    onSuccess = { moved ->
-                        state.completedItems++
-                        state.succeededItems++
-                        state.completedBytes += source.sizeBytes
-                        state.createdReferences += moved.reference
-                        emitProgress(state, source.name)
-                        saveItemState(
-                            state = state,
-                            source = source,
-                            destination = moved.reference,
-                            completedBytes = source.sizeBytes,
-                            status = OperationStatus.COMPLETED,
-                        )
-                        return
-                    },
-                    onFailure = { /* Fall through to verified streaming copy-then-delete */ },
-                )
-            }
-        }
+        if (tryNativeMove(srcProvider, dstProvider, source, targetDirectory, targetName, replaceExisting, state)) return
 
-        val verified = transferRecursive(
+        transferRecursive(
             srcProvider = srcProvider,
             dstProvider = dstProvider,
             source = source,
@@ -919,16 +927,94 @@ class FileOperationEngine(
             existingItem = existingItem,
             state = state,
         )
+    }
 
-        if (deleteSourceAfterVerify && verified) {
-            srcProvider.delete(source.reference).onFailure { err ->
-                state.failures += OperationItemFailure(
-                    sourceReference = source.reference,
-                    itemName = source.name,
-                    reason = "Copied safely, but failed to remove original: ${err.message}",
-                )
-            }
+    /**
+     * A same-volume rename for moves without checksum verification: nothing is copied, so there is
+     * nothing to verify. Returns false when the provider can't rename across these folders.
+     */
+    private suspend fun tryNativeMove(
+        srcProvider: StorageProvider,
+        dstProvider: StorageProvider,
+        source: FileEntry,
+        targetDirectory: StorageReference,
+        targetName: String,
+        replaceExisting: Boolean,
+        state: TransferCounters,
+    ): Boolean {
+        if (!state.durable || srcProvider.providerId != dstProvider.providerId) return false
+        if (state.checksumAlgorithm != ChecksumAlgorithm.NONE) return false
+        val moved = srcProvider.moveNative(
+            source = source.reference,
+            targetParent = targetDirectory,
+            targetName = targetName,
+            replace = replaceExisting,
+        )?.getOrNull() ?: return false
+        state.completedItems++
+        state.succeededItems++
+        state.completedBytes += source.sizeBytes
+        state.createdReferences += moved.reference
+        emitProgress(state, source.name)
+        saveItemState(
+            state = state,
+            source = source,
+            destination = moved.reference,
+            completedBytes = source.sizeBytes,
+            status = OperationStatus.COMPLETED,
+        )
+        return true
+    }
+
+    /**
+     * Deletes one moved file after its copy was verified. A file that changed since it was read
+     * (another app still writing it) is kept, since the copy no longer matches it.
+     */
+    private suspend fun removeMovedSource(
+        srcProvider: StorageProvider,
+        source: FileEntry,
+        state: TransferCounters,
+    ): Boolean {
+        val now = srcProvider.stat(source.reference).getOrNull()?.entry
+        if (now != null && fingerprintOf(now) != fingerprintOf(source)) {
+            failMoveCleanup(state, source, "'${source.name}' changed while it was being moved, so the original was kept.")
+            return false
         }
+        return withContext(NonCancellable) { srcProvider.delete(source.reference) }.fold(
+            onSuccess = { true },
+            onFailure = { err ->
+                failMoveCleanup(state, source, "Copied safely, but couldn't remove the original: ${err.message}")
+                false
+            },
+        )
+    }
+
+    /** Removes a moved folder only once it is empty; anything added to it during the move stays. */
+    private suspend fun removeMovedFolder(
+        srcProvider: StorageProvider,
+        folder: FileEntry,
+        state: TransferCounters,
+    ): Boolean = srcProvider.deleteEmptyDirectory(folder.reference).fold(
+        onSuccess = { true },
+        onFailure = { err ->
+            failMoveCleanup(
+                state,
+                folder,
+                "Moved the contents of '${folder.name}', but kept the original folder: ${err.message}",
+            )
+            false
+        },
+    )
+
+    private suspend fun failMoveCleanup(state: TransferCounters, source: FileEntry, reason: String) {
+        state.failures += OperationItemFailure(source.reference, source.name, reason)
+        saveItemState(
+            state = state,
+            source = source,
+            destination = null,
+            completedBytes = source.sizeBytes,
+            status = OperationStatus.FAILED,
+            errorMessage = reason,
+        )
     }
 
     private suspend fun transferRecursive(
@@ -947,7 +1033,14 @@ class FileOperationEngine(
         if (source.isDirectory) {
             emitProgress(state, source.name)
             val existingDirRef = dstProvider.resolveChild(targetDirectory, resolvedTargetName)
-            val targetSubDir = if (existingDirRef != null && dstProvider.exists(existingDirRef)) {
+                ?.takeIf { dstProvider.exists(it) }
+            val targetSubDir = if (existingDirRef != null) {
+                if (dstProvider.stat(existingDirRef).getOrNull()?.entry?.isDirectory == false) {
+                    val reason = "A file named '$resolvedTargetName' is already where the folder '${source.name}' would go."
+                    state.failures += OperationItemFailure(source.reference, source.name, reason)
+                    saveItemState(state, source, targetDirectory, 0L, OperationStatus.FAILED, errorMessage = reason)
+                    return false
+                }
                 existingDirRef
             } else {
                 val created = dstProvider.createDirectory(targetDirectory, resolvedTargetName)
@@ -958,53 +1051,14 @@ class FileOperationEngine(
                 }
                 created.getOrThrow().reference
             }
-
-            state.createdReferences += targetSubDir
-            val childrenResult = srcProvider.listChildren(source.reference, showHidden = true)
-            if (childrenResult.isFailure) {
-                val reason = childrenResult.exceptionOrNull()?.message ?: "Cannot list '${source.name}'"
-                state.failures += OperationItemFailure(source.reference, source.name, reason)
-                return false
+            if (source.reference.stableKey in state.topLevelKeys) {
+                // Remembered so a resume fills this exact folder, even when Keep Both named it "Photos (1)".
+                saveItemState(state, source, targetSubDir, 0L, OperationStatus.RUNNING)
             }
-
-            var allChildrenVerified = true
-            for (child in childrenResult.getOrThrow()) {
-                if (alreadyTransferred(dstProvider, child, targetSubDir, state)) continue
-                val childDecision = resolveTargetName(dstProvider, child, targetSubDir, state)
-                if (childDecision == null) {
-                    allChildrenVerified = false
-                    continue
-                }
-                val ok = transferRecursive(
-                    srcProvider = srcProvider,
-                    dstProvider = dstProvider,
-                    source = child,
-                    targetDirectory = targetSubDir,
-                    resolvedTargetName = childDecision.first,
-                    replaceExisting = childDecision.second,
-                    bufferSize = bufferSize,
-                    existingItem = state.resumeItems[child.reference.stableKey],
-                    state = state,
-                )
-                if (!ok) allChildrenVerified = false
-            }
-
-            if (allChildrenVerified) {
-                state.completedItems++
-                state.succeededItems++
-                emitProgress(state, source.name)
-                saveItemState(
-                    state = state,
-                    source = source,
-                    destination = targetSubDir,
-                    completedBytes = 0L,
-                    status = OperationStatus.COMPLETED,
-                )
-            }
-            return allChildrenVerified
+            return transferDirectoryInto(srcProvider, dstProvider, source, targetSubDir, state)
         }
 
-        return transferSingleFile(
+        val copied = transferSingleFile(
             srcProvider = srcProvider,
             dstProvider = dstProvider,
             source = source,
@@ -1013,6 +1067,83 @@ class FileOperationEngine(
             replaceExisting = replaceExisting,
             bufferSize = bufferSize,
             existingItem = existingItem,
+            state = state,
+        )
+        // Each moved file goes only after its own copy is verified, never a whole folder at the end.
+        return copied && (!state.durable || removeMovedSource(srcProvider, source, state))
+    }
+
+    /** Copies (or moves) the children of [source] into [targetSubDir], then completes the folder itself. */
+    private suspend fun transferDirectoryInto(
+        srcProvider: StorageProvider,
+        dstProvider: StorageProvider,
+        source: FileEntry,
+        targetSubDir: StorageReference,
+        state: TransferCounters,
+    ): Boolean {
+        state.createdReferences += targetSubDir
+        // A folder link pointing back up the tree would otherwise be walked (and copied) forever.
+        val loopKey = (srcProvider as? LocalStorageProvider)
+            ?.let { runCatching { File(source.reference.id).canonicalPath }.getOrNull() }
+        if (loopKey != null && !state.openFolders.add(loopKey)) {
+            val reason = "Skipped '${source.name}': it links back to a folder that is already being copied."
+            state.failures += OperationItemFailure(source.reference, source.name, reason)
+            return false
+        }
+        try {
+            val childrenResult = srcProvider.listChildren(source.reference, showHidden = true)
+            if (childrenResult.isFailure) {
+                val reason = childrenResult.exceptionOrNull()?.message ?: "Cannot list '${source.name}'"
+                state.failures += OperationItemFailure(source.reference, source.name, reason)
+                return false
+            }
+
+            var allChildrenDone = true
+            for (child in childrenResult.getOrThrow()) {
+                if (state.pauseFlag.get()) throw OperationPausedException(state.completedBytes)
+                if (!transferChild(srcProvider, dstProvider, child, targetSubDir, state)) allChildrenDone = false
+            }
+            if (!allChildrenDone) return false
+            if (state.durable && !removeMovedFolder(srcProvider, source, state)) return false
+
+            state.completedItems++
+            state.succeededItems++
+            emitProgress(state, source.name)
+            saveItemState(
+                state = state,
+                source = source,
+                destination = targetSubDir,
+                completedBytes = 0L,
+                status = OperationStatus.COMPLETED,
+            )
+            return true
+        } finally {
+            loopKey?.let(state.openFolders::remove)
+        }
+    }
+
+    private suspend fun transferChild(
+        srcProvider: StorageProvider,
+        dstProvider: StorageProvider,
+        child: FileEntry,
+        targetSubDir: StorageReference,
+        state: TransferCounters,
+    ): Boolean {
+        if (!child.isDirectory) {
+            val arrived = findTransferredCopy(srcProvider, dstProvider, child, targetSubDir, state)
+            if (arrived != null) return !state.durable || removeMovedSource(srcProvider, child, state)
+        }
+        val (name, replace) = resolveTargetName(dstProvider, child, targetSubDir, state) ?: return false
+        if (tryNativeMove(srcProvider, dstProvider, child, targetSubDir, name, replace, state)) return true
+        return transferRecursive(
+            srcProvider = srcProvider,
+            dstProvider = dstProvider,
+            source = child,
+            targetDirectory = targetSubDir,
+            resolvedTargetName = name,
+            replaceExisting = replace,
+            bufferSize = state.bufferSize,
+            existingItem = state.resumeItems[child.reference.stableKey],
             state = state,
         )
     }
@@ -1049,6 +1180,7 @@ class FileOperationEngine(
                 targetName = targetName,
                 replaceExisting = replaceExisting,
                 bufferSize = bufferSize,
+                existingItem = existingItem,
                 state = state,
             )
         }
@@ -1070,12 +1202,15 @@ class FileOperationEngine(
 
         // Check if we can safely resume from an existing partial temp file (local -> local only,
         // matching source fingerprint, valid partial length).
-        val existingTemp = existingItem?.tempReference?.let(::File)
+        val existingTemp = existingItem?.tempReference?.takeIf { it.startsWith("/") }?.let(::File)
         val canResumeByteOffset = srcProvider.providerId == LocalStorageProvider.PROVIDER_ID &&
             existingTemp != null &&
             existingTemp.exists() &&
             existingItem.sourceFingerprint == currentFingerprint &&
-            existingTemp.length() in 1L until source.sizeBytes
+            existingTemp.length() in 1L until source.sizeBytes &&
+            // The length alone can't show the partial file was left intact; its last bytes must match too.
+            copier.prefixTailMatches(File(source.reference.id), existingTemp, existingTemp.length(), RESUME_CHECK_BYTES)
+        existingItem?.tempReference?.takeIf { !it.startsWith("/") }?.let { deleteTempReference(it) }
 
         val tempFile = if (canResumeByteOffset) {
             existingTemp
@@ -1105,6 +1240,10 @@ class FileOperationEngine(
         var sourceDigestHex: String? = null
 
         return try {
+            ensureFreeSpace(dstDir, source.sizeBytes - startOffset, source.name)
+            if (replaceExisting && finalFile.isDirectory) {
+                throw IOException("A folder named '$targetName' is already where the file '${source.name}' would go.")
+            }
             val algorithm = state.checksumAlgorithm
             if (srcProvider.providerId == LocalStorageProvider.PROVIDER_ID) {
                 val srcFile = File(source.reference.id)
@@ -1165,29 +1304,26 @@ class FileOperationEngine(
                 state.verifiedChecksums[source.reference.stableKey] = destDigest
             }
 
-            // 3. Publish atomically to final filename.
-            val publishedPath = try {
-                if (replaceExisting) {
+            // 3. Publish under the final name.
+            val publishedPath = if (replaceExisting) {
+                try {
                     Files.move(
                         tempFile.toPath(),
                         finalFile.toPath(),
                         StandardCopyOption.ATOMIC_MOVE,
                         StandardCopyOption.REPLACE_EXISTING,
                     )
-                } else {
-                    Files.move(tempFile.toPath(), finalFile.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                }
-            } catch (_: AtomicMoveNotSupportedException) {
-                if (replaceExisting) {
+                } catch (_: AtomicMoveNotSupportedException) {
                     Files.move(tempFile.toPath(), finalFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                } else {
-                    Files.move(tempFile.toPath(), finalFile.toPath())
                 }
+            } else {
+                publishWithoutOverwrite(tempFile, dstDir, targetName, source.isDirectory)
             }
 
             if (source.lastModifiedEpochMs > 0L) {
                 runCatching { publishedPath.toFile().setLastModified(source.lastModifiedEpochMs) }
             }
+            if (state.durable) syncDirectory(dstDir)
 
             val publishedRef = StorageReference(
                 providerId = LocalStorageProvider.PROVIDER_ID,
@@ -1250,25 +1386,36 @@ class FileOperationEngine(
         targetName: String,
         replaceExisting: Boolean,
         bufferSize: Int,
+        existingItem: OperationItemRecord?,
         state: TransferCounters,
     ): Boolean {
         var createdRef: StorageReference? = null
         var bytesCopied = 0L
 
         return try {
-            val existingRef = dstProvider.resolveChild(targetDirectory, targetName)
-            val destinationRef = if (existingRef != null && dstProvider.exists(existingRef)) {
-                if (!replaceExisting) throw IOException("Target '$targetName' already exists.")
-                existingRef
-            } else {
-                val created = dstProvider.createFile(
-                    parent = targetDirectory,
-                    name = targetName,
-                    mimeType = source.mimeType ?: "application/octet-stream",
-                ).getOrThrow()
-                createdRef = created.reference
-                created.reference
+            existingItem?.tempReference?.let { deleteTempReference(it) }
+            val existingRef = dstProvider.resolveChild(targetDirectory, targetName)?.takeIf { dstProvider.exists(it) }
+            if (existingRef != null && !replaceExisting) throw IOException("Target '$targetName' already exists.")
+            if (existingRef != null && dstProvider.stat(existingRef).getOrNull()?.entry?.isDirectory == true) {
+                throw IOException("A folder named '$targetName' is already where the file '${source.name}' would go.")
             }
+            // Written under a hidden name first: a failure or crash never truncates the file being
+            // replaced, and never leaves a partial file that looks finished.
+            val temp = dstProvider.createFile(
+                parent = targetDirectory,
+                name = ".aetherpart-${UUID.randomUUID()}",
+                mimeType = source.mimeType ?: "application/octet-stream",
+            ).getOrThrow()
+            createdRef = temp.reference
+            val destinationRef = temp.reference
+            saveItemState(
+                state = state,
+                source = source,
+                destination = targetDirectory,
+                completedBytes = 0L,
+                status = OperationStatus.RUNNING,
+                tempReference = encodeTempReference(temp.reference),
+            )
 
             val algorithm = state.checksumAlgorithm
             val digest = algorithm.jcaName?.let { MessageDigest.getInstance(it) }
@@ -1291,6 +1438,11 @@ class FileOperationEngine(
             if (source.sizeBytes > 0L && bytesCopied != source.sizeBytes) {
                 throw IOException("Incomplete write for '${source.name}' ($bytesCopied / ${source.sizeBytes} bytes).")
             }
+            // The provider must report the size we wrote; some only fail when the data reaches storage.
+            val storedSize = dstProvider.stat(destinationRef).getOrNull()?.entry?.sizeBytes
+            if (storedSize != null && storedSize > 0L && storedSize != bytesCopied) {
+                throw IOException("Destination verification failed for '${source.name}' (stored $storedSize of $bytesCopied bytes).")
+            }
 
             var verifiedDigest: String? = null
             if (algorithm != ChecksumAlgorithm.NONE && digest != null) {
@@ -1305,22 +1457,39 @@ class FileOperationEngine(
                 state.verifiedChecksums[source.reference.stableKey] = actualHex
             }
 
+            // Publish: the old file goes only now that its replacement is complete.
+            if (existingRef != null) {
+                dstProvider.delete(existingRef).getOrElse { err ->
+                    throw IOException("Couldn't replace '$targetName': ${err.message}")
+                }
+            }
+            val published = dstProvider.rename(destinationRef, targetName).getOrElse { err ->
+                if (existingRef != null) {
+                    // The old file is already gone; keep the verified copy under its temporary name.
+                    createdRef = null
+                    throw IOException("Copied '${source.name}', but couldn't name it '$targetName' (${err.message}). It was kept as ${temp.name}.")
+                }
+                throw err
+            }
+            createdRef = null
+
             state.completedItems++
             state.succeededItems++
-            state.createdReferences += destinationRef
+            state.createdReferences += published.reference
             emitProgress(state, source.name)
             saveItemState(
                 state = state,
                 source = source,
-                destination = destinationRef,
+                destination = published.reference,
                 completedBytes = bytesCopied,
                 status = OperationStatus.COMPLETED,
+                tempReference = null,
                 verifiedChecksum = verifiedDigest,
             )
             true
         } catch (paused: OperationPausedException) {
             // Non-seekable provider (e.g., SAF): clean up partial output and mark for safe file-level restart.
-            createdRef?.let { runCatching { dstProvider.delete(it) } }
+            createdRef?.let { withContext(NonCancellable) { runCatching { dstProvider.delete(it) } } }
             saveItemState(
                 state = state,
                 source = source,
@@ -1331,7 +1500,7 @@ class FileOperationEngine(
             )
             throw paused
         } catch (cancel: CancellationException) {
-            createdRef?.let { runCatching { dstProvider.delete(it) } }
+            createdRef?.let { withContext(NonCancellable) { runCatching { dstProvider.delete(it) } } }
             throw cancel
         } catch (error: Throwable) {
             createdRef?.let { runCatching { dstProvider.delete(it) } }
@@ -1386,7 +1555,8 @@ class FileOperationEngine(
                 null
             }
             ConflictResolution.REPLACE -> {
-                if (candidateRef == source.reference) {
+                // Replacing an item with itself (also through another path to it) would delete it.
+                if (candidateRef.stableKey == source.reference.stableKey || isSamePhysicalItem(source.reference, candidateRef)) {
                     computeUniqueName(dstProvider, targetDirectory, source) to false
                 } else {
                     source.name to true
@@ -1399,16 +1569,95 @@ class FileOperationEngine(
         }
     }
 
+    /** Probes `name (1)`, `name (2)`, … directly; listing a folder of a million files per conflict would stall. */
     private suspend fun computeUniqueName(
         dstProvider: StorageProvider,
         targetDirectory: StorageReference,
         source: FileEntry,
     ): String {
-        val existingNames = dstProvider.listChildren(targetDirectory, showHidden = true)
-            .getOrDefault(emptyList())
-            .map { it.name }
-            .toSet()
-        return FileFormatters.generateUniqueName(source.name, source.isDirectory, existingNames)
+        suspend fun isTaken(name: String): Boolean =
+            dstProvider.resolveChild(targetDirectory, name)?.let { dstProvider.exists(it) } == true
+        if (!isTaken(source.name)) return source.name
+        val dot = if (source.isDirectory) -1 else source.name.lastIndexOf('.')
+        val stem = if (dot > 0) source.name.substring(0, dot) else source.name
+        val ext = if (dot > 0) source.name.substring(dot) else ""
+        var counter = 1
+        while (true) {
+            val candidate = "$stem ($counter)$ext"
+            if (!isTaken(candidate)) return candidate
+            counter++
+        }
+    }
+
+    private fun isSamePhysicalItem(a: StorageReference, b: StorageReference): Boolean {
+        if (a.providerId != LocalStorageProvider.PROVIDER_ID || b.providerId != LocalStorageProvider.PROVIDER_ID) return false
+        return runCatching { Files.isSameFile(File(a.id).toPath(), File(b.id).toPath()) }.getOrDefault(false)
+    }
+
+    /**
+     * Moves a finished temp file to [name] without ever replacing what is there: when another job or
+     * app took the name in the meantime, the file is published as `name (n)` instead.
+     */
+    private fun publishWithoutOverwrite(tempFile: File, dstDir: File, name: String, isDirectory: Boolean): java.nio.file.Path {
+        var candidate = name
+        val dot = if (isDirectory) -1 else name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var counter = 0
+        while (true) {
+            try {
+                // No options: the move checks for an existing target and refuses to replace it.
+                return Files.move(tempFile.toPath(), File(dstDir, candidate).toPath())
+            } catch (_: java.nio.file.FileAlreadyExistsException) {
+                counter++
+                if (counter > MAX_PUBLISH_ATTEMPTS) throw IOException("Couldn't find a free name for '$name'.")
+                candidate = "$stem ($counter)$ext"
+            }
+        }
+    }
+
+    private fun ensureFreeSpace(dir: File, neededBytes: Long, itemName: String) {
+        if (neededBytes <= 0L) return
+        // 0 means the size couldn't be read; the write itself then reports a full disk.
+        val usable = runCatching { dir.usableSpace }.getOrDefault(0L)
+        if (usable in 1 until neededBytes) {
+            throw IOException(
+                "Not enough free space for '$itemName': needs ${FileFormatters.formatBytes(neededBytes)}, " +
+                    "${FileFormatters.formatBytes(usable)} free.",
+            )
+        }
+    }
+
+    /** Best effort: makes a published name survive power loss before the moved original is deleted. */
+    private fun syncDirectory(dir: File) {
+        runCatching {
+            val fd = android.system.Os.open(dir.absolutePath, android.system.OsConstants.O_RDONLY, 0)
+            try {
+                android.system.Os.fsync(fd)
+            } finally {
+                android.system.Os.close(fd)
+            }
+        }
+    }
+
+    private fun encodeTempReference(reference: StorageReference): String =
+        "$TEMP_REF_PREFIX${reference.providerId}|${reference.id}"
+
+    /** Removes a leftover temp file: a local path, or a provider document written by an earlier run. */
+    private suspend fun deleteTempReference(tempReference: String) {
+        withContext(NonCancellable) {
+            if (tempReference.startsWith(TEMP_REF_PREFIX)) {
+                val body = tempReference.removePrefix(TEMP_REF_PREFIX)
+                val providerId = body.substringBefore('|')
+                val id = body.substringAfter('|', missingDelimiterValue = "")
+                if (id.isEmpty()) return@withContext
+                val provider = runCatching { providerLookup.providerFor(providerId) }.getOrNull() ?: return@withContext
+                val ref = StorageReference(providerId, id)
+                if (provider.exists(ref)) runCatching { provider.delete(ref) }
+            } else {
+                runCatching { Files.deleteIfExists(File(tempReference).toPath()) }
+            }
+        }
     }
 
     private suspend fun requestConflictDecision(
@@ -1432,9 +1681,7 @@ class FileOperationEngine(
     private suspend fun cleanupTempFilesForOperation(operationId: String) {
         val items = journalStore.getItemsForOperation(operationId)
         for (item in items) {
-            item.tempReference?.let { path ->
-                runCatching { Files.deleteIfExists(File(path).toPath()) }
-            }
+            item.tempReference?.let { deleteTempReference(it) }
         }
     }
 
@@ -1479,30 +1726,58 @@ class FileOperationEngine(
     }
 
     /**
-     * On resume / retry, a file already at the destination with the same size (and, on local storage,
-     * the same modified time we stamped on it) arrived before the interruption: count it, don't redo it.
+     * On resume / retry, finds the copy of [source] that arrived before the interruption, so it is
+     * counted rather than copied again. Same name and size only nominate a candidate: the journal must
+     * show this job published it there, or its bytes must equal the source's. Name and size alone
+     * could match a different file of the user's, and a move would then delete the only original.
      */
-    private suspend fun alreadyTransferred(
+    private suspend fun findTransferredCopy(
+        srcProvider: StorageProvider,
         dstProvider: StorageProvider,
         source: FileEntry,
         targetDirectory: StorageReference,
         state: TransferCounters,
-    ): Boolean {
-        if (!state.resuming || source.isDirectory) return false
-        val ref = dstProvider.resolveChild(targetDirectory, source.name) ?: return false
-        val existing = dstProvider.stat(ref).getOrNull()?.entry ?: return false
-        if (existing.isDirectory || existing.sizeBytes != source.sizeBytes) return false
-        val checkTime = dstProvider.providerId == LocalStorageProvider.PROVIDER_ID &&
-            source.lastModifiedEpochMs > 0L && existing.lastModifiedEpochMs > 0L
-        if (checkTime && abs(existing.lastModifiedEpochMs - source.lastModifiedEpochMs) > MTIME_TOLERANCE_MS) return false
-        if (state.resumeItems[source.reference.stableKey]?.status != OperationStatus.COMPLETED) {
+    ): StorageReference? {
+        if (!state.resuming || source.isDirectory) return null
+        val ref = dstProvider.resolveChild(targetDirectory, source.name) ?: return null
+        val existing = dstProvider.stat(ref).getOrNull()?.entry ?: return null
+        if (existing.isDirectory || existing.sizeBytes != source.sizeBytes) return null
+        if (isSamePhysicalItem(source.reference, existing.reference)) return null
+
+        val journaled = state.resumeItems[source.reference.stableKey]
+        val publishedByThisJob = journaled?.status == OperationStatus.COMPLETED &&
+            journaled.destinationReference?.stableKey == existing.reference.stableKey
+        val mtimeMatches = dstProvider.providerId == LocalStorageProvider.PROVIDER_ID &&
+            source.lastModifiedEpochMs > 0L && existing.lastModifiedEpochMs > 0L &&
+            abs(existing.lastModifiedEpochMs - source.lastModifiedEpochMs) <= MTIME_TOLERANCE_MS
+        // A copy can trust the timestamp it stamped; a move deletes the source next, so it compares bytes.
+        val proven = publishedByThisJob ||
+            (!state.durable && mtimeMatches) ||
+            sameContent(srcProvider, source.reference, dstProvider, existing.reference, state.bufferSize)
+        if (!proven) return null
+
+        if (journaled?.status != OperationStatus.COMPLETED) {
             state.completedItems++
             state.succeededItems++
             state.completedBytes += source.sizeBytes
         }
         state.createdReferences += existing.reference
-        return true
+        return existing.reference
     }
+
+    private suspend fun sameContent(
+        srcProvider: StorageProvider,
+        source: StorageReference,
+        dstProvider: StorageProvider,
+        destination: StorageReference,
+        bufferSize: Int,
+    ): Boolean = runCatching {
+        srcProvider.openInputStream(source).getOrThrow().use { a ->
+            dstProvider.openInputStream(destination).getOrThrow().use { b ->
+                copier.streamsEqual(a, b, bufferSize)
+            }
+        }
+    }.getOrDefault(false)
 
     private fun isUnder(child: StorageReference, parent: StorageReference): Boolean {
         if (child.providerId != parent.providerId || child == parent) return false
@@ -1782,6 +2057,9 @@ class FileOperationEngine(
         val resumeItems: Map<String, OperationItemRecord>,
         val topLevelKeys: Set<String>,
         val journal: MutableMap<String, OperationItemRecord>,
+        val bufferSize: Int,
+        /** Canonical paths of the local folders being walked right now, to stop at folder links that loop. */
+        val openFolders: MutableSet<String> = HashSet(),
         var lastEmitMs: Long = 0L,
         val failures: MutableList<OperationItemFailure> = mutableListOf(),
         val createdReferences: MutableList<StorageReference> = mutableListOf(),
@@ -1795,5 +2073,9 @@ class FileOperationEngine(
         const val JOURNAL_MIN_BYTES = 16L * 1024 * 1024
         const val MTIME_TOLERANCE_MS = 2_000L
         const val EMIT_INTERVAL_MS = 150L
+        const val RESUME_CHECK_BYTES = 8L * 1024 * 1024
+        const val MAX_PUBLISH_ATTEMPTS = 10_000
+        const val TEMP_REF_PREFIX = "ref:"
+        const val FINISHED_HISTORY_RETENTION_MS = 30L * 24 * 60 * 60 * 1000
     }
 }

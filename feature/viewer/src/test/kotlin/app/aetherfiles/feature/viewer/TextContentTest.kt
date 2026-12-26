@@ -20,6 +20,17 @@ class TextContentTest {
     }
 
     @Test
+    fun `only text that saves back to the same bytes counts as exact`() {
+        assertTrue(TextDecoding.decode("plain text €".toByteArray(Charsets.UTF_8)).isExact)
+        assertTrue(TextDecoding.decode(ByteArray(0)).isExact)
+        // "café" saved as Windows-1252 is not valid UTF-8; editing it would rewrite the é.
+        val latin1 = byteArrayOf(0x63, 0x61, 0x66, 0xE9.toByte())
+        assertFalse(TextDecoding.decode(latin1).isExact)
+        val full = "abc".toByteArray(Charsets.UTF_8)
+        assertFalse(TextDecoding.decode(full, full.size, truncated = true).isExact)
+    }
+
+    @Test
     fun `utf8 cut inside a four byte emoji keeps preceding text`() {
         val full = "hi😀".toByteArray(Charsets.UTF_8)
         assertEquals("hi", TextDecoding.decode(full, full.size - 1, truncated = true).text)

@@ -48,13 +48,18 @@ import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffo
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -65,6 +70,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aetherfiles.core.designsystem.components.AetherBrandMark
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
+import app.aetherfiles.core.model.FileCategory
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.StorageProviderType
@@ -98,6 +104,44 @@ private enum class AppRoute {
     DUPLICATES,
     VIEWER,
 }
+
+private val BackStackSaver = listSaver<SnapshotStateList<AppRoute>, String>(
+    save = { stack -> stack.map { it.name } },
+    restore = { names ->
+        mutableStateListOf<AppRoute>().apply {
+            names.mapNotNullTo(this) { name -> AppRoute.entries.firstOrNull { it.name == name } }
+            if (isEmpty()) add(AppRoute.HOME)
+        }
+    },
+)
+
+/** Restored entries are read-only: their rights are re-read from storage, never trusted from saved state. */
+private val ViewedEntrySaver = Saver<FileEntry?, ArrayList<Any?>>(
+    save = { entry ->
+        entry?.let {
+            arrayListOf(
+                it.reference.providerId, it.reference.id, it.reference.displayPath, it.name, it.isDirectory,
+                it.sizeBytes, it.lastModifiedEpochMs, it.mimeType, it.extension, it.category.name, it.isHidden,
+            )
+        }
+    },
+    restore = { v ->
+        runCatching {
+            FileEntry(
+                reference = StorageReference(v[0] as String, v[1] as String, v[2] as String),
+                name = v[3] as String,
+                parentReference = null,
+                isDirectory = v[4] as Boolean,
+                sizeBytes = v[5] as Long,
+                lastModifiedEpochMs = v[6] as Long,
+                mimeType = v[7] as String?,
+                extension = v[8] as String,
+                category = FileCategory.valueOf(v[9] as String),
+                isHidden = v[10] as Boolean,
+            )
+        }.getOrNull()
+    },
+)
 
 private val fullScreenRoutes = setOf(
     AppRoute.SEARCH,
@@ -146,11 +190,15 @@ fun AetherAppRoot(
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
 
-    val backStack = remember { mutableStateListOf(AppRoute.HOME) }
+    // Saved so the app comes back where the user was after Android kills it in the background.
+    val backStack = rememberSaveable(saver = BackStackSaver) { mutableStateListOf(AppRoute.HOME) }
     val currentRoute = backStack.lastOrNull() ?: AppRoute.HOME
     var pendingBrowseTarget by remember { mutableStateOf<StorageReference?>(null) }
     var browseRequestId by remember { mutableIntStateOf(0) }
-    var viewedEntry by remember { mutableStateOf<FileEntry?>(null) }
+    var viewedEntry by rememberSaveable(stateSaver = ViewedEntrySaver) { mutableStateOf<FileEntry?>(null) }
+    if (currentRoute == AppRoute.VIEWER && viewedEntry == null) {
+        SideEffect { backStack.remove(AppRoute.VIEWER) }
+    }
     var nearbyEntry by remember { mutableStateOf(NearbyEntry.VIEW) }
 
     fun navigateTo(route: AppRoute) {

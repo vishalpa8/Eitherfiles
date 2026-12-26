@@ -8,6 +8,7 @@ import app.aetherfiles.core.indexing.DuplicateGroup
 import app.aetherfiles.core.indexing.FileIndexer
 import app.aetherfiles.core.indexing.IndexState
 import app.aetherfiles.core.model.FileChangeNotifier
+import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.FileOperation
 import app.aetherfiles.core.model.OperationStatus
@@ -57,6 +58,7 @@ class DuplicatesViewModel @Inject constructor(
     val uiState: StateFlow<DuplicatesUiState> = _uiState.asStateFlow()
 
     private var scanJob: Job? = null
+    private var removing = false
 
     init {
         indexer.ensureFresh()
@@ -120,22 +122,67 @@ class DuplicatesViewModel @Inject constructor(
 
     fun moveSelectedToTrash() {
         val state = _uiState.value
-        val targets = state.groups.flatMap { it.files }.filter { it.reference.id in state.selectedPaths }
-        if (targets.isEmpty()) return
-        val targetPaths = targets.mapTo(HashSet()) { it.reference.id }
-        operationEngine.enqueue(FileOperation.Trash(targets)) { result ->
-            viewModelScope.launch {
-                pruneMissing { it in targetPaths }
-                _uiState.update { s ->
-                    s.copy(
-                        message = when (result.status) {
-                            OperationStatus.COMPLETED -> "Moved ${FileFormatters.count(result.succeededCount, "duplicate")} to Recycle Bin."
-                            else -> result.message ?: "Some files couldn't be moved."
-                        },
-                    )
+        if (state.groups.none { g -> g.files.any { it.reference.id in state.selectedPaths } }) return
+        if (removing) return
+        removing = true
+        viewModelScope.launch {
+            val plan = try {
+                withContext(Dispatchers.IO) { planRemoval(state.groups, state.selectedPaths) }
+            } finally {
+                removing = false
+            }
+            val skippedNote = if (plan.skipped > 0) {
+                " Skipped ${FileFormatters.count(plan.skipped, "file")} that changed since the scan or would have removed the last copy."
+            } else {
+                ""
+            }
+            if (plan.targets.isEmpty()) {
+                _uiState.update { it.copy(message = "Nothing was moved.$skippedNote Scan again to refresh.") }
+                return@launch
+            }
+            val targetPaths = plan.targets.mapTo(HashSet()) { it.reference.id }
+            operationEngine.enqueue(FileOperation.Trash(plan.targets)) { result ->
+                viewModelScope.launch {
+                    pruneMissing { it in targetPaths }
+                    _uiState.update { s ->
+                        s.copy(
+                            message = when (result.status) {
+                                OperationStatus.COMPLETED -> "Moved ${FileFormatters.count(result.succeededCount, "duplicate")} to Recycle Bin."
+                                else -> result.message ?: "Some files couldn't be moved."
+                            } + skippedNote,
+                        )
+                    }
                 }
             }
         }
+    }
+
+    private class RemovalPlan(val targets: List<FileEntry>, val skipped: Int)
+
+    /**
+     * Re-checks the disk right before removing: a file is only removed if it is still exactly what was
+     * hashed, and only while another copy in its group is also still intact. Selections can outlive
+     * the scan (a kept copy deleted elsewhere, a rescan), so the keep-one rule is enforced here too.
+     */
+    private fun planRemoval(groups: List<DuplicateGroup>, selected: Set<String>): RemovalPlan {
+        val targets = ArrayList<FileEntry>()
+        var skipped = 0
+        for (group in groups) {
+            val chosen = group.files.filter { it.reference.id in selected }
+            if (chosen.isEmpty()) continue
+            val keptIntact = group.files.any { it.reference.id !in selected && isUnchanged(it, group.sizeBytes) }
+            if (!keptIntact) {
+                skipped += chosen.size
+                continue
+            }
+            chosen.forEach { if (isUnchanged(it, group.sizeBytes)) targets += it else skipped++ }
+        }
+        return RemovalPlan(targets, skipped)
+    }
+
+    private fun isUnchanged(entry: FileEntry, size: Long): Boolean {
+        val file = File(entry.reference.id)
+        return file.isFile && file.length() == size && file.lastModified() == entry.lastModifiedEpochMs
     }
 
     /**

@@ -377,7 +377,12 @@ fun BrowserScreen(
                 SearchStatusLine(
                     matchCount = activePane.visibleEntries.size,
                     isSearching = activePane.isNestedSearching,
+                    isTruncated = activePane.nestedResultsTruncated,
                 )
+            }
+
+            activePane.listingCappedAt?.let { cap ->
+                if (!activePane.hasSelection) ListingCappedLine(cap)
             }
 
             if (activePane.isNestedSearching) {
@@ -705,17 +710,31 @@ private fun BrowserSearchBar(
 private fun SearchStatusLine(
     matchCount: Int,
     isSearching: Boolean,
+    isTruncated: Boolean,
 ) {
     val palette = AetherTheme.palette
     Text(
         text = when {
             isSearching -> "Searching… $matchCount found"
+            isTruncated -> "Showing the first $matchCount matches. Type more to narrow the search."
             matchCount == 1 -> "1 match"
             else -> "$matchCount matches"
         },
         style = MaterialTheme.typography.labelMedium,
         color = palette.inkSecondary,
         maxLines = 1,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = AetherSpacing.md, vertical = 4.dp),
+    )
+}
+
+@Composable
+private fun ListingCappedLine(cap: Int) {
+    Text(
+        text = "Showing the newest ${FileFormatters.count(cap, "item")}. Open the folders in Internal storage to see the rest.",
+        style = MaterialTheme.typography.labelMedium,
+        color = AetherTheme.palette.inkSecondary,
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = AetherSpacing.md, vertical = 4.dp),
@@ -757,15 +776,21 @@ private fun SelectionActionBar(
             if (showDualPaneActions) "Copy to other pane" else "Copy",
             if (showDualPaneActions) onCopyOtherPane else onCopy,
         )
-        AetherIconButton(
-            if (showDualPaneActions) Icons.AutoMirrored.Outlined.DriveFileMove else Icons.Outlined.ContentCut,
-            if (showDualPaneActions) "Move to other pane" else "Move",
-            if (showDualPaneActions) onMoveOtherPane else onCut,
-        )
+        // Same rule as the single-item menu: moving removes the original, so both need delete rights.
+        val canRemove = selected.all { it.capabilities.canDelete }
+        if (canRemove) {
+            AetherIconButton(
+                if (showDualPaneActions) Icons.AutoMirrored.Outlined.DriveFileMove else Icons.Outlined.ContentCut,
+                if (showDualPaneActions) "Move to other pane" else "Move",
+                if (showDualPaneActions) onMoveOtherPane else onCut,
+            )
+        }
         if (selected.all { it.reference.hasFilePath }) {
             AetherIconButton(Icons.AutoMirrored.Outlined.Send, "Send to nearby device", onSend)
         }
-        AetherIconButton(Icons.Outlined.DeleteOutline, "Delete", onDelete, tint = palette.destructive)
+        if (canRemove) {
+            AetherIconButton(Icons.Outlined.DeleteOutline, "Delete", onDelete, tint = palette.destructive)
+        }
         Box {
             AetherIconButton(Icons.Outlined.MoreVert, "More actions", { showOverflow = true })
             DropdownMenu(

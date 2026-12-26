@@ -4,7 +4,8 @@ import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 
-internal class DecodedText(val text: String, val charset: Charset, val bom: ByteArray)
+/** [isExact] is false when saving [text] back would not reproduce the original bytes (invalid or cut-off input). */
+internal class DecodedText(val text: String, val charset: Charset, val bom: ByteArray, val isExact: Boolean = true)
 
 internal object TextDecoding {
     private val UTF8_BOM = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
@@ -23,12 +24,21 @@ internal object TextDecoding {
         if (truncated) {
             end = if (charset == Charsets.UTF_8) utf8SafeEnd(bytes, start, end) else utf16SafeEnd(bytes, start, end, charset)
         }
+        val count = (end - start).coerceAtLeast(0)
         val text = charset.newDecoder()
             .onMalformedInput(CodingErrorAction.REPLACE)
             .onUnmappableCharacter(CodingErrorAction.REPLACE)
-            .decode(ByteBuffer.wrap(bytes, start, (end - start).coerceAtLeast(0)))
+            .decode(ByteBuffer.wrap(bytes, start, count))
             .toString()
-        return DecodedText(text, charset, bom)
+        val isExact = !truncated && end == length && roundTrips(text, charset, bytes, start, count)
+        return DecodedText(text, charset, bom, isExact)
+    }
+
+    private fun roundTrips(text: String, charset: Charset, bytes: ByteArray, start: Int, count: Int): Boolean {
+        val encoded = text.toByteArray(charset)
+        if (encoded.size != count) return false
+        for (i in 0 until count) if (encoded[i] != bytes[start + i]) return false
+        return true
     }
 
     private fun detect(bytes: ByteArray, length: Int): Pair<Charset, ByteArray> {

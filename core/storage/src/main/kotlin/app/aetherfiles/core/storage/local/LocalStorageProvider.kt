@@ -30,6 +30,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.DirectoryNotEmptyException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
@@ -292,12 +293,25 @@ class LocalStorageProvider @Inject constructor(
                 if (!source.exists()) throw IOException("Source does not exist: ${source.path}")
                 val parent = source.parentFile ?: throw IOException("Cannot rename root directory.")
                 val target = File(parent, validated)
-                if (target.exists() && source.canonicalPath != target.canonicalPath) {
+                if (source.name == validated) return@runCatching toFileEntry(source)
+                // Shared storage and SD cards ignore case, so "photo.JPG" and "photo.jpg" are one entry there.
+                val sameEntry = target.exists() &&
+                    runCatching { Files.isSameFile(source.toPath(), target.toPath()) }.getOrDefault(false)
+                if (target.exists() && !sameEntry) {
                     throw IOException("An item named '$validated' already exists.")
                 }
-                val movedPath = try {
-                    Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                } catch (_: AtomicMoveNotSupportedException) {
+                val movedPath = if (sameEntry) {
+                    // A case-only change: Files.move treats both names as the same file and does nothing.
+                    val step = FileFormatters.uniqueSibling(parent, ".$validated.renaming", source.isDirectory)
+                    Files.move(source.toPath(), step.toPath())
+                    try {
+                        Files.move(step.toPath(), target.toPath())
+                    } catch (e: IOException) {
+                        runCatching { Files.move(step.toPath(), source.toPath()) }
+                        throw e
+                    }
+                } else {
+                    // Without REPLACE_EXISTING this refuses to overwrite an item that appeared meanwhile.
                     Files.move(source.toPath(), target.toPath())
                 }
                 toFileEntry(movedPath.toFile())
@@ -309,6 +323,19 @@ class LocalStorageProvider @Inject constructor(
             val target = File(reference.id)
             if (!target.exists()) return@runCatching
             deleteRecursivelySafe(target)
+        }
+    }
+
+    override suspend fun deleteEmptyDirectory(reference: StorageReference): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val dir = File(reference.id)
+            try {
+                // rmdir refuses a folder that has anything in it, even an entry created a moment ago.
+                Files.deleteIfExists(dir.toPath())
+                Unit
+            } catch (_: DirectoryNotEmptyException) {
+                throw IOException("The folder isn't empty (${dir.list()?.size ?: 0} items).")
+            }
         }
     }
 

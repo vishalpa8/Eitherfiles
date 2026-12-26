@@ -1,8 +1,10 @@
 package app.aetherfiles.core.operations
 
+import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.OperationItemRecord
 import app.aetherfiles.core.model.OperationJournalRecord
 import app.aetherfiles.core.model.OperationStatus
+import app.aetherfiles.core.model.StorageProvider
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.model.TrashItem
 import app.aetherfiles.core.storage.local.LocalRootDiscoverer
@@ -21,6 +23,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 
 class RecycleBinManagerTest {
 
@@ -168,7 +171,112 @@ class RecycleBinManagerTest {
         assertTrue(manager.progress.value.isEmpty())
     }
 
+    @Test
+    fun moveToTrash_recordsTheEntryBeforeTheFileLeavesItsFolder() = runTest {
+        val file = File(workRoot, "draft.txt").apply { writeText("draft") }
+        val entry = localProvider.stat(StorageReference(LocalStorageProvider.PROVIDER_ID, file.absolutePath)).getOrThrow().entry
+        var sourceExistedAtFirstRecord: Boolean? = null
+        trashStore.onUpsert = { if (sourceExistedAtFirstRecord == null) sourceExistedAtFirstRecord = file.exists() }
+
+        val result = manager.moveToTrash(listOf(entry))
+
+        assertEquals(OperationStatus.COMPLETED, result.status)
+        assertEquals(true, sourceExistedAtFirstRecord)
+        assertFalse(file.exists())
+        assertEquals("draft", File(trashStore.getAll().single().trashedLocalPath).readText())
+    }
+
+    @Test
+    fun foreignFolder_keepsTheBinCopyWhenPartOfTheOriginalCannotBeRemoved() = runTest {
+        val folder = File(workRoot, "Shared").apply { mkdirs() }
+        File(folder, "a.txt").writeText("a")
+        File(folder, "locked.txt").writeText("locked")
+        val foreign = ForeignProvider(localProvider, undeletable = setOf("locked.txt"))
+        val manager = managerWith(foreign)
+        val entry = foreign.stat(StorageReference(foreign.providerId, folder.absolutePath)).getOrThrow().entry
+
+        val result = manager.moveToTrash(listOf(entry))
+
+        assertEquals(OperationStatus.PARTIAL_FAILURE, result.status)
+        val binned = trashStore.getAll().single()
+        assertEquals("a", File(binned.trashedLocalPath, "a.txt").readText())
+        assertEquals("locked", File(binned.trashedLocalPath, "locked.txt").readText())
+        assertFalse(File(folder, "a.txt").exists())
+        assertEquals("locked", File(folder, "locked.txt").readText())
+    }
+
+    @Test
+    fun foreignFile_thatCannotBeRemovedIsLeftAloneAndNotBinned() = runTest {
+        val file = File(workRoot, "locked.txt").apply { writeText("locked") }
+        val foreign = ForeignProvider(localProvider, undeletable = setOf("locked.txt"))
+        val manager = managerWith(foreign)
+        val entry = foreign.stat(StorageReference(foreign.providerId, file.absolutePath)).getOrThrow().entry
+
+        val result = manager.moveToTrash(listOf(entry))
+
+        assertEquals(OperationStatus.FAILED, result.status)
+        assertTrue(trashStore.getAll().isEmpty())
+        assertEquals("locked", file.readText())
+        assertTrue(trashRoot.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun foreignFolder_withAnUnsafeChildNameIsRefusedWithoutWritingOutsideTheBin() = runTest {
+        val folder = File(workRoot, "Odd").apply { mkdirs() }
+        File(folder, "fine.txt").writeText("fine")
+        val foreign = ForeignProvider(localProvider, extraChildName = "../escape.txt")
+        val manager = managerWith(foreign)
+        val entry = foreign.stat(StorageReference(foreign.providerId, folder.absolutePath)).getOrThrow().entry
+
+        val result = manager.moveToTrash(listOf(entry))
+
+        assertEquals(OperationStatus.FAILED, result.status)
+        assertEquals("fine", File(folder, "fine.txt").readText())
+        assertTrue(trashStore.getAll().isEmpty())
+        assertFalse(File(trashRoot, "escape.txt").exists())
+        assertTrue(trashRoot.listFiles().orEmpty().isEmpty())
+    }
+
+    private fun managerWith(foreign: ForeignProvider) = RecycleBinManager(
+        trashRootProvider = TrashRootProvider { trashRoot },
+        trashStore = trashStore,
+        providerLookup = ProviderLookup { id -> if (id == foreign.providerId) foreign else localProvider },
+        retentionDaysProvider = { 30 },
+        ioDispatcher = Dispatchers.IO,
+    )
+
+    /** Local files seen through a document-style provider, so the bin has to copy them in. */
+    private class ForeignProvider(
+        private val local: LocalStorageProvider,
+        private val undeletable: Set<String> = emptySet(),
+        private val extraChildName: String? = null,
+    ) : StorageProvider by local {
+        override val providerId: String = "foreign"
+
+        private fun StorageReference.asLocal() = copy(providerId = LocalStorageProvider.PROVIDER_ID)
+        private fun FileEntry.asForeign() = copy(
+            reference = reference.copy(providerId = "foreign"),
+            parentReference = parentReference?.copy(providerId = "foreign"),
+        )
+
+        override suspend fun listChildren(directory: StorageReference, showHidden: Boolean): Result<List<FileEntry>> =
+            local.listChildren(directory.asLocal(), showHidden).map { list ->
+                val children = list.map { it.asForeign() }
+                val extra = extraChildName?.let { name -> children.first().copy(name = name) }
+                children + listOfNotNull(extra)
+            }
+        override suspend fun stat(reference: StorageReference) =
+            local.stat(reference.asLocal()).map { it.copy(entry = it.entry.asForeign()) }
+        override suspend fun exists(reference: StorageReference) = local.exists(reference.asLocal())
+        override suspend fun openInputStream(reference: StorageReference) = local.openInputStream(reference.asLocal())
+        override suspend fun delete(reference: StorageReference): Result<Unit> =
+            if (File(reference.id).name in undeletable) Result.failure(IOException("Protected"))
+            else local.delete(reference.asLocal())
+        override suspend fun deleteEmptyDirectory(reference: StorageReference) = local.deleteEmptyDirectory(reference.asLocal())
+    }
+
     private class InMemoryTrashStore : TrashStore {
+        var onUpsert: () -> Unit = {}
         private val state = MutableStateFlow<List<TrashItem>>(emptyList())
 
         override fun observeAll(): Flow<List<TrashItem>> = state
@@ -179,6 +287,7 @@ class RecycleBinManagerTest {
             state.value.filter { it.expiresAtEpochMs <= nowEpochMs }
 
         override suspend fun upsert(item: TrashItem) {
+            onUpsert()
             state.value = listOf(item) + state.value.filterNot { it.id == item.id }
         }
 
@@ -249,5 +358,7 @@ class RecycleBinManagerTest {
         override suspend fun clearFinishedHistory() {
             records.value = emptyList()
         }
+
+        override suspend fun pruneFinishedHistory(olderThanEpochMs: Long) = Unit
     }
 }

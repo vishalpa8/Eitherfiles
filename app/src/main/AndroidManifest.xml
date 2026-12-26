@@ -63,6 +63,13 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <!-- Files on SD cards and USB drives, which FileProvider's path types can't reach -->
+        <provider
+            android:name="app.aetherfiles.core.storage.VolumeFileProvider"
+            android:authorities="${applicationId}.volumefiles"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <receiver
             android:name=".update.UpdateReceiver"
             android:exported="false" />

@@ -9,6 +9,7 @@ import app.aetherfiles.core.database.preferences.AppPreferencesRepository
 import app.aetherfiles.core.pdf.PdfEngine
 import app.aetherfiles.core.pdf.PdfException
 import app.aetherfiles.core.model.BreadcrumbSegment
+import app.aetherfiles.core.model.CappedListing
 import app.aetherfiles.core.model.ClipboardMode
 import app.aetherfiles.core.model.ConflictDecision
 import app.aetherfiles.core.model.ConflictPrompt
@@ -31,6 +32,8 @@ import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.indexing.FileIndexer
 import app.aetherfiles.core.indexing.IndexedSearch
 import app.aetherfiles.core.operations.LocalSearchEngine
+import app.aetherfiles.core.operations.ToolJobRunner
+import kotlinx.coroutines.CancellationException
 import app.aetherfiles.core.storage.StorageRegistry
 import app.aetherfiles.core.storage.hasFilePath
 import app.aetherfiles.core.storage.local.LocalStorageProvider
@@ -82,6 +85,10 @@ data class BrowserPaneState(
     val folderFilter: FolderFilterState = FolderFilterState(),
     val isNestedSearching: Boolean = false,
     val nestedScannedCount: Int = 0,
+    /** The subfolder search hit its result limit, so more matches may exist. */
+    val nestedResultsTruncated: Boolean = false,
+    /** The listing itself was capped at this many items (very large media categories). */
+    val listingCappedAt: Int? = null,
 ) {
     val hasSelection: Boolean get() = selectedKeys.isNotEmpty()
     val selectedEntries: List<FileEntry>
@@ -143,6 +150,7 @@ class BrowserViewModel @Inject constructor(
     private val archiveEngine: ArchiveEngine,
     private val pdfEngine: PdfEngine,
     private val fileChangeNotifier: FileChangeNotifier,
+    private val toolJobs: ToolJobRunner,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(BrowserUiState())
@@ -317,6 +325,7 @@ class BrowserViewModel @Inject constructor(
                     currentDirectory = directory,
                     rawEntries = instant.orEmpty(),
                     visibleEntries = instantVisible.orEmpty(),
+                    listingCappedAt = (instant as? CappedListing)?.cap,
                     isLoading = true,
                     errorMessage = null,
                     isPermissionError = false,
@@ -324,6 +333,7 @@ class BrowserViewModel @Inject constructor(
                     folderFilter = targetFilter,
                     isNestedSearching = false,
                     nestedScannedCount = 0,
+                    nestedResultsTruncated = false,
                 )
             }
 
@@ -373,6 +383,7 @@ class BrowserViewModel @Inject constructor(
                             currentDirectory = directory,
                             rawEntries = entries,
                             visibleEntries = visible,
+                            listingCappedAt = (entries as? CappedListing)?.cap,
                             breadcrumbs = breadcrumbs,
                             capabilities = capabilities,
                             isLoading = false,
@@ -399,6 +410,7 @@ class BrowserViewModel @Inject constructor(
                             currentDirectory = directory,
                             rawEntries = emptyList(),
                             visibleEntries = emptyList(),
+                            listingCappedAt = null,
                             breadcrumbs = breadcrumbs,
                             capabilities = capabilities,
                             isLoading = false,
@@ -480,7 +492,9 @@ class BrowserViewModel @Inject constructor(
         val searchesSubfolders = nextFilter.isActive && dir != null
 
         // The folder's own matches show at once; a nested search across subfolders follows.
-        updatePane(paneId) { it.copy(folderFilter = nextFilter, isNestedSearching = searchesSubfolders, nestedScannedCount = 0) }
+        updatePane(paneId) {
+            it.copy(folderFilter = nextFilter, isNestedSearching = searchesSubfolders, nestedScannedCount = 0, nestedResultsTruncated = false)
+        }
         val filterSpec = nextFilter.toFilterSpec(state.showHiddenFiles)
         showVisible(paneId, pane.rawEntries) { applyFilterAndSort(it, filterSpec, state.sortSpec) }
         if (searchesSubfolders) triggerNestedSearch(paneId, dir, nextFilter, debounceMs)
@@ -507,7 +521,12 @@ class BrowserViewModel @Inject constructor(
                 sortJobs.remove(paneId)?.cancel()
                 updatePane(paneId) { pane ->
                     if (pane.currentDirectory != directory) pane
-                    else pane.copy(visibleEntries = sorted, isNestedSearching = false, nestedScannedCount = 0)
+                    else pane.copy(
+                        visibleEntries = sorted,
+                        isNestedSearching = false,
+                        nestedScannedCount = 0,
+                        nestedResultsTruncated = indexed.size >= IndexedSearch.DEFAULT_LIMIT,
+                    )
                 }
                 return@launch
             }
@@ -524,6 +543,7 @@ class BrowserViewModel @Inject constructor(
                         visibleEntries = sorted,
                         isNestedSearching = !snapshot.isComplete,
                         nestedScannedCount = snapshot.scannedCount,
+                        nestedResultsTruncated = snapshot.isTruncated,
                     )
                 }
             }
@@ -614,12 +634,46 @@ class BrowserViewModel @Inject constructor(
         operationEngine.clearClipboard()
     }
 
+    /**
+     * The entries that can go into [dest], or null (with a message) when none can. Checked before the
+     * clipboard is cleared, so a paste into the wrong folder doesn't lose what was copied.
+     */
+    private fun transferableInto(dest: StorageReference, entries: List<FileEntry>, move: Boolean): List<FileEntry>? {
+        if (entries.any { isSameOrInside(dest, it) }) {
+            showMessage("A folder can't be copied or moved into itself.")
+            return null
+        }
+        if (!move) return entries
+        val remaining = entries.filterNot { isDirectChild(dest, it) }
+        if (remaining.isEmpty()) {
+            showMessage(if (entries.size == 1) "${entries.single().name} is already in this folder." else "These items are already in this folder.")
+            return null
+        }
+        return remaining
+    }
+
+    private fun isSameOrInside(dest: StorageReference, source: FileEntry): Boolean {
+        val src = source.reference
+        if (dest.providerId != src.providerId) return false
+        if (dest.stableKey == src.stableKey) return true
+        return source.isDirectory && dest.providerId == LocalStorageProvider.PROVIDER_ID &&
+            dest.id.startsWith(src.id.trimEnd('/') + "/")
+    }
+
+    private fun isDirectChild(dest: StorageReference, source: FileEntry): Boolean {
+        val src = source.reference
+        if (dest.providerId != src.providerId) return false
+        if (source.parentReference?.stableKey == dest.stableKey) return true
+        return dest.providerId == LocalStorageProvider.PROVIDER_ID && File(src.id).parent == File(dest.id).path
+    }
+
     fun pasteClipboardHere(paneId: PaneId) {
         val clip = _uiState.value.clipboard ?: return
         val dest = _uiState.value.pane(paneId).currentDirectory ?: return
+        val sources = transferableInto(dest, clip.entries, move = clip.mode == ClipboardMode.CUT) ?: return
         val operation = when (clip.mode) {
-            ClipboardMode.COPY -> FileOperation.Copy(clip.entries, dest)
-            ClipboardMode.CUT -> FileOperation.Move(clip.entries, dest)
+            ClipboardMode.COPY -> FileOperation.Copy(sources, dest)
+            ClipboardMode.CUT -> FileOperation.Move(sources, dest)
         }
         operationEngine.clearClipboard()
         operationEngine.enqueue(operation) { result ->
@@ -640,9 +694,10 @@ class BrowserViewModel @Inject constructor(
 
     fun transferSelectionToOtherPane(sourcePaneId: PaneId, move: Boolean) {
         val targetPaneId = if (sourcePaneId == PaneId.PRIMARY) PaneId.SECONDARY else PaneId.PRIMARY
-        val sources = _uiState.value.pane(sourcePaneId).selectedEntries
+        val selected = _uiState.value.pane(sourcePaneId).selectedEntries
         val destination = _uiState.value.pane(targetPaneId).currentDirectory ?: return
-        if (sources.isEmpty()) return
+        if (selected.isEmpty()) return
+        val sources = transferableInto(destination, selected, move) ?: return
 
         clearSelection(sourcePaneId)
         val op = if (move) {
@@ -724,8 +779,10 @@ class BrowserViewModel @Inject constructor(
         viewModelScope.launch {
             val file = filesOf(listOf(prompt.entry))?.single() ?: return@launch
             runCatching {
-                if (prompt.isLocked) pdfEngine.unlockPdf(file, password, inPlace)
-                else pdfEngine.lockPdf(file, password, inPlace)
+                toolJobs.run(if (prompt.isLocked) "Unlock ${file.name}" else "Lock ${file.name}") {
+                    if (prompt.isLocked) pdfEngine.unlockPdf(file, password, inPlace)
+                    else pdfEngine.lockPdf(file, password, inPlace)
+                }
             }.onSuccess { out ->
                 _uiState.update { it.copy(toolBusyMessage = null) }
                 val msg = when {
@@ -753,8 +810,10 @@ class BrowserViewModel @Inject constructor(
             val folder = outputFolder(paneId, sources) ?: return@launch
             _uiState.update { it.copy(toolBusyMessage = "Compressing to $cleanName…") }
             runCatching {
-                val destZip = FileFormatters.uniqueSibling(folder, cleanName, isDirectory = false)
-                archiveEngine.compressToZip(sources, destZip, password)
+                toolJobs.run("Compress to $cleanName") {
+                    val destZip = FileFormatters.uniqueSibling(folder, cleanName, isDirectory = false)
+                    archiveEngine.compressToZip(sources, destZip, password)
+                }
             }.onSuccess { out ->
                 _uiState.update { it.copy(toolBusyMessage = null) }
                 showMessage("Compressed ${FileFormatters.count(entries.size, "item")} into ${out.name}.${passwordNote(password)}")
@@ -786,13 +845,16 @@ class BrowserViewModel @Inject constructor(
                 val archive = archiveFiles[index]
                 val parent = archive.parentFile ?: continue
                 val result = runCatching {
-                    val dest = if (toSubfolder) {
-                        FileFormatters.uniqueSibling(parent, archiveEngine.defaultExtractFolderName(archive.name), isDirectory = true)
-                    } else {
-                        parent
+                    toolJobs.run("Extract ${entry.name}") {
+                        val dest = if (toSubfolder) {
+                            FileFormatters.uniqueSibling(parent, archiveEngine.defaultExtractFolderName(archive.name), isDirectory = true)
+                        } else {
+                            parent
+                        }
+                        archiveEngine.extract(archive, dest, password = firstPassword.takeIf { index == 0 })
                     }
-                    archiveEngine.extract(archive, dest, password = firstPassword.takeIf { index == 0 })
                 }
+                if (result.exceptionOrNull() is CancellationException) return@launch
                 val error = result.exceptionOrNull()
                 if (error is ArchiveException.PasswordRequired || error is ArchiveException.WrongPassword) {
                     _uiState.update {
@@ -887,7 +949,9 @@ class BrowserViewModel @Inject constructor(
             val folder = outputFolder(paneId, sources) ?: return@launch
             _uiState.update { it.copy(toolBusyMessage = busy) }
             runCatching {
-                build(sources, FileFormatters.uniqueSibling(folder, cleanName, isDirectory = false), password)
+                toolJobs.run(busy.removeSuffix("…")) {
+                    build(sources, FileFormatters.uniqueSibling(folder, cleanName, isDirectory = false), password)
+                }
             }.onSuccess { out ->
                 _uiState.update { it.copy(toolBusyMessage = null) }
                 showMessage(done(out) + passwordNote(password))

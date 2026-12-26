@@ -21,6 +21,7 @@ import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.operations.LocalSearchEngine
 import app.aetherfiles.core.operations.ProviderLookup
+import app.aetherfiles.core.operations.ToolJobRunner
 import app.aetherfiles.core.storage.StorageRegistry
 import app.aetherfiles.core.storage.permissions.PermissionCoordinator
 import io.mockk.coEvery
@@ -184,7 +185,7 @@ class BrowserViewModelTest {
         val archiveEngine = mockk<ArchiveEngine>(relaxed = true)
         val pdfEngine = mockk<PdfEngine>(relaxed = true)
 
-        return BrowserViewModel(registry, engine, searchEngine, permissions, prefs, indexer, indexedSearch, archiveEngine, pdfEngine, FileChangeNotifier())
+        return BrowserViewModel(registry, engine, searchEngine, permissions, prefs, indexer, indexedSearch, archiveEngine, pdfEngine, FileChangeNotifier(), ToolJobRunner())
     }
 
     private fun name(index: Int) = "file_${index.toString().padStart(5, '0')}.txt"

@@ -98,6 +98,15 @@ class FileFormattersTest {
     }
 
     @Test
+    fun validateFileName_measuresTheLimitInUtf8Bytes() {
+        assertTrue(FileFormatters.validateFileName("a".repeat(255)).isSuccess)
+        assertTrue(FileFormatters.validateFileName("a".repeat(256)).isFailure)
+        // 86 CJK characters are 258 bytes in UTF-8.
+        assertTrue(FileFormatters.validateFileName("語".repeat(86)).isFailure)
+        assertTrue(FileFormatters.validateFileName("語".repeat(85)).isSuccess)
+    }
+
+    @Test
     fun generateUniqueName_incrementsCleanlyWithoutBreakingExtensions() {
         val existing = setOf("report.pdf", "report (1).pdf", "archive.tar.gz", "Photos")
         assertEquals("report (2).pdf", FileFormatters.generateUniqueName("report.pdf", false, existing))

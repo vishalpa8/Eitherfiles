@@ -442,8 +442,18 @@ class PdfEngine @Inject constructor(
             isPreferAES = true
         }
 
-    private fun failure(e: Exception, action: String): Exception =
-        if (e is CancellationException) e else PdfException("$action. The file may be damaged.", e)
+    private fun failure(e: Exception, action: String): Exception = when {
+        e is CancellationException -> e
+        // A full disk said "the file may be damaged", sending the user after the wrong problem.
+        e.isOutOfSpace() -> PdfException("$action. There isn't enough free space.", e)
+        else -> PdfException("$action. The file may be damaged.", e)
+    }
+
+    private fun Throwable.isOutOfSpace(): Boolean =
+        generateSequence(this) { it.cause }.take(8).any { t ->
+            val msg = t.message.orEmpty()
+            msg.contains("ENOSPC") || msg.contains("No space left", ignoreCase = true)
+        }
 
     private data class FileStamp(val lastModified: Long, val length: Long) {
         companion object {

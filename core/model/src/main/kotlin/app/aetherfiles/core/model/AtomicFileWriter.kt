@@ -2,9 +2,11 @@ package app.aetherfiles.core.model
 
 import java.io.File
 import java.io.IOException
+import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 
 /**
  * Writes outputs through a hidden `.aetherpart` sibling and swaps it into place only after the
@@ -33,6 +35,8 @@ object AtomicFileWriter {
 
     fun commit(part: File, target: File) {
         if (!part.isFile) throw IOException("Couldn't write ${target.name}.")
+        // On disk before the swap: otherwise a power cut can leave the target empty instead of old or new.
+        FileChannel.open(part.toPath(), StandardOpenOption.WRITE).use { it.force(true) }
         try {
             Files.move(part.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } catch (_: AtomicMoveNotSupportedException) {

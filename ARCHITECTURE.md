@@ -12,7 +12,7 @@
 1. **Strict Separation of Concerns**: UI composables and ViewModels never perform direct filesystem I/O. Every read/write goes through `:core:storage` (`StorageProvider`) and every mutating transfer/batch action goes through `:core:operations` (`FileOperationEngine`).
 2. **Capability-Driven Universal Storage**: Providers never pretend every item has a physical filesystem path. References are typed (`StorageReference` with provider ID + opaque provider key/URI). Every provider reports `FileCapabilities` so UI and engine adapt cleanly to read-only roots, non-seekable SAF streams, or provider-native moves.
 3. **Data Safety Above Speed**:
-   - Bounded-memory streaming (`BufferedStreamCopier`, default 256 KB reusable buffer; never `readBytes()` on arbitrary files).
+   - Bounded-memory streaming (`BufferedStreamCopier` with one reusable buffer per job: 1 MB in the engine, 256 KB copier default; never `readBytes()` on arbitrary files).
    - Temporary destination file + size verification + atomic publish when destination supports it.
    - Cross-volume/cross-provider moves delete the source **only** after verified destination publication.
    - Destructive actions always require explicit user confirmation and report partial failures accurately.
@@ -30,12 +30,19 @@
 :core:database       Room database (operation journals, favorites, recents, SAF grants) & DataStore prefs
 :core:storage        StorageRegistry, LocalStorageProvider, SafStorageProvider, MediaStoreStorageProvider,
                      PermissionCoordinator
-:core:operations     BufferedStreamCopier, FileOperationEngine, conflict resolver, LocalSearchEngine
+:core:operations     BufferedStreamCopier, FileOperationEngine, conflict resolver, LocalSearchEngine,
+                     RecycleBinManager, ToolJobRunner, TransferForegroundService (dataSync)
+:core:indexing       Room file index, IndexedSearch, DuplicateFinder
+:core:archive        Archive engine (Zip4j, Commons Compress, XZ, Zstd-JNI)
+:core:pdf            PdfBox-Android tools
+:core:nearby         Phone-to-phone transfer (Wi-Fi Direct / LAN, TLS, NFC tap to pair)
 :feature:home        Dashboard (storage overview, quick actions, categories, recents, favorites, active transfers)
 :feature:browser     Single & adaptive dual-pane file manager, breadcrumbs, sort/filter, multi-select, dialogs
 :feature:transfers   Active transfer progress monitor & Room-backed operation history
 :feature:search      Cancellable multi-provider search with extension/category/size/date filters & history
 :feature:settings    Tools hub, storage permissions & SAF grant manager, app preferences
+:feature:storage     Storage analyzer & duplicate finder screens
+:feature:viewer      PDF, archive, text and image viewers
 ```
 
 ### Planned Module Extensions (Phases 2–6)
@@ -55,8 +62,8 @@
 | Android 10 | 29 | Scoped Storage introduced (`requestLegacyExternalStorage` compat) | Background activity restrictions | Gesture navigation | `LocalStorageProvider` when permitted; SAF tree grants for user-chosen folders & SD cards. |
 | Android 11–12L | 30–32 | Scoped Storage enforced; `MANAGE_EXTERNAL_STORAGE` special app access; `MediaStore.createTrashRequest` | Foreground service types introduced | Large-screen taskbars | Optional `MANAGE_EXTERNAL_STORAGE` with clear rationale. **Core app remains fully usable without it** via SAF + `MediaStoreStorageProvider`. |
 | Android 13 | 33 | Granular media permissions (`READ_MEDIA_IMAGES`, `VIDEO`, `AUDIO`); `POST_NOTIFICATIONS` | Foreground service notification visibility | Predictive back opt-in | Request granular media permissions for MediaStore browsing; optional notification permission for transfer alerts. |
-| Android 14 | 34 | Selected Photos Access (`READ_MEDIA_VISUAL_USER_SELECTED`) | User-initiated data transfer jobs (`JOB_TYPE_USER_INITIATED`) | Strict foreground service types | Handle partial media grants gracefully; Phase 2 long transfers use user-initiated data transfer jobs. |
-| Android 15 | 35 | 16 KB ELF page-size alignment for native libs | 6-hour `dataSync` FGS cap | Mandatory edge-to-edge | `enableEdgeToEdge()`, WindowInsets padding everywhere, zero unaligned native binaries. |
+| Android 14 | 34 | Selected Photos Access (`READ_MEDIA_VISUAL_USER_SELECTED`) | User-initiated data transfer jobs (`JOB_TYPE_USER_INITIATED`) | Strict foreground service types | Handle partial media grants gracefully; transfers, Recycle Bin jobs and PDF/archive tools keep the process alive with a `dataSync` foreground service (`TransferForegroundService`) started while work runs. |
+| Android 15 | 35 | 16 KB ELF page-size alignment for native libs | 6-hour `dataSync` FGS cap | Mandatory edge-to-edge | `enableEdgeToEdge()`, WindowInsets padding everywhere, zero unaligned native binaries; on the `dataSync` timeout (`Service.onTimeout`) transfers pause, resumable from where they stopped. |
 | Android 16–17 | 36–37 | Local-network runtime permission (`ACCESS_LOCAL_NETWORK` / LAN access gating for SMB/SFTP/Wi-Fi server) | Strict background job quotas | Mandatory adaptive resizability & orientation flexibility on large screens (`sw >= 600dp`) | No fixed portrait lock; `NavigationSuiteScaffold` + adaptive dual-pane browser; LAN permission gating built into Phase 5 network layer. |
 | Android 18 Beta | 38 (preview) | Forward-compatibility testing only | Forward-compatibility testing only | Forward-compatibility testing only | Never shipped as production `compileSdk`/`targetSdk` until stable. |
 
@@ -78,9 +85,9 @@
 3. Detect filename collisions and apply conflict policy (`REPLACE`, `SKIP`, `KEEP_BOTH`, `RENAME`).
 4. Persist an `OperationRecordEntity` in Room (`QUEUED` -> `RUNNING`).
 5. Execute optimal strategy:
-   - Same-volume local move -> `Files.move(ATOMIC_MOVE)` fallback to standard move.
-   - Copy or cross-volume move -> `BufferedStreamCopier` streaming into temporary `.aetherpart` file (on local destinations), verifying written byte count, then atomically publishing to target name.
-6. For cross-volume/cross-provider moves, delete source **only** after destination verification succeeds.
+   - Same-provider move -> provider-native move that never overwrites an existing target.
+   - Copy or cross-volume move -> `BufferedStreamCopier` streaming into a temporary `.aetherpart` file or document, verifying the written byte count, then publishing under the target name without overwriting anything (only an explicit Replace swaps the old file, and only after the new copy is verified).
+6. For cross-volume/cross-provider moves, delete each source file **only** after its copy is verified, and a source folder only once it is empty (files added during the move are kept).
 7. Update Room journal (`COMPLETED`, `PARTIAL_FAILURE`, `FAILED`, or `CANCELLED`) with per-item outcomes and clean up any leftover temporary file on failure/cancellation.
 
 ---
@@ -117,14 +124,14 @@
 - [x] `:feature:viewer` — Clean built-in viewers for PDFs (`PdfRenderer` + zoom + Lock/Unlock + page tools), Archives (entry inspection + Extract here / to folder + password prompt), Text/Code/Markdown/JSON (pretty JSON, inline find, bounded read, edit & atomic save), and Images (zoom + EXIF metadata). Contextually integrated across Browser menus and file open routing.
 
 **PDF Lock / Unlock (replaces the Nearvolt app's PDF tool).** Nearvolt uses Rust `lopdf` with AES-256 (V5), the same user/owner password, all permissions and encrypted metadata, always writing a new `name-locked.pdf` / `name-unlocked.pdf` via `.part` + rename. Keep that crypto profile, but improve on it:
-- Kotlin implementation with PdfBox-Android (`StandardProtectionPolicy`, AES-256) in `:core:pdf`, streamed from disk (no 200 MB in-memory limit), cancellable, run through `FileOperationEngine`.
+- Kotlin implementation with PdfBox-Android (`StandardProtectionPolicy`, AES-256) in `:core:pdf`, streamed from disk (no 200 MB in-memory limit), run through the app-wide `ToolJobRunner` so it finishes even if the screen closes.
 - Contextual, not a separate tool screen: a PDF's item menu / selection bar shows **Lock** (password + confirm) or **Unlock** (password), based on detected encryption state.
 - Unlock asks once: **Unlock this file** (atomic in-place replace via temp file + rename) or **Save unlocked copy** (next to the original, collision-safe `name (unlocked).pdf`). Lock offers the same choice.
 - Wrong password and owner-password-only PDFs get clear, specific errors.
 
-### Phase 5 — Connectivity (Planned)
+### Phase 5 — Connectivity (In progress)
 - [ ] SMB 2/3, SFTP, WebDAV providers with encrypted credential storage
-- [ ] Nearby phone-to-phone transfer (Nearvolt replacement, see below)
+- [x] Nearby phone-to-phone transfer (Nearvolt replacement, shipped as `:core:nearby`, see below)
 - [ ] Android 17 local-network permission integration & USB OTG storage support
 
 **Nearby transfer (replaces the Nearvolt app; USB cable transfer intentionally excluded).** Port Nearvolt's proven design from its Rust engine to Kotlin in `:core:transfer`:

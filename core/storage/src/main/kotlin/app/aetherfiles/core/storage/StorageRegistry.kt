@@ -194,11 +194,12 @@ class StorageRegistry @Inject constructor(
 
     fun resolveShareableUri(reference: StorageReference): Uri? = runCatching {
         when (reference.providerId) {
-            LocalStorageProvider.PROVIDER_ID -> FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                File(reference.id),
-            )
+            LocalStorageProvider.PROVIDER_ID -> {
+                val file = File(reference.id)
+                runCatching { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file) }
+                    .getOrNull()
+                    ?: VolumeFileProvider.uriFor(context, file)
+            }
             SafStorageProvider.PROVIDER_ID -> safProvider.getDocumentContentUri(reference)
             MediaStoreStorageProvider.PROVIDER_ID -> reference.id.toUri()
             else -> null
