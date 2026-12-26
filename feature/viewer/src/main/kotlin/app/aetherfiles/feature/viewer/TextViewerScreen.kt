@@ -50,6 +50,7 @@ import app.aetherfiles.core.designsystem.components.AetherErrorState
 import app.aetherfiles.core.designsystem.components.AetherIconButton
 import app.aetherfiles.core.designsystem.components.AetherProgressBar
 import app.aetherfiles.core.designsystem.components.AetherTopBar
+import app.aetherfiles.core.designsystem.components.centeredContentWidth
 import app.aetherfiles.core.designsystem.components.rememberSyncedTextFieldState
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
@@ -243,7 +244,7 @@ fun TextViewerScreen(
                                         accentColor = palette.accent,
                                     )
                                 }
-                                Text(text = annotated, style = textStyle, modifier = Modifier.fillMaxWidth())
+                                Text(text = annotated, style = textStyle, modifier = Modifier.centeredContentWidth())
                             }
                         }
                     }

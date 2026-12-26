@@ -81,6 +81,11 @@ fun ImageViewerScreen(
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    // A rotation brings the whole image back, fitted and centred.
+    LaunchedEffect(containerSize) {
+        scale = 1f
+        offset = Offset.Zero
+    }
 
     val preview = remember(entry.reference.id) { peekCachedThumbnail(entry.reference.id) }
     val loaded by produceState<LoadedImage?>(initialValue = null, entry.reference.id) {

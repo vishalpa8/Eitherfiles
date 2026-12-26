@@ -446,6 +446,35 @@ fun AetherAppRoot(
     BackHandler(enabled = !drawerState.isOpen && backStack.size > 1) {
         navigateBack()
     }
+    var showExitPrompt by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = !drawerState.isOpen && backStack.size <= 1) {
+        showExitPrompt = true
+    }
+    if (showExitPrompt) {
+        AetherDialog(
+            onDismissRequest = { showExitPrompt = false },
+            title = { Text("Exit Aether Files?", color = palette.inkPrimary) },
+            text = {
+                Text(
+                    text = if (drawerUiState.activeTransferCount > 0) {
+                        "Transfers in progress keep running in the background."
+                    } else {
+                        "You can come back any time from your home screen."
+                    },
+                    color = palette.inkSecondary,
+                )
+            },
+            confirmButton = {
+                AetherButton(
+                    onClick = {
+                        showExitPrompt = false
+                        onCloseApp()
+                    },
+                ) { Text("Exit") }
+            },
+            dismissButton = { AetherCancelButton(onClick = { showExitPrompt = false }) },
+        )
+    }
 
     val drawerItemColors = NavigationDrawerItemDefaults.colors(
         selectedIconColor = palette.accent,

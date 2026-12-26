@@ -25,7 +25,9 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
@@ -70,6 +72,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -85,6 +88,7 @@ import app.aetherfiles.core.designsystem.components.AetherProgressBar
 import app.aetherfiles.core.designsystem.components.AetherSystemBarsHidden
 import app.aetherfiles.core.designsystem.components.AetherTextField
 import app.aetherfiles.core.designsystem.components.AetherTopBar
+import app.aetherfiles.core.designsystem.theme.AetherLayout
 import app.aetherfiles.core.designsystem.theme.AetherShapes
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
@@ -98,6 +102,7 @@ import kotlin.math.roundToInt
 
 private const val ZOOM_SETTLE_MS = 250L
 private const val PREFETCH_PAGES = 2
+private val MAX_PAGE_WIDTH_LANDSCAPE = 640.dp
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -184,8 +189,17 @@ fun PdfViewerScreen(
                     )
                 }
                 else -> {
-                    val containerWidthPx = LocalWindowInfo.current.containerSize.width
-                    val widthPx = (containerWidthPx - with(density) { 24.dp.roundToPx() }).coerceAtLeast(320)
+                    val containerSize = LocalWindowInfo.current.containerSize
+                    val viewportWidthPx = (containerSize.width - with(density) { 24.dp.roundToPx() }).coerceAtLeast(320)
+                    // Pages scroll vertically, centred and no wider than a readable page, so in
+                    // landscape a page sits in the middle instead of stretching edge to edge.
+                    val maxPageWidth = if (containerSize.width > containerSize.height) MAX_PAGE_WIDTH_LANDSCAPE else AetherLayout.MaxContentWidth
+                    val widthPx = minOf(viewportWidthPx, with(density) { maxPageWidth.roundToPx() })
+                    val pageWidth = with(density) { widthPx.toDp() }
+                    LaunchedEffect(widthPx) {
+                        zoom = 1f
+                        panX = 0f
+                    }
                     LaunchedEffect(listState, state.renderVersion, widthPx) {
                         snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index }
                             .filterNotNull()
@@ -201,12 +215,13 @@ fun PdfViewerScreen(
                             .pointerInput(Unit) {
                                 detectTapGestures(onTap = { chromeVisible = !chromeVisible })
                             }
-                            .pointerInput(widthPx) {
+                            .pointerInput(widthPx, viewportWidthPx) {
                                 detectTransformGestures { _, pan, zoomChange, _ ->
                                     val nextZoom = (zoom * zoomChange).coerceIn(1f, 3f)
                                     zoom = nextZoom
-                                    val maxPanX = (widthPx * (nextZoom - 1f)) / 2f
-                                    panX = if (nextZoom > 1f) (panX + pan.x).coerceIn(-maxPanX, maxPanX) else 0f
+                                    // Pan only as far as the zoomed page overflows the screen.
+                                    val maxPanX = ((widthPx * nextZoom - viewportWidthPx) / 2f).coerceAtLeast(0f)
+                                    panX = if (maxPanX > 0f) (panX + pan.x).coerceIn(-maxPanX, maxPanX) else 0f
                                 }
                             },
                         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = contentTop + 12.dp, bottom = 12.dp),
@@ -217,6 +232,7 @@ fun PdfViewerScreen(
                                 index = index,
                                 renderVersion = state.renderVersion,
                                 widthPx = widthPx,
+                                pageWidth = pageWidth,
                                 zoom = zoom,
                                 panX = panX,
                                 renderZoom = renderZoom,
@@ -377,6 +393,7 @@ private fun PdfPageItem(
     index: Int,
     renderVersion: Int,
     widthPx: Int,
+    pageWidth: Dp,
     zoom: Float,
     panX: Float,
     renderZoom: Float,
@@ -405,6 +422,8 @@ private fun PdfPageItem(
         shadowElevation = 1.dp,
         modifier = Modifier
             .fillMaxWidth()
+            .wrapContentWidth(Alignment.CenterHorizontally)
+            .width(pageWidth)
             .graphicsLayer {
                 scaleX = zoom
                 scaleY = zoom

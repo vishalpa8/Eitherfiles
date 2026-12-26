@@ -43,6 +43,7 @@ import app.aetherfiles.core.designsystem.components.AetherPasswordField
 import app.aetherfiles.core.designsystem.components.AetherProgressBar
 import app.aetherfiles.core.designsystem.components.AetherTextButton
 import app.aetherfiles.core.designsystem.components.AetherTopBar
+import app.aetherfiles.core.designsystem.components.centeredContentWidth
 import app.aetherfiles.core.designsystem.theme.AetherSizes
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
@@ -112,7 +113,7 @@ fun ArchiveViewerScreen(
         bottomBar = {
             if (!state.isLoading && state.error == null) {
                 Surface(color = palette.surfacePrimary) {
-                    Column(modifier = Modifier.fillMaxWidth().padding(AetherSpacing.md)) {
+                    Column(modifier = Modifier.centeredContentWidth().padding(AetherSpacing.md)) {
                         if (state.isExtracting) {
                             Text(
                                 text = state.extractProgressText ?: "Extracting…",
@@ -191,6 +192,7 @@ fun ArchiveViewerScreen(
                         // No keys: archives may list the same path more than once (tar -r, duplicate ZIP names).
                         items(state.entries) { item ->
                             AetherListRow(
+                                modifier = Modifier.centeredContentWidth(),
                                 title = item.path.ifBlank { item.name },
                                 subtitle = FileFormatters.formatBytes(item.uncompressedBytes)
                                     .takeIf { !item.isDirectory && item.uncompressedBytes >= 0L },
