@@ -88,7 +88,11 @@ fun SearchScreen(
             }
         }
         if (state.query.isEmpty()) {
-            AetherRecentSearchRow(searches = state.recentSearches, onSelect = viewModel::applyRecentSearch)
+            AetherRecentSearchRow(
+                searches = state.recentSearches,
+                onSelect = viewModel::applyRecentSearch,
+                onClear = viewModel::clearRecentSearches,
+            )
         }
 
         if (state.isSearching) AetherProgressBar(fraction = null, height = 2.dp)
@@ -113,10 +117,17 @@ fun SearchScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    val statusText = buildString {
+                        append(FileFormatters.count(state.results.size, "match"))
+                        if (state.isTruncated) append(" (showing first ${state.results.size})")
+                        if (state.scannedCount > 0) append(" · ${state.scannedCount} scanned")
+                        if (state.errorMessage != null) append(" · ${state.errorMessage}")
+                    }
                     Text(
-                        text = "${state.results.size} match(es)",
+                        text = statusText,
                         style = MaterialTheme.typography.labelMedium,
-                        color = palette.inkSecondary,
+                        color = if (state.errorMessage != null) palette.destructive else palette.inkSecondary,
+                        modifier = Modifier.weight(1f),
                     )
                     if (state.isSearching) {
                         AetherTextButton(onClick = viewModel::cancelSearch) {

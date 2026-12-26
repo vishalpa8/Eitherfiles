@@ -34,4 +34,48 @@ class OperationProgressTest {
         assertEquals(1f, progress(3, 3, 900L, 900L).fraction)
         assertEquals(0f, progress(0, 0, 0L, 0L).fraction)
     }
+
+    @Test
+    fun fractionClampsOutOfRangeCounters() {
+        assertEquals(1f, progress(10, 5, 2_000L, 1_000L).fraction)
+        assertEquals(0f, progress(-2, 5, -100L, 1_000L).fraction)
+    }
+
+    @Test
+    fun trashRemainingDaysDoesNotOverflowOnFarFutureExpiry() {
+        val item = TrashItem(
+            id = "t1",
+            originalReference = StorageReference("local", "/a"),
+            originalParentReference = null,
+            originalName = "a",
+            trashedLocalPath = "/trash/a",
+            isDirectory = false,
+            sizeBytes = 10L,
+            mimeType = null,
+            deletedAtEpochMs = 0L,
+            expiresAtEpochMs = Long.MAX_VALUE,
+        )
+        assertTrue(item.remainingDays(nowEpochMs = 1_000L) > 0)
+        assertEquals(0, item.copy(expiresAtEpochMs = 500L).remainingDays(nowEpochMs = 1_000L))
+    }
+
+    @Test
+    fun conflictPromptsHaveDistinctPromptIds() {
+        val src = FileEntry(
+            reference = StorageReference("local", "/src/a.txt"),
+            name = "a.txt",
+            parentReference = null,
+            isDirectory = false,
+            sizeBytes = 1L,
+            lastModifiedEpochMs = 0L,
+            mimeType = null,
+            extension = "txt",
+            category = FileCategory.DOCUMENTS,
+            isHidden = false,
+        )
+        val existing = src.copy(reference = StorageReference("local", "/dest/a.txt"))
+        val first = ConflictPrompt("op1", src, existing)
+        val second = ConflictPrompt("op1", src, existing)
+        assertTrue(first.promptId != second.promptId)
+    }
 }

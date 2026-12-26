@@ -3,6 +3,7 @@ package app.aetherfiles.feature.viewer
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,6 +12,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.MaterialTheme
@@ -31,7 +34,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntSize
 import androidx.exifinterface.media.ExifInterface
 import app.aetherfiles.core.designsystem.components.AetherCancelButton
 import app.aetherfiles.core.designsystem.components.AetherDialog
@@ -66,6 +71,7 @@ fun ImageViewerScreen(
     var showExif by remember { mutableStateOf(false) }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
 
     val preview = remember(entry.reference.id) { peekCachedThumbnail(entry.reference.id) }
     val loaded by produceState<LoadedImage?>(initialValue = null, entry.reference.id) {
@@ -99,11 +105,12 @@ fun ImageViewerScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .background(palette.canvas),
+                .background(palette.canvas)
+                .onSizeChanged { containerSize = it },
             contentAlignment = Alignment.Center,
         ) {
             val img = loaded
-            val shown = img?.bitmap ?: preview
+            val shown = if (img != null) img.bitmap else preview
             when {
                 shown != null -> {
                     Image(
@@ -113,10 +120,31 @@ fun ImageViewerScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .pointerInput(Unit) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        if (scale > 1.05f) {
+                                            scale = 1f
+                                            offset = Offset.Zero
+                                        } else {
+                                            scale = 2.5f
+                                        }
+                                    },
+                                )
+                            }
+                            .pointerInput(containerSize) {
                                 detectTransformGestures { _, pan, zoom, _ ->
                                     val nextScale = (scale * zoom).coerceIn(1f, 5f)
                                     scale = nextScale
-                                    offset = if (nextScale > 1f) offset + pan else Offset.Zero
+                                    if (nextScale > 1f) {
+                                        val maxX = (containerSize.width * (nextScale - 1f)) / 2f
+                                        val maxY = (containerSize.height * (nextScale - 1f)) / 2f
+                                        offset = Offset(
+                                            x = (offset.x + pan.x).coerceIn(-maxX, maxX),
+                                            y = (offset.y + pan.y).coerceIn(-maxY, maxY),
+                                        )
+                                    } else {
+                                        offset = Offset.Zero
+                                    }
                                 }
                             }
                             .graphicsLayer {
@@ -146,7 +174,10 @@ fun ImageViewerScreen(
             onDismissRequest = { showExif = false },
             title = { Text("Image Info", color = palette.inkPrimary) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                ) {
                     rows.forEach { (label, value) ->
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AetherSpacing.md)) {
                             Text(label, style = MaterialTheme.typography.bodySmall, color = palette.inkSecondary)
@@ -167,14 +198,18 @@ fun ImageViewerScreen(
 }
 
 private fun loadImage(file: File): LoadedImage {
-    val decoded = decodeBoundedImage(file, MAX_DECODE_SIDE_PX)
+    val decoded = try {
+        decodeBoundedImage(file, MAX_DECODE_SIDE_PX)
+    } catch (_: OutOfMemoryError) {
+        runCatching { decodeBoundedImage(file, MAX_DECODE_SIDE_PX / 2) }.getOrNull()
+    }
     return LoadedImage(bitmap = decoded?.bitmap, width = decoded?.sourceWidth ?: 0, height = decoded?.sourceHeight ?: 0)
 }
 
 private fun readExifRows(file: File): List<Pair<String, String>> {
     val rows = mutableListOf<Pair<String, String>>()
     runCatching {
-        val exif = ExifInterface(file)
+        val exif = ExifInterface(file.absolutePath)
         exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)?.let { rows += "Taken" to it }
         val make = exif.getAttribute(ExifInterface.TAG_MAKE)?.trim().orEmpty()
         val model = exif.getAttribute(ExifInterface.TAG_MODEL)?.trim().orEmpty()

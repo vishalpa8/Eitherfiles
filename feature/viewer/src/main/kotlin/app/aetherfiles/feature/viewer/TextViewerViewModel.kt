@@ -2,9 +2,15 @@ package app.aetherfiles.feature.viewer
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.aetherfiles.core.indexing.FileIndexer
 import app.aetherfiles.core.model.AtomicFileWriter
+import app.aetherfiles.core.model.FileChangeNotifier
+import app.aetherfiles.core.model.StorageReference
+import app.aetherfiles.core.operations.ToolJobRunner
+import app.aetherfiles.core.storage.local.LocalStorageProvider
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,6 +34,7 @@ data class TextViewerUiState(
     val isTruncated: Boolean = false,
     val isLoading: Boolean = true,
     val isEditing: Boolean = false,
+    val isSaving: Boolean = false,
     val isDirty: Boolean = false,
     val error: String? = null,
     val message: String? = null,
@@ -52,7 +59,11 @@ data class TextViewerUiState(
 }
 
 @HiltViewModel
-class TextViewerViewModel @Inject constructor() : ViewModel() {
+class TextViewerViewModel @Inject constructor(
+    private val toolJobs: ToolJobRunner,
+    private val fileIndexer: FileIndexer,
+    private val changeNotifier: FileChangeNotifier,
+) : ViewModel() {
 
     private val _uiState = MutableStateFlow(TextViewerUiState())
     val uiState: StateFlow<TextViewerUiState> = _uiState.asStateFlow()
@@ -61,28 +72,38 @@ class TextViewerViewModel @Inject constructor() : ViewModel() {
     private var charset: Charset = Charsets.UTF_8
     private var bom: ByteArray = ByteArray(0)
     private var isExact: Boolean = false
+    private var isWritable: Boolean = true
+    private var originalCrlf: Boolean = false
+    private var loadJob: Job? = null
 
     /** Size and time of the file as loaded or last saved, to notice another app changing it meanwhile. */
     private var loadedStamp: Pair<Long, Long>? = null
-    private var saving = false
 
     fun load(file: File) {
-        if (currentFile?.absolutePath == file.absolutePath && !_uiState.value.isLoading) return
+        val currentStamp = stampOf(file)
+        if (currentFile?.absolutePath == file.absolutePath && !_uiState.value.isLoading && loadedStamp == currentStamp) return
         currentFile = file
         isExact = false
         loadedStamp = null
+        loadJob?.cancel()
         val ext = file.extension.lowercase(Locale.ROOT)
         _uiState.value = TextViewerUiState(fileName = file.name, extension = ext, isLoading = true)
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
             runCatching {
-                val stamp = withContext(Dispatchers.IO) { stampOf(file) }
-                readBounded(file) to stamp
-            }.onSuccess { (read, stamp) ->
+                val (read, stamp, writable) = withContext(Dispatchers.IO) {
+                    val s = stampOf(file)
+                    val w = file.canWrite() && (file.parentFile?.canWrite() != false)
+                    Triple(readBounded(file), s, w)
+                }
+                Triple(read, stamp, writable)
+            }.onSuccess { (read, stamp, writable) ->
                 val (decoded, truncated) = read
                 val text = decoded.text
                 charset = decoded.charset
                 bom = decoded.bom
                 isExact = decoded.isExact
+                isWritable = writable
+                originalCrlf = "\r\n" in text
                 loadedStamp = stamp
                 val formattedJson = if (ext == "json" && !truncated) {
                     withContext(Dispatchers.Default) { formatJsonOrNull(text) }
@@ -124,7 +145,8 @@ class TextViewerViewModel @Inject constructor() : ViewModel() {
     private fun readOnlyReason(): String? = when {
         _uiState.value.isLoading -> "Wait until the file finishes loading."
         _uiState.value.isTruncated -> "Large truncated files are read-only."
-        !_uiState.value.isEditing && _uiState.value.content.length > MAX_EDIT_CHARS ->
+        !isWritable -> "This file is read-only and can't be modified."
+        !_uiState.value.isEditing && !_uiState.value.isDirty && _uiState.value.content.length > MAX_EDIT_CHARS ->
             "Files this large open read-only so the editor stays responsive."
         !isExact -> "This file has characters that can't be saved back exactly, so it's read-only."
         else -> null
@@ -140,42 +162,59 @@ class TextViewerViewModel @Inject constructor() : ViewModel() {
             _uiState.update { it.copy(message = reason) }
             return
         }
-        if (saving) return
-        saving = true
+        if (_uiState.value.isSaving) return
+        _uiState.update { it.copy(isSaving = true) }
         val text = _uiState.value.content
+        val outputText = if (originalCrlf && "\r\n" !in text && '\n' in text) {
+            text.replace("\n", "\r\n")
+        } else {
+            text
+        }
         val saveCharset = charset
         val saveBom = bom
         val expectedStamp = loadedStamp
         viewModelScope.launch {
             runCatching {
-                withContext(Dispatchers.IO) {
-                    if (expectedStamp != null && stampOf(file) != expectedStamp) {
-                        throw IOException("${file.name} was changed by another app after you opened it. Reopen it to edit the new version.")
-                    }
-                    AtomicFileWriter.write(file) { part ->
-                        part.outputStream().use { out ->
-                            out.write(saveBom)
-                            out.write(text.toByteArray(saveCharset))
+                toolJobs.run("Save ${file.name}", lockKey = file.absolutePath) {
+                    withContext(Dispatchers.IO) {
+                        if (expectedStamp != null && stampOf(file) != expectedStamp) {
+                            throw IOException("${file.name} was changed by another app after you opened it. Reopen it to edit the new version.")
                         }
+                        AtomicFileWriter.write(file) { part ->
+                            part.outputStream().use { out ->
+                                out.write(saveBom)
+                                out.write(outputText.toByteArray(saveCharset))
+                            }
+                        }
+                        val newStamp = stampOf(file)
+                        file.parentFile?.absolutePath?.let { parentPath ->
+                            fileIndexer.refreshDirectory(parentPath)
+                            changeNotifier.notifyChanged(
+                                listOf(StorageReference(LocalStorageProvider.PROVIDER_ID, parentPath, parentPath)),
+                            )
+                        }
+                        newStamp
                     }
-                    loadedStamp = stampOf(file)
                 }
-            }.also { saving = false }.onSuccess {
-                val formattedJson = if (_uiState.value.isJson) {
+            }.onSuccess { newStamp ->
+                loadedStamp = newStamp
+                val stillDirty = _uiState.value.content != text
+                val formattedJson = if (_uiState.value.isJson && !stillDirty) {
                     withContext(Dispatchers.Default) { formatJsonOrNull(text) }
                 } else {
                     null
                 }
                 _uiState.update {
                     it.copy(
-                        prettyJson = formattedJson,
-                        isDirty = false,
-                        isEditing = false,
+                        prettyJson = formattedJson ?: it.prettyJson,
+                        isSaving = false,
+                        isDirty = stillDirty,
+                        isEditing = if (stillDirty) it.isEditing else false,
                         message = "Saved ${file.name}.",
                     )
                 }
             }.onFailure { err ->
-                _uiState.update { it.copy(message = err.message ?: "Couldn't save file.") }
+                _uiState.update { it.copy(isSaving = false, message = err.message ?: "Couldn't save file.") }
             }
         }
     }

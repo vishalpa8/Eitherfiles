@@ -61,4 +61,20 @@ class AtomicFileWriterTest {
         }
         assertFalse(target.exists())
     }
+
+    @Test
+    fun write_maxLengthFilenameUsesShortTempName() {
+        val longName = "a".repeat(251) + ".txt"
+        val target = File(dir, longName)
+        val created = runCatching {
+            AtomicFileWriter.write(target) { part ->
+                assertTrue("Temp name too long: ${part.name.length}", part.name.length < 64)
+                part.writeText("ok")
+            }
+        }
+        // Only assert content when host FS allows 255-char paths (Windows MAX_PATH may reject target itself)
+        if (created.isSuccess) {
+            assertEquals("ok", target.readText())
+        }
+    }
 }

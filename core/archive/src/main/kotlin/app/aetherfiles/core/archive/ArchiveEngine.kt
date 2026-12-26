@@ -131,6 +131,10 @@ class ArchiveEngine @Inject constructor() {
             ArchiveFormat.XZ,
             ArchiveFormat.ZSTD,
             -> {
+                // Validate the stream header so corrupt single-stream files fail fast on inspect.
+                FileInputStream(archiveFile).use { raw ->
+                    decompressor(format, raw).use { /* header validated */ }
+                }
                 val innerName = defaultExtractFolderName(archiveFile.name)
                 ArchiveInspection(
                     file = archiveFile,
@@ -167,7 +171,13 @@ class ArchiveEngine @Inject constructor() {
             ?: throw ArchiveException.UnsupportedFormat("Unsupported archive format: ${archiveFile.name}")
         if (archiveFile.isFile && archiveFile.length() == 0L) throw ArchiveException.Damaged()
 
-        if (!destinationDir.exists() && !destinationDir.mkdirs()) {
+        val existedBefore = destinationDir.exists()
+        val spaceProbeDir = if (existedBefore) destinationDir else destinationDir.parentFile ?: destinationDir
+        val initialFree = runCatching { spaceProbeDir.usableSpace }.getOrDefault(0L)
+        if (initialFree in 1 until limits.minFreeBytes) {
+            throw ArchiveException.OutOfSpace("Not enough free space to extract this archive.")
+        }
+        if (!existedBefore && !destinationDir.mkdirs() && !destinationDir.isDirectory) {
             throw ArchiveException("Couldn't create destination folder.")
         }
         val guard = ExtractionGuard(
@@ -194,6 +204,9 @@ class ArchiveEngine @Inject constructor() {
                 -> extractSingleStream(archiveFile, format, guard)
             }
         } catch (e: Exception) {
+            if (!existedBefore && destinationDir.list().isNullOrEmpty()) {
+                runCatching { destinationDir.delete() }
+            }
             throw when {
                 e is CancellationException || e is ArchiveException.OutOfSpace -> e
                 e.isOutOfSpace() -> ArchiveException.OutOfSpace(cause = e)
@@ -218,9 +231,13 @@ class ArchiveEngine @Inject constructor() {
         onProgress: (ArchiveProgress) -> Unit = {},
     ): File = withContext(Dispatchers.IO) {
         require(sources.isNotEmpty()) { "Nothing selected to compress." }
-        val items = collectForZip(sources)
+        if (password != null && password.isEmpty()) {
+            throw ArchiveException("Password cannot be empty.")
+        }
+        val excludedDestination = runCatching { destinationZip.canonicalFile }.getOrDefault(destinationZip.absoluteFile)
+        val items = collectForZip(sources, excludedDestination)
         val totalBytes = items.sumOf { it.sizeBytes }
-        val passwordChars = password?.takeIf { it.isNotEmpty() }?.toCharArray()
+        val passwordChars = password?.toCharArray()
         val encrypt = passwordChars != null
         val buffer = ByteArray(COPY_BUFFER)
         val throttle = ProgressThrottle()
@@ -239,41 +256,49 @@ class ArchiveEngine @Inject constructor() {
             )
         }
 
-        AtomicFileWriter.write(destinationZip) { part ->
-            val out = BufferedOutputStream(FileOutputStream(part), COPY_BUFFER)
-            val sink = if (passwordChars != null) AesZipSink(out, passwordChars) else PlainZipSink(out)
-            sink.use { zos ->
-                items.forEachIndexed { idx, item ->
-                    currentCoroutineContext().ensureActive()
-                    val storeCrc = if (!encrypt && shouldStore(item)) crcOf(item.file, buffer) else null
-                    zos.begin(item, isPrecompressed(item), storeCrc)
-                    if (!item.isDirectory) {
-                        val crc = if (storeCrc != null) CRC32() else null
-                        var written = 0L
-                        FileInputStream(item.file).use { input ->
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val n = input.read(buffer)
-                                if (n < 0) break
-                                zos.write(buffer, 0, n)
-                                crc?.update(buffer, 0, n)
-                                written += n
-                                bytesDone += n
-                                report(item, idx)
+        try {
+            AtomicFileWriter.write(destinationZip) { part ->
+                val out = BufferedOutputStream(FileOutputStream(part), COPY_BUFFER)
+                val sink = if (passwordChars != null) AesZipSink(out, passwordChars) else PlainZipSink(out)
+                sink.use { zos ->
+                    items.forEachIndexed { idx, item ->
+                        currentCoroutineContext().ensureActive()
+                        val storeCrc = if (!encrypt && shouldStore(item)) crcOf(item.file, buffer) else null
+                        zos.begin(item, isPrecompressed(item), storeCrc)
+                        if (!item.isDirectory) {
+                            val crc = if (storeCrc != null) CRC32() else null
+                            var written = 0L
+                            FileInputStream(item.file).use { input ->
+                                while (true) {
+                                    currentCoroutineContext().ensureActive()
+                                    val n = input.read(buffer)
+                                    if (n < 0) break
+                                    zos.write(buffer, 0, n)
+                                    crc?.update(buffer, 0, n)
+                                    written += n
+                                    bytesDone += n
+                                    report(item, idx)
+                                }
+                            }
+                            if (crc != null && (crc.value != storeCrc || written != item.sizeBytes)) {
+                                throw ArchiveException("${item.file.name} changed while it was being compressed.")
                             }
                         }
-                        if (crc != null && (crc.value != storeCrc || written != item.sizeBytes)) {
-                            throw ArchiveException("${item.file.name} changed while it was being compressed.")
-                        }
+                        zos.end()
+                        report(item, idx + 1, force = idx == items.lastIndex)
                     }
-                    zos.end()
-                    report(item, idx + 1, force = idx == items.lastIndex)
                 }
+            }
+        } catch (e: Exception) {
+            when {
+                e is CancellationException || e is ArchiveException -> throw e
+                e.isOutOfSpace() -> throw ArchiveException.OutOfSpace(cause = e)
+                else -> throw e
             }
         }
     }
 
-    private suspend fun collectForZip(sources: List<File>): List<ZipSource> {
+    private suspend fun collectForZip(sources: List<File>, excludedDestination: File): List<ZipSource> {
         val out = ArrayList<ZipSource>()
         val pending = ArrayDeque<Pair<File, String>>()
         // Sources can come from different folders (category views), so two may share a name; a ZIP
@@ -292,10 +317,15 @@ class ArchiveEngine @Inject constructor() {
         while (pending.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
             val (file, entryPath) = pending.removeLast()
+            if (file.name.endsWith(".aetherpart") || file.name.startsWith(".aether-")) continue
+            val canonical = runCatching { file.canonicalFile }.getOrNull()
+            if (canonical != null && canonical == excludedDestination) continue
             val path = file.toPath()
             val own = runCatching {
                 Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
             }.getOrNull() ?: continue
+            // Never follow nested symlinks (files or directories) when compressing.
+            if (own.isSymbolicLink && file !in topLevel) continue
             val attrs = if (own.isSymbolicLink) {
                 runCatching { Files.readAttributes(path, BasicFileAttributes::class.java) }.getOrNull() ?: continue
             } else {
@@ -303,8 +333,6 @@ class ArchiveEngine @Inject constructor() {
             }
             when {
                 attrs.isDirectory -> {
-                    // Nested directory links are skipped so link cycles can't recurse forever.
-                    if (own.isSymbolicLink && file !in topLevel) continue
                     val children = file.listFiles()
                     if (children.isNullOrEmpty()) {
                         out += ZipSource(file, entryPath, isDirectory = true, sizeBytes = 0L, attrs.lastModifiedTime().toMillis())
@@ -419,7 +447,7 @@ class ArchiveEngine @Inject constructor() {
         openZip4j(archiveFile, password).use { z ->
             val headers = readZipHeaders(z)
             val entries = headers.asSequence().take(maxEntries).map { h ->
-                val cleanPath = h.fileName.trimEnd('/')
+                val cleanPath = h.fileName.replace('\\', '/').trimEnd('/')
                 ArchiveEntryInfo(
                     path = cleanPath,
                     name = cleanPath.substringAfterLast('/'),
@@ -505,7 +533,6 @@ class ArchiveEngine @Inject constructor() {
                 try {
                     z.getInputStream(header).use { input -> guard.copyBounded(input, target) }
                 } catch (e: ZipException) {
-                    target.delete()
                     throw mapZipException(e)
                 }
                 count++
@@ -526,9 +553,9 @@ class ArchiveEngine @Inject constructor() {
     private fun inspectSevenZ(archiveFile: File, password: String?, maxEntries: Int): ArchiveInspection {
         return try {
             openSevenZ(archiveFile, password).use { sz ->
-                val all = sz.entries.toList()
+                val all = sz.entries.toList().filterNot { it.isAntiItem }
                 val entries = all.asSequence().take(maxEntries).map { e ->
-                    val clean = e.name.trimEnd('/')
+                    val clean = e.name.replace('\\', '/').trimEnd('/')
                     ArchiveEntryInfo(
                         path = clean,
                         name = clean.substringAfterLast('/'),
@@ -551,7 +578,7 @@ class ArchiveEngine @Inject constructor() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            throw mapSevenZException(e, password, encryptedContent = false, action = "read")
+            throw mapSevenZException(archiveFile, e, password, encryptedContent = false, action = "read")
         }
     }
 
@@ -568,6 +595,10 @@ class ArchiveEngine @Inject constructor() {
                 while (true) {
                     currentCoroutineContext().ensureActive()
                     val entry = sz.nextEntry ?: break
+                    if (entry.isAntiItem) {
+                        processed++
+                        continue
+                    }
                     guard.beginEntry(entry.name, processed, all.size)
                     if (entry.isDirectory) {
                         guard.resolveDirectory(entry.name)
@@ -585,11 +616,20 @@ class ArchiveEngine @Inject constructor() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            throw mapSevenZException(e, password, encryptedContent, action = "extract")
+            throw mapSevenZException(archiveFile, e, password, encryptedContent, action = "extract")
         }
     }
 
+    private fun hasEncryptedSevenZHeader(archiveFile: File): Boolean = try {
+        SevenZFile.builder().setFile(archiveFile).get().use { false }
+    } catch (_: PasswordRequiredException) {
+        true
+    } catch (e: Exception) {
+        e.message?.contains("password", ignoreCase = true) == true
+    }
+
     private fun mapSevenZException(
+        archiveFile: File,
         e: Exception,
         password: String?,
         encryptedContent: Boolean,
@@ -600,7 +640,8 @@ class ArchiveEngine @Inject constructor() {
             e.isOutOfSpace() -> ArchiveException.OutOfSpace(cause = e)
             mentionsPassword && password.isNullOrEmpty() -> ArchiveException.PasswordRequired()
             mentionsPassword -> ArchiveException.WrongPassword()
-            encryptedContent && !password.isNullOrEmpty() && e is IOException -> ArchiveException.WrongPassword()
+            !password.isNullOrEmpty() && e is IOException && (encryptedContent || hasEncryptedSevenZHeader(archiveFile)) ->
+                ArchiveException.WrongPassword()
             else -> ArchiveException("Couldn't $action 7Z archive: ${e.message ?: "corrupted file"}", e)
         }
     }
@@ -623,33 +664,35 @@ class ArchiveEngine @Inject constructor() {
         onListing: (ArchiveListingProgress) -> Unit,
     ): ArchiveInspection {
         val totalBytes = archiveFile.length()
-        val counting = CountingInputStream(FileInputStream(archiveFile))
         val throttle = ProgressThrottle()
         val entries = ArrayList<ArchiveEntryInfo>()
         var uncompressed = 0L
         var truncated = false
-        TarArchiveInputStream(decompressor(format, counting)).use { tar ->
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val entry = tar.nextEntry ?: break
-                if (entries.size >= maxEntries) {
-                    truncated = true
-                    break
-                }
-                val clean = entry.name.trimEnd('/')
-                val size = entry.size.coerceAtLeast(0L)
-                entries += ArchiveEntryInfo(
-                    path = clean,
-                    name = clean.substringAfterLast('/'),
-                    isDirectory = entry.isDirectory,
-                    uncompressedBytes = size,
-                    compressedBytes = -1L,
-                    isEncrypted = false,
-                    lastModifiedEpochMs = entry.lastModifiedDate?.time ?: 0L,
-                )
-                uncompressed += size
-                if (throttle.shouldEmit()) {
-                    onListing(ArchiveListingProgress(entries.toList(), counting.count, totalBytes))
+        FileInputStream(archiveFile).use { raw ->
+            val counting = CountingInputStream(raw)
+            TarArchiveInputStream(decompressor(format, counting)).use { tar ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val entry = tar.nextEntry ?: break
+                    if (entries.size >= maxEntries) {
+                        truncated = true
+                        break
+                    }
+                    val clean = entry.name.replace('\\', '/').trimEnd('/')
+                    val size = entry.size.coerceAtLeast(0L)
+                    entries += ArchiveEntryInfo(
+                        path = clean,
+                        name = clean.substringAfterLast('/'),
+                        isDirectory = entry.isDirectory,
+                        uncompressedBytes = size,
+                        compressedBytes = -1L,
+                        isEncrypted = false,
+                        lastModifiedEpochMs = entry.lastModifiedDate?.time ?: 0L,
+                    )
+                    uncompressed += size
+                    if (throttle.shouldEmit()) {
+                        onListing(ArchiveListingProgress(entries.toList(), counting.count, totalBytes))
+                    }
                 }
             }
         }
@@ -666,21 +709,23 @@ class ArchiveEngine @Inject constructor() {
     private suspend fun extractTar(archiveFile: File, format: ArchiveFormat, guard: ExtractionGuard): Int {
         var processed = 0
         var fileCount = 0
-        TarArchiveInputStream(decompressor(format, FileInputStream(archiveFile))).use { tar ->
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val entry = tar.nextEntry ?: break
-                // Never create symlinks or device nodes from untrusted archives.
-                if (entry.isSymbolicLink || entry.isLink) continue
-                guard.beginEntry(entry.name, processed, 0)
-                if (entry.isDirectory) {
-                    guard.resolveDirectory(entry.name)
-                } else if (entry.isFile) {
-                    val target = guard.resolveFile(entry.name)
-                    guard.copyBounded(tar, target)
-                    fileCount++
+        FileInputStream(archiveFile).use { raw ->
+            TarArchiveInputStream(decompressor(format, raw)).use { tar ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val entry = tar.nextEntry ?: break
+                    // Never create symlinks, hardlinks, FIFOs, or device nodes from untrusted archives.
+                    if (entry.isSymbolicLink || entry.isLink || (!entry.isDirectory && !entry.isFile)) continue
+                    guard.beginEntry(entry.name, processed, 0)
+                    if (entry.isDirectory) {
+                        guard.resolveDirectory(entry.name)
+                    } else {
+                        val target = guard.resolveFile(entry.name)
+                        guard.copyBounded(tar, target)
+                        fileCount++
+                    }
+                    processed++
                 }
-                processed++
             }
         }
         return fileCount
@@ -690,8 +735,10 @@ class ArchiveEngine @Inject constructor() {
         val outputName = defaultExtractFolderName(archiveFile.name)
         guard.beginEntry(outputName, 0, 1)
         val target = guard.resolveFile(outputName)
-        decompressor(format, FileInputStream(archiveFile)).use { input ->
-            guard.copyBounded(input, target)
+        FileInputStream(archiveFile).use { raw ->
+            decompressor(format, raw).use { input ->
+                guard.copyBounded(input, target)
+            }
         }
         return 1
     }
@@ -757,6 +804,7 @@ class ArchiveEngine @Inject constructor() {
         private var processedEntries = 0
         private var totalEntries = 0
         private var totalBytesWritten = 0L
+        private var effectiveDiskBytes = 0L
         private var bytesAtSpaceCheck = 0L
 
         fun beginEntry(rawName: String, processedBefore: Int, total: Int) {
@@ -766,10 +814,26 @@ class ArchiveEngine @Inject constructor() {
                     "Archive contains too many entries (limit ${limits.maxEntries}).",
                 )
             }
-            currentEntry = rawName.trimEnd('/').substringAfterLast('/')
+            // Account for minimum 4 KB filesystem block overhead per entry against inode/small-file bombs.
+            effectiveDiskBytes += BLOCK_OVERHEAD_BYTES
+            if (entriesSeen % SPACE_CHECK_ENTRY_INTERVAL == 0 ||
+                effectiveDiskBytes - bytesAtSpaceCheck >= SPACE_CHECK_INTERVAL_BYTES
+            ) {
+                checkFreeSpace()
+            }
+            currentEntry = rawName.replace('\\', '/').trimEnd('/').substringAfterLast('/')
             processedEntries = processedBefore + 1
             totalEntries = total
             reportProgress()
+        }
+
+        private fun checkFreeSpace() {
+            bytesAtSpaceCheck = effectiveDiskBytes
+            // 0 means the free space couldn't be read; the write itself then reports a full disk.
+            val free = runCatching { canonicalDest.usableSpace }.getOrDefault(0L)
+            if (free in 1 until limits.minFreeBytes) {
+                throw ArchiveException.OutOfSpace("Stopped extracting: the storage is almost full.")
+            }
         }
 
         fun reportProgress(force: Boolean = false) {
@@ -823,9 +887,11 @@ class ArchiveEngine @Inject constructor() {
 
         private fun childDirectory(parent: File, name: String, rawName: String): File {
             var dir = File(parent, name)
-            // A file already has this name (in the destination, or earlier in this archive): the folder
-            // goes beside it, and later entries of the same archive folder follow it there.
-            if (dir.exists() && !dir.isDirectory) dir = FileFormatters.uniqueSibling(parent, name, isDirectory = true)
+            // A file or broken symlink already has this name (in the destination, or earlier in this
+            // archive): the folder goes beside it, and later entries of the same archive folder follow it there.
+            val existsNoFollow = runCatching { Files.exists(dir.toPath(), LinkOption.NOFOLLOW_LINKS) }.getOrDefault(false)
+            val isRealDir = dir.isDirectory && !runCatching { Files.isSymbolicLink(dir.toPath()) }.getOrDefault(false)
+            if (existsNoFollow && !isRealDir) dir = FileFormatters.uniqueSibling(parent, name, isDirectory = true)
             if (!dir.isDirectory && !dir.mkdir() && !dir.isDirectory) {
                 val safe = safeName(name)
                 val alt = if (safe != name) FileFormatters.uniqueSibling(parent, safe, isDirectory = true) else null
@@ -850,6 +916,7 @@ class ArchiveEngine @Inject constructor() {
                     val n = input.read(buffer)
                     if (n < 0) break
                     totalBytesWritten += n
+                    effectiveDiskBytes += n
                     if (totalBytesWritten > limits.maxTotalBytes) {
                         throw ArchiveException.SecurityViolation(
                             "Blocked archive bomb: extracted size exceeds safety limit.",
@@ -863,13 +930,8 @@ class ArchiveEngine @Inject constructor() {
                             )
                         }
                     }
-                    if (totalBytesWritten - bytesAtSpaceCheck >= SPACE_CHECK_INTERVAL_BYTES) {
-                        bytesAtSpaceCheck = totalBytesWritten
-                        // 0 means the free space couldn't be read; the write itself then reports a full disk.
-                        val free = runCatching { canonicalDest.usableSpace }.getOrDefault(0L)
-                        if (free in 1 until limits.minFreeBytes) {
-                            throw ArchiveException.OutOfSpace("Stopped extracting: the storage is almost full.")
-                        }
+                    if (effectiveDiskBytes - bytesAtSpaceCheck >= SPACE_CHECK_INTERVAL_BYTES) {
+                        checkFreeSpace()
                     }
                     writing = true
                     output.write(buffer, 0, n)
@@ -934,6 +996,8 @@ class ArchiveEngine @Inject constructor() {
         private const val COPY_BUFFER = 256 * 1024
         private const val ZIP32_LIMIT = 0xFFFFFFFFL
         private const val SPACE_CHECK_INTERVAL_BYTES = 32L * 1024 * 1024
+        private const val SPACE_CHECK_ENTRY_INTERVAL = 1_000
+        private const val BLOCK_OVERHEAD_BYTES = 4096L
         private const val MAX_OPEN_ATTEMPTS = 4
         private const val MAX_KEPT_EXTENSION = 16
         private const val SUFFIX_ROOM_BYTES = 12

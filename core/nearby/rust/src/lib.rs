@@ -54,18 +54,36 @@ struct Engine {
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<bool>>>>;
 
 struct Receiving {
+    session: u64,
     receiver: Arc<Receiver>,
     pending: Pending,
     _task: AbortOnDrop<()>,
 }
 
 struct Sending {
+    session: u64,
     commands: mpsc::UnboundedSender<Command>,
     stats: Arc<Stats>,
     _task: AbortOnDrop<()>,
 }
 
+struct PendingGuard {
+    pending: Pending,
+    id: u64,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        lock_unpoisoned(&self.pending).remove(&self.id);
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 static ENGINE: OnceLock<Engine> = OnceLock::new();
+static START_LOCK: Mutex<()> = Mutex::new(());
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 struct Queue {
@@ -210,16 +228,25 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
         "receive" => receive(arg(args, "destDir")?, arg(args, "journalDir")?),
         "receiveTickets" => receive_tickets(arg(args, "wifi")?),
         "answer" => Ok(json!({ "delivered": answer(arg(args, "request")?, arg(args, "accept")?) })),
-        "disconnectReceiving" => with_receiver(|r| r.receiver.disconnect()),
-        "stopReceiving" => stop_receiving(),
+        "disconnectReceiving" => with_receiver(arg(args, "session").ok().flatten(), |r| {
+            r.receiver.disconnect()
+        }),
+        "stopReceiving" => stop_receiving(arg(args, "session").ok().flatten()),
         "connect" => connect(&arg::<String>(args, "ticket")?, arg(args, "directAddress")?),
-        "queue" => queue_paths(arg(args, "paths")?),
-        "disconnect" => with_sender(|s| s.commands.send(Command::Disconnect).is_ok()),
-        "cancelBatch" => cancel_batch(arg(args, "batch")?, arg(args, "sending")?),
+        "queue" => queue_paths(arg(args, "paths")?, arg(args, "session").ok().flatten()),
+        "disconnect" => with_sender(arg(args, "session").ok().flatten(), |s| {
+            s.commands.send(Command::Disconnect).is_ok()
+        }),
+        "cancelBatch" => cancel_batch(
+            arg(args, "batch")?,
+            arg(args, "sending")?,
+            arg(args, "session").ok().flatten(),
+        ),
         "skipFile" => skip_file(
             arg(args, "batch")?,
             arg(args, "file")?,
             arg(args, "sending")?,
+            arg(args, "session").ok().flatten(),
         ),
         _ => bail!("unknown command {method}"),
     }
@@ -227,6 +254,7 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
 
 /// Loads or creates this device's identity in `data_dir`. Safe to call again.
 fn start(data_dir: String, name: String) -> Result<Value> {
+    let _guard = lock_unpoisoned(&START_LOCK);
     if ENGINE.get().is_none() {
         let identity = Identity::load_or_create(&Path::new(&data_dir).join("identity.bin"))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -263,7 +291,7 @@ fn receive(dest_dir: String, journal_dir: String) -> Result<Value> {
         dir: dest_dir.into(),
         journal_dir: Some(journal_dir.into()),
         device_name: engine.device_name.clone(),
-        allow_code_pairing: true,
+        allow_code_pairing: false,
     };
     let receiver = Arc::new(Receiver::bind(
         &engine.identity,
@@ -276,7 +304,7 @@ fn receive(dest_dir: String, journal_dir: String) -> Result<Value> {
         Arc::new(move |request: Request| {
             let (tx, rx) = oneshot::channel();
             let id = request.id;
-            pending.lock().unwrap().insert(id, tx);
+            lock_unpoisoned(&pending).insert(id, tx);
             Out {
                 text: Some(request.sender_name),
                 code: request.code,
@@ -284,11 +312,13 @@ fn receive(dest_dir: String, journal_dir: String) -> Result<Value> {
                 ..Out::new(session, "request")
             }
             .send();
-            let pending = pending.clone();
+            let guard = PendingGuard {
+                pending: pending.clone(),
+                id,
+            };
             async move {
-                let answer = rx.await.unwrap_or(false);
-                pending.lock().unwrap().remove(&id);
-                answer
+                let _guard = guard;
+                rx.await.unwrap_or(false)
             }
             .boxed()
         })
@@ -299,7 +329,8 @@ fn receive(dest_dir: String, journal_dir: String) -> Result<Value> {
         Arc::default(),
         move |stats, events| async move { running.run(approve, stats, Some(events)).await },
     ));
-    let previous = engine.receiving.lock().unwrap().replace(Receiving {
+    let previous = lock_unpoisoned(&engine.receiving).replace(Receiving {
+        session,
         receiver,
         pending,
         _task: AbortOnDrop(task),
@@ -311,7 +342,7 @@ fn receive(dest_dir: String, journal_dir: String) -> Result<Value> {
 /// Tickets for the open Receive. Asked again once a Wi-Fi Direct group is up, so
 /// the tickets carry its details.
 fn receive_tickets(wifi: Option<WifiArgs>) -> Result<Value> {
-    let receiving = engine()?.receiving.lock().unwrap();
+    let receiving = lock_unpoisoned(&engine()?.receiving);
     let receiver = &receiving.as_ref().context("Receive is not open")?.receiver;
     let wifi = wifi.map(|w| WifiDirect {
         ssid: w.ssid,
@@ -327,41 +358,50 @@ fn receive_tickets(wifi: Option<WifiArgs>) -> Result<Value> {
 
 fn answer(request: u64, accept: bool) -> bool {
     let Ok(engine) = engine() else { return false };
-    let receiving = engine.receiving.lock().unwrap();
+    let receiving = lock_unpoisoned(&engine.receiving);
     let Some(receiving) = receiving.as_ref() else {
         return false;
     };
-    let answer = receiving.pending.lock().unwrap().remove(&request);
+    let answer = lock_unpoisoned(&receiving.pending).remove(&request);
     answer.is_some_and(|answer| answer.send(accept).is_ok())
 }
 
-fn with_receiver(action: impl FnOnce(&Receiving)) -> Result<Value> {
-    if let Some(receiving) = engine()?.receiving.lock().unwrap().as_ref() {
-        action(receiving);
+fn with_receiver(expected_session: Option<u64>, action: impl FnOnce(&Receiving)) -> Result<Value> {
+    if let Some(receiving) = lock_unpoisoned(&engine()?.receiving).as_ref() {
+        if expected_session.is_none_or(|s| s == receiving.session) {
+            action(receiving);
+        }
     }
     Ok(json!({}))
 }
 
-fn with_sender(action: impl FnOnce(&Sending) -> bool) -> Result<Value> {
-    let done = engine()?
-        .sending
-        .lock()
-        .unwrap()
+fn with_sender(
+    expected_session: Option<u64>,
+    action: impl FnOnce(&Sending) -> bool,
+) -> Result<Value> {
+    let done = lock_unpoisoned(&engine()?.sending)
         .as_ref()
+        .filter(|s| expected_session.is_none_or(|id| id == s.session))
         .is_some_and(action);
     Ok(json!({ "done": done }))
 }
 
 /// Closes Receive. A connected sender is told goodbye first; dropping everything at
 /// once would look like a broken link and leave it reconnecting for minutes.
-fn stop_receiving() -> Result<Value> {
+fn stop_receiving(expected_session: Option<u64>) -> Result<Value> {
     let engine = engine()?;
-    if let Some(receiving) = engine.receiving.lock().unwrap().take() {
-        receiving.receiver.disconnect();
-        engine.runtime.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            drop(receiving);
-        });
+    let mut guard = lock_unpoisoned(&engine.receiving);
+    let matches = guard
+        .as_ref()
+        .is_some_and(|r| expected_session.is_none_or(|s| s == r.session));
+    if matches {
+        if let Some(receiving) = guard.take() {
+            receiving.receiver.disconnect();
+            engine.runtime.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                drop(receiving);
+            });
+        }
     }
     Ok(json!({}))
 }
@@ -405,7 +445,8 @@ fn connect(ticket: &str, direct_address: Option<String>) -> Result<Value> {
             .await
         },
     ));
-    let previous = engine.sending.lock().unwrap().replace(Sending {
+    let previous = lock_unpoisoned(&engine.sending).replace(Sending {
+        session,
         commands,
         stats,
         _task: AbortOnDrop(task),
@@ -420,14 +461,35 @@ struct PathOpener(Vec<PathBuf>);
 
 impl SourceOpener for PathOpener {
     fn open(&self, index: u32) -> std::io::Result<File> {
-        File::open(&self.0[index as usize])
+        let path = self.0.get(index as usize).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "source file index out of range",
+            )
+        })?;
+        // Refuse symlinks and non-regular files (e.g. FIFOs) that may have replaced the path since walk().
+        let sym_meta = fs::symlink_metadata(path)?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to open symlink or non-regular file",
+            ));
+        }
+        let file = File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to read non-regular file",
+            ));
+        }
+        Ok(file)
     }
 }
 
 /// Queues files and folders on the open connection. Folders keep their name as the
 /// top folder on the other side. Returns the batches the selection was cut into,
 /// and how many items couldn't be read.
-fn queue_paths(paths: Vec<String>) -> Result<Value> {
+fn queue_paths(paths: Vec<String>, expected_session: Option<u64>) -> Result<Value> {
     let (files, sources, skipped) = walk(&paths);
     if files.is_empty() {
         bail!("there are no files to send");
@@ -449,8 +511,13 @@ fn queue_paths(paths: Vec<String>) -> Result<Value> {
         files,
         opener: Arc::new(PathOpener(sources)),
     };
-    let sending = engine()?.sending.lock().unwrap();
+    let sending = lock_unpoisoned(&engine()?.sending);
     let sending = sending.as_ref().context("not connected")?;
+    if let Some(expected) = expected_session {
+        if sending.session != expected {
+            bail!("the connection has ended");
+        }
+    }
     sending
         .commands
         .send(Command::Send(set))
@@ -500,38 +567,39 @@ fn walk(paths: &[String]) -> (Vec<FileEntry>, Vec<PathBuf>, u64) {
                         format!("{rel}/{}", entry.file_name().to_string_lossy()),
                     ));
                 }
+            } else {
+                // Symlinks, FIFOs, sockets, device nodes are not sent.
+                skipped += 1;
             }
         }
     }
     (files, sources, skipped)
 }
 
-fn cancel_batch(batch: u32, sending: bool) -> Result<Value> {
+fn cancel_batch(batch: u32, sending: bool, expected_session: Option<u64>) -> Result<Value> {
     if sending {
-        return with_sender(|s| s.commands.send(Command::CancelBatch(batch)).is_ok());
+        return with_sender(expected_session, |s| {
+            s.commands.send(Command::CancelBatch(batch)).is_ok()
+        });
     }
-    let done = engine()?
-        .receiving
-        .lock()
-        .unwrap()
+    let done = lock_unpoisoned(&engine()?.receiving)
         .as_ref()
+        .filter(|r| expected_session.is_none_or(|id| id == r.session))
         .map(|r| r.receiver.cancel_batch(batch))
         .is_some();
     Ok(json!({ "done": done }))
 }
 
-fn skip_file(batch: u32, file: u32, sending: bool) -> Result<Value> {
+fn skip_file(batch: u32, file: u32, sending: bool, expected_session: Option<u64>) -> Result<Value> {
     if sending {
-        return with_sender(|s| {
+        return with_sender(expected_session, |s| {
             s.stats.peer_version() >= SKIP_VERSION
                 && s.commands.send(Command::SkipFile { batch, file }).is_ok()
         });
     }
-    let done = engine()?
-        .receiving
-        .lock()
-        .unwrap()
+    let done = lock_unpoisoned(&engine()?.receiving)
         .as_ref()
+        .filter(|r| expected_session.is_none_or(|id| id == r.session))
         .is_some_and(|r| r.receiver.skip_file(batch, file));
     Ok(json!({ "done": done }))
 }
@@ -654,9 +722,15 @@ fn forward(session: u64, event: Event) {
 }
 
 fn to_jstring(env: &mut JNIEnv, text: &str) -> jstring {
-    env.new_string(text)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    match env.new_string(text) {
+        Ok(s) => s.into_raw(),
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// `call(method, argsJson): String`, always a JSON object.
@@ -667,8 +741,18 @@ pub extern "system" fn Java_app_aetherfiles_core_nearby_NearbyNative_call<'local
     method: JString<'local>,
     args: JString<'local>,
 ) -> jstring {
-    let method: String = env.get_string(&method).map(Into::into).unwrap_or_default();
-    let args: String = env.get_string(&args).map(Into::into).unwrap_or_default();
+    let method: String = env.get_string(&method).map(Into::into).unwrap_or_else(|_| {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        String::new()
+    });
+    let args: String = env.get_string(&args).map(Into::into).unwrap_or_else(|_| {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        String::new()
+    });
     let result = catch_unwind(AssertUnwindSafe(|| {
         let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
         dispatch(&method, &args)
@@ -687,7 +771,11 @@ pub extern "system" fn Java_app_aetherfiles_core_nearby_NearbyNative_nextEvent<'
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let next = queue().rx.lock().map(|rx| rx.recv().ok()).ok().flatten();
+    let next = catch_unwind(AssertUnwindSafe(|| {
+        lock_unpoisoned(&queue().rx).recv().ok()
+    }))
+    .ok()
+    .flatten();
     match next {
         Some(text) => to_jstring(&mut env, &text),
         None => std::ptr::null_mut(),

@@ -38,15 +38,18 @@ class PermissionCoordinator @Inject constructor(
             false
         }
         val legacy = hasPermission(Manifest.permission.READ_EXTERNAL_STORAGE) &&
-            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q || hasPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE))
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R || hasPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE))
+
+        val visualUserSelected = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            hasPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
 
         val mediaImages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            hasPermission(Manifest.permission.READ_MEDIA_IMAGES)
+            hasPermission(Manifest.permission.READ_MEDIA_IMAGES) || visualUserSelected
         } else {
             legacy
         }
         val mediaVideo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            hasPermission(Manifest.permission.READ_MEDIA_VIDEO)
+            hasPermission(Manifest.permission.READ_MEDIA_VIDEO) || visualUserSelected
         } else {
             legacy
         }
@@ -80,7 +83,7 @@ class PermissionCoordinator @Inject constructor(
             Manifest.permission.READ_MEDIA_VIDEO,
             Manifest.permission.READ_MEDIA_AUDIO,
         )
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> arrayOf(
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> arrayOf(
             Manifest.permission.READ_EXTERNAL_STORAGE,
         )
         else -> arrayOf(
@@ -95,11 +98,9 @@ class PermissionCoordinator @Inject constructor(
             Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
             Uri.fromParts("package", context.packageName, null),
         )
-        return if (appIntent.resolveActivity(context.packageManager) != null) {
-            appIntent
-        } else {
-            Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-        }
+        if (appIntent.resolveActivity(context.packageManager) != null) return appIntent
+        val fallback = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+        return fallback.takeIf { it.resolveActivity(context.packageManager) != null }
     }
 
     private fun hasPermission(permission: String): Boolean =

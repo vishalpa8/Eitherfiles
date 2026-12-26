@@ -8,6 +8,7 @@ import android.graphics.pdf.PdfRenderer
 import android.media.MediaMetadataRetriever
 import android.media.ThumbnailUtils
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import android.util.Size
@@ -29,7 +30,10 @@ import androidx.core.graphics.scale
 import app.aetherfiles.core.designsystem.theme.AetherSizes
 import app.aetherfiles.core.model.FileCategory
 import app.aetherfiles.core.model.FileEntry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.max
@@ -52,6 +56,7 @@ fun AetherFileThumbnail(
         modifier = modifier,
         size = size,
         lastModifiedEpochMs = entry.lastModifiedEpochMs,
+        fileSizeBytes = entry.sizeBytes,
     )
 }
 
@@ -59,8 +64,8 @@ fun AetherFileThumbnail(
  * Shows a real preview for local images, videos and PDFs, loaded off the main thread and cached.
  * Falls back to [AetherFileIconBadge] for everything else or while loading.
  *
- * Pass [lastModifiedEpochMs] when known: a cached preview whose timestamp matches is shown without
- * touching the disk; otherwise the file is stat-ed once to detect edits.
+ * Pass [lastModifiedEpochMs] (and [fileSizeBytes]) when known: a cached preview whose metadata
+ * matches is shown without touching the disk; otherwise the file is stat-ed once to detect edits.
  */
 @Composable
 fun AetherFileThumbnail(
@@ -71,24 +76,36 @@ fun AetherFileThumbnail(
     modifier: Modifier = Modifier,
     size: Dp = AetherSizes.Thumbnail,
     lastModifiedEpochMs: Long = 0L,
+    fileSizeBytes: Long = -1L,
 ) {
     val canPreview = !isDirectory && filePath != null &&
         (category == FileCategory.IMAGES || category == FileCategory.VIDEOS || isPdf)
     val targetPx = with(LocalDensity.current) { size.roundToPx() }.coerceAtLeast(1)
     val cacheKey = if (canPreview) ThumbnailCache.key(filePath, targetPx) else null
     val cached = cacheKey?.let(ThumbnailCache::get)
-    val isFresh = cached != null && lastModifiedEpochMs > 0L && cached.lastModified == lastModifiedEpochMs
+    val isFresh = cached != null &&
+        lastModifiedEpochMs > 0L &&
+        cached.lastModified == lastModifiedEpochMs &&
+        (fileSizeBytes < 0L || cached.fileSize == fileSizeBytes)
 
-    val bitmap by produceState(initialValue = cached?.bitmap, cacheKey, lastModifiedEpochMs) {
+    val bitmap by produceState(initialValue = cached?.bitmap, cacheKey, lastModifiedEpochMs, fileSizeBytes) {
         value = cached?.bitmap
         if (cacheKey == null || filePath == null || isFresh) return@produceState
         value = withContext(thumbnailDispatcher) {
-            loadThumbnail(File(filePath), cacheKey, targetPx, isPdf, category == FileCategory.VIDEOS)
+            val signal = CancellationSignal()
+            val handle = currentCoroutineContext().job.invokeOnCompletion {
+                if (it is CancellationException) signal.cancel()
+            }
+            try {
+                loadThumbnail(File(filePath), cacheKey, targetPx, isPdf, category == FileCategory.VIDEOS, signal)
+            } finally {
+                handle.dispose()
+            }
         }
     }
 
     val loaded = bitmap
-    if (loaded != null) {
+    if (loaded != null && !loaded.isRecycled) {
         Image(
             bitmap = loaded.asImageBitmap(),
             contentDescription = null,
@@ -108,7 +125,13 @@ fun AetherFileThumbnail(
 }
 
 /** Largest preview already cached for [filePath], for showing something instantly while a full decode runs. */
-fun peekCachedThumbnail(filePath: String): Bitmap? = ThumbnailCache.largestFor(filePath)
+fun peekCachedThumbnail(filePath: String, lastModifiedEpochMs: Long = 0L): Bitmap? =
+    ThumbnailCache.largestFor(filePath, lastModifiedEpochMs)
+
+/** Called from Application.onTrimMemory() to free thumbnail memory under memory pressure. */
+fun trimThumbnailCache(evictAll: Boolean) {
+    ThumbnailCache.trim(evictAll)
+}
 
 class DecodedImage(val bitmap: Bitmap, val sourceWidth: Int, val sourceHeight: Int)
 
@@ -117,12 +140,15 @@ class DecodedImage(val bitmap: Bitmap, val sourceWidth: Int, val sourceHeight: I
  * just covers [targetPx]. Pixels are software-allocated. Returns null if the image can't be decoded.
  */
 fun decodeBoundedImage(file: File, targetPx: Int, cover: Boolean = false): DecodedImage? = try {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+    if (targetPx <= 0) {
+        null
+    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         var sourceWidth = 0
         var sourceHeight = 0
         val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
             sourceWidth = info.size.width
             sourceHeight = info.size.height
+            if (sourceWidth <= 0 || sourceHeight <= 0) return@decodeBitmap
             val longest = max(sourceWidth, sourceHeight)
             val edge = if (cover) min(sourceWidth, sourceHeight) else longest
             if (edge > targetPx || longest > targetPx * MAX_COVER_ASPECT) {
@@ -135,7 +161,7 @@ fun decodeBoundedImage(file: File, targetPx: Int, cover: Boolean = false): Decod
             }
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         }
-        DecodedImage(bitmap, sourceWidth, sourceHeight)
+        if (sourceWidth <= 0 || sourceHeight <= 0) null else DecodedImage(bitmap, sourceWidth, sourceHeight)
     } else {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
@@ -155,6 +181,8 @@ fun decodeBoundedImage(file: File, targetPx: Int, cover: Boolean = false): Decod
                 ?.let { DecodedImage(it, w, h) }
         }
     }
+} catch (_: OutOfMemoryError) {
+    null
 } catch (_: Exception) {
     null
 }
@@ -163,8 +191,9 @@ private val thumbnailDispatcher = Dispatchers.IO.limitedParallelism(4)
 
 /** A preview's long side may be at most this many times its target size, whatever the source's shape. */
 private const val MAX_COVER_ASPECT = 8
+private const val RECENT_WRITE_GRACE_MS = 5_000L
 
-private class CachedThumbnail(val bitmap: Bitmap?, val lastModified: Long)
+private class CachedThumbnail(val bitmap: Bitmap?, val lastModified: Long, val fileSize: Long)
 
 private object ThumbnailCache {
     private const val NEGATIVE_ENTRY_BYTES = 128
@@ -184,26 +213,60 @@ private object ThumbnailCache {
         cache.put(key, value)
     }
 
-    fun largestFor(path: String): Bitmap? = cache.snapshot().entries
-        .filter { it.key.substringAfter('|') == path }
-        .mapNotNull { it.value.bitmap }
-        .maxByOrNull { it.width * it.height }
+    fun trim(evictAll: Boolean) {
+        if (evictAll) {
+            cache.evictAll()
+        } else {
+            cache.trimToSize(cache.maxSize() / 2)
+        }
+    }
+
+    fun largestFor(path: String, expectedMtime: Long): Bitmap? {
+        if (cache.size() == 0) return null
+        return cache.snapshot().entries
+            .filter {
+                it.key.substringAfter('|') == path &&
+                    (expectedMtime <= 0L || it.value.lastModified == expectedMtime)
+            }
+            .mapNotNull { it.value.bitmap?.takeUnless(Bitmap::isRecycled) }
+            .maxByOrNull { it.width * it.height }
+    }
 }
 
-private fun loadThumbnail(file: File, cacheKey: String, targetPx: Int, isPdf: Boolean, isVideo: Boolean): Bitmap? {
+private fun loadThumbnail(
+    file: File,
+    cacheKey: String,
+    targetPx: Int,
+    isPdf: Boolean,
+    isVideo: Boolean,
+    signal: CancellationSignal,
+): Bitmap? {
     val lastModified = file.lastModified()
+    val fileSize = file.length()
     if (lastModified == 0L || !file.isFile) return null
-    ThumbnailCache.get(cacheKey)?.takeIf { it.lastModified == lastModified }?.let { return it.bitmap }
-    val bitmap = runCatching {
+    ThumbnailCache.get(cacheKey)
+        ?.takeIf { it.lastModified == lastModified && it.fileSize == fileSize }
+        ?.let { return it.bitmap?.takeUnless(Bitmap::isRecycled) }
+    val bitmap = try {
         when {
             isPdf -> renderPdfFirstPage(file, targetPx)
             isVideo -> decodeVideoFrame(file, targetPx)
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
-                ThumbnailUtils.createImageThumbnail(file, Size(targetPx, targetPx), null)
+                ThumbnailUtils.createImageThumbnail(file, Size(targetPx, targetPx), signal)
             else -> decodeBoundedImage(file, targetPx, cover = true)?.bitmap
         }
-    }.getOrNull()
-    ThumbnailCache.put(cacheKey, CachedThumbnail(bitmap, lastModified))
+    } catch (_: OutOfMemoryError) {
+        null
+    } catch (_: Exception) {
+        null
+    }
+    if (!signal.isCanceled) {
+        // Avoid negative-caching brand-new files that may still be flushing to disk.
+        val isBrandNew = kotlin.math.abs(System.currentTimeMillis() - lastModified) < RECENT_WRITE_GRACE_MS
+        if (bitmap != null || !isBrandNew) {
+            ThumbnailCache.put(cacheKey, CachedThumbnail(bitmap, lastModified, fileSize))
+        }
+    }
     return bitmap
 }
 
@@ -246,8 +309,12 @@ private fun scaleToFit(source: Bitmap, targetPx: Int): Bitmap {
     val shortest = min(source.width, source.height)
     if (shortest <= targetPx * 2) return source
     val scale = targetPx * 2f / shortest
-    return source.scale(
+    val scaled = source.scale(
         (source.width * scale).roundToInt().coerceAtLeast(1),
         (source.height * scale).roundToInt().coerceAtLeast(1),
     )
+    if (scaled !== source) {
+        source.recycle()
+    }
+    return scaled
 }

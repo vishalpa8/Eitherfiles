@@ -26,8 +26,13 @@ object ViewerRouter {
         "sql", "toml", "ini", "cfg", "conf", "properties", "gradle", "env", "gitignore",
     )
 
+    private val textFileNames = setOf(
+        ".gitignore", ".gitattributes", ".env", ".editorconfig", ".npmrc", ".bashrc", ".zshrc",
+        ".profile", "makefile", "dockerfile", "readme", "license", "changelog", "notice",
+    )
+
     private val imageExtensions = setOf(
-        "jpg", "jpeg", "png", "webp", "bmp", "heic", "heif", "gif",
+        "jpg", "jpeg", "png", "webp", "bmp", "heic", "heif", "gif", "avif", "ico",
     )
 
     fun classify(entry: FileEntry): ViewerKind {
@@ -35,11 +40,12 @@ object ViewerRouter {
         if (entry.reference.providerId != LocalStorageProvider.PROVIDER_ID) return ViewerKind.EXTERNAL
         val lowerName = entry.name.lowercase(Locale.ROOT)
         val ext = entry.extension.lowercase(Locale.ROOT)
+        val mime = entry.mimeType?.lowercase(Locale.ROOT)
         return when {
-            ext == "pdf" -> ViewerKind.PDF
+            ext == "pdf" || mime == "application/pdf" -> ViewerKind.PDF
             archiveSuffixes.any { lowerName.endsWith(it) } -> ViewerKind.ARCHIVE
-            ext in textExtensions -> ViewerKind.TEXT
-            ext in imageExtensions -> ViewerKind.IMAGE
+            ext in textExtensions || lowerName in textFileNames || mime?.startsWith("text/") == true -> ViewerKind.TEXT
+            ext in imageExtensions || mime?.startsWith("image/") == true -> ViewerKind.IMAGE
             else -> ViewerKind.EXTERNAL
         }
     }

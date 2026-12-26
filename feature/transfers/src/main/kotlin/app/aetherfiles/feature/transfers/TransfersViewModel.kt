@@ -37,9 +37,10 @@ class TransfersViewModel @Inject constructor(
         val visibleActive = active.filter { it.type != OperationType.TRASH }
         val activeIds = active.map { it.operationId }.toSet()
         // Only show paused / failed / partial-failure transfers that can be resumed, retried, or dismissed.
-        // Completed and cancelled transfers are never stored as history.
+        // Instant single-item actions (create/rename) and completed/cancelled ops do not belong here.
+        val actionableTypes = setOf(OperationType.COPY, OperationType.MOVE, OperationType.DELETE)
         val actionable = records.filter { rec ->
-            rec.id !in activeIds && rec.type != OperationType.TRASH && rec.status in setOf(
+            rec.id !in activeIds && rec.type in actionableTypes && rec.status in setOf(
                 OperationStatus.PAUSED,
                 OperationStatus.FAILED,
                 OperationStatus.PARTIAL_FAILURE,

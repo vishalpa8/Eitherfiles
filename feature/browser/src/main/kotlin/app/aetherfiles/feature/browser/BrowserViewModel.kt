@@ -11,8 +11,6 @@ import app.aetherfiles.core.pdf.PdfException
 import app.aetherfiles.core.model.BreadcrumbSegment
 import app.aetherfiles.core.model.CappedListing
 import app.aetherfiles.core.model.ClipboardMode
-import app.aetherfiles.core.model.ConflictDecision
-import app.aetherfiles.core.model.ConflictPrompt
 import app.aetherfiles.core.model.FileCapabilities
 import app.aetherfiles.core.model.FileClipboard
 import app.aetherfiles.core.model.FileChangeNotifier
@@ -28,6 +26,7 @@ import app.aetherfiles.core.model.SortSpec
 import app.aetherfiles.core.model.StorageLocation
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.model.ViewMode
+import app.aetherfiles.core.model.runSuspendCatching
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.indexing.FileIndexer
 import app.aetherfiles.core.indexing.IndexedSearch
@@ -37,6 +36,7 @@ import kotlinx.coroutines.CancellationException
 import app.aetherfiles.core.storage.StorageRegistry
 import app.aetherfiles.core.storage.hasFilePath
 import app.aetherfiles.core.storage.local.LocalStorageProvider
+import app.aetherfiles.core.storage.mediastore.MediaStoreStorageProvider
 import app.aetherfiles.core.storage.permissions.PermissionCoordinator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +49,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
@@ -90,9 +92,9 @@ data class BrowserPaneState(
     /** The listing itself was capped at this many items (very large media categories). */
     val listingCappedAt: Int? = null,
 ) {
-    val hasSelection: Boolean get() = selectedKeys.isNotEmpty()
     val selectedEntries: List<FileEntry>
         get() = if (selectedKeys.isEmpty()) emptyList() else visibleEntries.filter { it.reference.stableKey in selectedKeys }
+    val hasSelection: Boolean get() = selectedEntries.isNotEmpty()
     val canNavigateUp: Boolean get() = breadcrumbs.size > 1
 }
 
@@ -108,7 +110,6 @@ data class BrowserUiState(
     val recentSearches: List<String> = emptyList(),
     val clipboard: FileClipboard? = null,
     val activeOperations: List<OperationProgress> = emptyList(),
-    val pendingConflict: ConflictPrompt? = null,
     val permissionState: PermissionState? = null,
     val inspectedMetadata: FileMetadata? = null,
     val favoriteKeys: Set<String> = emptySet(),
@@ -156,10 +157,13 @@ class BrowserViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(BrowserUiState())
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
 
+    private val initMutex = Mutex()
     private var initialized = false
+    private var pendingExternalTarget: StorageReference? = null
     private val nestedSearchJobs = mutableMapOf<PaneId, Job>()
     private val openJobs = mutableMapOf<PaneId, Job>()
     private val sortJobs = mutableMapOf<PaneId, Job>()
+    private var inspectJob: Job? = null
 
     /** Recently opened folder listings, so revisiting a folder never waits on storage. */
     private val listingCache = object : LinkedHashMap<String, List<FileEntry>>(32, 0.75f, true) {
@@ -201,7 +205,11 @@ class BrowserViewModel @Inject constructor(
                     showHiddenFiles = prefs.showHiddenFiles,
                 )
             }
-            loadLocationsAndInitialDirectory(initialTarget = null)
+            initMutex.withLock {
+                if (!initialized) {
+                    loadLocationsAndInitialDirectoryLocked(initialTarget = pendingExternalTarget)
+                }
+            }
         }
 
         // Continuously observe global preferences (especially global showHiddenFiles).
@@ -223,14 +231,32 @@ class BrowserViewModel @Inject constructor(
 
         // Changes made anywhere (analyzer, duplicates, Recycle Bin restore, the other pane) refresh
         // every cached listing of the affected folders and any pane showing one of them.
+        // Local changes also invalidate MediaStore views (and vice versa) since they back the same files.
         viewModelScope.launch {
             fileChangeNotifier.changes.collect { change ->
                 val keys = change.directories.map { it.stableKey }.toSet()
-                listingCache.keys.removeAll { it.substringBeforeLast('|') in keys }
+                val touchesLocal = change.directories.any { it.providerId == LocalStorageProvider.PROVIDER_ID }
+                val touchesMedia = change.directories.any { it.providerId == MediaStoreStorageProvider.PROVIDER_ID }
+                listingCache.keys.removeAll { cacheKey ->
+                    val dirKey = cacheKey.substringBeforeLast('|')
+                    dirKey in keys ||
+                        (touchesLocal && dirKey.startsWith("${MediaStoreStorageProvider.PROVIDER_ID}:")) ||
+                        (touchesMedia && dirKey.startsWith("${LocalStorageProvider.PROVIDER_ID}:"))
+                }
                 PaneId.entries.forEach { paneId ->
                     val dir = _uiState.value.pane(paneId).currentDirectory ?: return@forEach
-                    if (dir.stableKey in keys) openDirectory(paneId, dir, preserveFilter = true)
+                    val affected = dir.stableKey in keys ||
+                        (touchesLocal && dir.providerId == MediaStoreStorageProvider.PROVIDER_ID) ||
+                        (touchesMedia && dir.providerId == LocalStorageProvider.PROVIDER_ID)
+                    if (affected) openDirectory(paneId, dir, preserveFilter = true)
                 }
+            }
+        }
+
+        viewModelScope.launch {
+            toolJobs.running.collect { running ->
+                val busy = running.firstOrNull()?.let { "$it…" }
+                _uiState.update { it.copy(toolBusyMessage = busy) }
             }
         }
 
@@ -242,11 +268,6 @@ class BrowserViewModel @Inject constructor(
         viewModelScope.launch {
             operationEngine.activeOperations.collect { active ->
                 _uiState.update { it.copy(activeOperations = active) }
-            }
-        }
-        viewModelScope.launch {
-            operationEngine.pendingConflict.collect { conflict ->
-                _uiState.update { it.copy(pendingConflict = conflict) }
             }
         }
         viewModelScope.launch {
@@ -281,16 +302,19 @@ class BrowserViewModel @Inject constructor(
             val root = locations.firstOrNull { it.isPrimary }?.rootReference
                 ?: locations.firstOrNull { it.capabilities.canRead }?.rootReference
                 ?: return
-            openDirectory(PaneId.PRIMARY, root)
+            openDirectory(_uiState.value.activePane, root)
         }
     }
 
     fun openExternalTarget(reference: StorageReference) {
         viewModelScope.launch {
-            if (!initialized) {
-                loadLocationsAndInitialDirectory(initialTarget = reference)
-            } else {
-                openDirectory(PaneId.PRIMARY, reference)
+            initMutex.withLock {
+                if (!initialized) {
+                    pendingExternalTarget = reference
+                    loadLocationsAndInitialDirectoryLocked(initialTarget = reference)
+                } else {
+                    openDirectory(_uiState.value.activePane, reference)
+                }
             }
         }
     }
@@ -395,11 +419,13 @@ class BrowserViewModel @Inject constructor(
                     val visible = offMainIfLarge(entries.size) {
                         applyFilterAndSort(entries, targetFilter.toFilterSpec(state.showHiddenFiles), state.sortSpec)
                     }
+                    val visibleKeys = visible.mapTo(HashSet()) { it.reference.stableKey }
                     updatePane(paneId) {
                         it.copy(
                             currentDirectory = directory,
                             rawEntries = entries,
                             visibleEntries = visible,
+                            selectedKeys = it.selectedKeys.filterTo(HashSet()) { key -> key in visibleKeys },
                             listingCappedAt = (entries as? CappedListing)?.cap,
                             breadcrumbs = breadcrumbs,
                             capabilities = capabilities,
@@ -528,21 +554,36 @@ class BrowserViewModel @Inject constructor(
             if (debounceMs > 0L) delay(debounceMs)
             val showHidden = _uiState.value.showHiddenFiles
             val indexed = if (directory.providerId == LocalStorageProvider.PROVIDER_ID) {
-                indexedSearch.search(filter.query, category = null, includeHidden = showHidden, scopePath = directory.id)
+                indexedSearch.searchWithStatus(
+                    query = filter.query,
+                    category = null,
+                    includeHidden = showHidden,
+                    scopePath = directory.id,
+                )
             } else {
                 null
             }
             if (indexed != null) {
+                val filterSpec = filter.toFilterSpec(showHidden)
+                val liveDirectMatches = _uiState.value.pane(paneId).rawEntries
+                    .filter { FileFormatters.matchesFilter(it, filterSpec) }
+                val mergedByKey = LinkedHashMap<String, FileEntry>(indexed.entries.size + liveDirectMatches.size)
+                indexed.entries.forEach { mergedByKey[it.reference.stableKey] = it }
+                // Merge live direct children so brand-new files don't disappear while the index catches up.
+                liveDirectMatches.forEach { mergedByKey.putIfAbsent(it.reference.stableKey, it) }
+                val merged = mergedByKey.values.toList()
                 val sortSpec = _uiState.value.sortSpec
-                val sorted = offMainIfLarge(indexed.size) { FileFormatters.sortEntries(indexed, sortSpec) }
+                val sorted = offMainIfLarge(merged.size) { FileFormatters.sortEntries(merged, sortSpec) }
+                val sortedKeys = sorted.mapTo(HashSet()) { it.reference.stableKey }
                 sortJobs.remove(paneId)?.cancel()
                 updatePane(paneId) { pane ->
                     if (pane.currentDirectory != directory) pane
                     else pane.copy(
                         visibleEntries = sorted,
+                        selectedKeys = pane.selectedKeys.filterTo(HashSet()) { it in sortedKeys },
                         isNestedSearching = false,
                         nestedScannedCount = 0,
-                        nestedResultsTruncated = indexed.size >= IndexedSearch.DEFAULT_LIMIT,
+                        nestedResultsTruncated = indexed.isTruncated,
                     )
                 }
                 return@launch
@@ -553,11 +594,13 @@ class BrowserViewModel @Inject constructor(
             ).collect { snapshot ->
                 val sortSpec = _uiState.value.sortSpec
                 val sorted = offMainIfLarge(snapshot.matches.size) { FileFormatters.sortEntries(snapshot.matches, sortSpec) }
+                val sortedKeys = sorted.mapTo(HashSet()) { it.reference.stableKey }
                 sortJobs.remove(paneId)?.cancel()
                 updatePane(paneId) { pane ->
                     if (pane.currentDirectory != directory) pane
                     else pane.copy(
                         visibleEntries = sorted,
+                        selectedKeys = pane.selectedKeys.filterTo(HashSet()) { it in sortedKeys },
                         isNestedSearching = !snapshot.isComplete,
                         nestedScannedCount = snapshot.scannedCount,
                         nestedResultsTruncated = snapshot.isTruncated,
@@ -575,7 +618,9 @@ class BrowserViewModel @Inject constructor(
                 if (result.status == OperationStatus.COMPLETED) "Created folder $name."
                 else result.message ?: "Failed to create folder.",
             )
-            openDirectory(paneId, parent, preserveFilter = true)
+            if (_uiState.value.pane(paneId).currentDirectory == parent) {
+                openDirectory(paneId, parent, preserveFilter = true)
+            }
         }
     }
 
@@ -587,7 +632,9 @@ class BrowserViewModel @Inject constructor(
                 if (result.status == OperationStatus.COMPLETED) "Created $name."
                 else result.message ?: "Failed to create file.",
             )
-            openDirectory(paneId, parent, preserveFilter = true)
+            if (_uiState.value.pane(paneId).currentDirectory == parent) {
+                openDirectory(paneId, parent, preserveFilter = true)
+            }
         }
     }
 
@@ -600,7 +647,9 @@ class BrowserViewModel @Inject constructor(
                 else result.message ?: "Rename failed.",
             )
             clearSelection(paneId)
-            openDirectory(paneId, dir, preserveFilter = true)
+            if (_uiState.value.pane(paneId).currentDirectory == dir) {
+                openDirectory(paneId, dir, preserveFilter = true)
+            }
         }
     }
 
@@ -711,9 +760,14 @@ class BrowserViewModel @Inject constructor(
 
     fun transferSelectionToOtherPane(sourcePaneId: PaneId, move: Boolean) {
         val targetPaneId = if (sourcePaneId == PaneId.PRIMARY) PaneId.SECONDARY else PaneId.PRIMARY
+        val targetPane = _uiState.value.pane(targetPaneId)
         val selected = _uiState.value.pane(sourcePaneId).selectedEntries
-        val destination = _uiState.value.pane(targetPaneId).currentDirectory ?: return
+        val destination = targetPane.currentDirectory ?: return
         if (selected.isEmpty()) return
+        if (!targetPane.capabilities.canCreateChild) {
+            showMessage("The other pane's folder is read-only.")
+            return
+        }
         val sources = transferableInto(destination, selected, move) ?: return
 
         clearSelection(sourcePaneId)
@@ -738,8 +792,9 @@ class BrowserViewModel @Inject constructor(
     }
 
     fun inspectProperties(entry: FileEntry) {
-        viewModelScope.launch {
-            val provider = runCatching { storageRegistry.providerFor(entry.reference) }.getOrNull() ?: return@launch
+        inspectJob?.cancel()
+        inspectJob = viewModelScope.launch {
+            val provider = runSuspendCatching { storageRegistry.providerFor(entry.reference) }.getOrNull() ?: return@launch
             provider.stat(entry.reference).fold(
                 onSuccess = { meta -> _uiState.update { it.copy(inspectedMetadata = meta) } },
                 onFailure = { err -> showMessage(err.message ?: "Unable to read file properties.") },
@@ -773,7 +828,7 @@ class BrowserViewModel @Inject constructor(
     fun startPdfLockOrUnlock(paneId: PaneId, entry: FileEntry) {
         viewModelScope.launch {
             val file = filesOf(listOf(entry))?.single() ?: return@launch
-            runCatching {
+            runSuspendCatching {
                 pdfEngine.inspect(file)
             }.onSuccess { info ->
                 _uiState.update {
@@ -791,17 +846,16 @@ class BrowserViewModel @Inject constructor(
 
     fun confirmPdfLockOrUnlock(password: String, inPlace: Boolean) {
         val prompt = _uiState.value.pendingPdfLock ?: return
-        _uiState.update { it.copy(pendingPdfLock = null, toolBusyMessage = if (prompt.isLocked) "Unlocking PDF…" else "Locking PDF…") }
+        _uiState.update { it.copy(pendingPdfLock = null) }
         clearSelection(prompt.paneId)
         viewModelScope.launch {
             val file = filesOf(listOf(prompt.entry))?.single() ?: return@launch
-            runCatching {
+            runSuspendCatching {
                 toolJobs.run(if (prompt.isLocked) "Unlock ${file.name}" else "Lock ${file.name}") {
                     if (prompt.isLocked) pdfEngine.unlockPdf(file, password, inPlace)
                     else pdfEngine.lockPdf(file, password, inPlace)
                 }
             }.onSuccess { out ->
-                _uiState.update { it.copy(toolBusyMessage = null) }
                 val msg = when {
                     prompt.isLocked && inPlace -> "Unlocked ${out.name}."
                     prompt.isLocked -> "Saved an unlocked copy as ${out.name}."
@@ -811,7 +865,6 @@ class BrowserViewModel @Inject constructor(
                 showMessage(msg)
                 showToolResult(prompt.paneId, out.parentFile)
             }.onFailure { err ->
-                _uiState.update { it.copy(toolBusyMessage = null) }
                 val action = if (prompt.isLocked) "unlock" else "lock"
                 showMessage(err.friendly("Couldn't $action ${prompt.entry.name}. The file may be damaged."))
             }
@@ -825,18 +878,15 @@ class BrowserViewModel @Inject constructor(
         viewModelScope.launch {
             val sources = filesOf(entries) ?: return@launch
             val folder = outputFolder(paneId, sources) ?: return@launch
-            _uiState.update { it.copy(toolBusyMessage = "Compressing to $cleanName…") }
-            runCatching {
+            runSuspendCatching {
                 toolJobs.run("Compress to $cleanName") {
                     val destZip = FileFormatters.uniqueSibling(folder, cleanName, isDirectory = false)
                     archiveEngine.compressToZip(sources, destZip, password)
                 }
             }.onSuccess { out ->
-                _uiState.update { it.copy(toolBusyMessage = null) }
                 showMessage("Compressed ${FileFormatters.count(entries.size, "item")} into ${out.name}.${passwordNote(password)}")
                 showToolResult(paneId, folder)
             }.onFailure { err ->
-                _uiState.update { it.copy(toolBusyMessage = null) }
                 showMessage(err.friendly("Couldn't create $cleanName. Check that there's enough free space."))
             }
         }
@@ -860,10 +910,9 @@ class BrowserViewModel @Inject constructor(
             var outOfSpace = false
             var notWritable = false
             for ((index, entry) in archives.withIndex()) {
-                _uiState.update { it.copy(toolBusyMessage = "Extracting ${entry.name}…") }
                 val archive = archiveFiles[index]
                 val parent = archive.parentFile ?: continue
-                val result = runCatching {
+                val result = runSuspendCatching {
                     toolJobs.run("Extract ${entry.name}") {
                         val dest = if (toSubfolder) {
                             FileFormatters.uniqueSibling(parent, archiveEngine.defaultExtractFolderName(archive.name), isDirectory = true)
@@ -873,12 +922,10 @@ class BrowserViewModel @Inject constructor(
                         archiveEngine.extract(archive, dest, password = firstPassword.takeIf { index == 0 })
                     }
                 }
-                if (result.exceptionOrNull() is CancellationException) return@launch
                 val error = result.exceptionOrNull()
                 if (error is ArchiveException.PasswordRequired || error is ArchiveException.WrongPassword) {
                     _uiState.update {
                         it.copy(
-                            toolBusyMessage = null,
                             pendingExtractPassword = ExtractPasswordPrompt(
                                 paneId = paneId,
                                 entry = entry,
@@ -901,7 +948,6 @@ class BrowserViewModel @Inject constructor(
                     if (error is ArchiveException.WriteFailed) notWritable = true
                 }
             }
-            _uiState.update { it.copy(toolBusyMessage = null) }
             val reason = when {
                 outOfSpace -> "there isn't enough free space"
                 notWritable -> "this folder can't be written to"
@@ -940,7 +986,7 @@ class BrowserViewModel @Inject constructor(
     suspend fun isPdfLocked(entry: FileEntry): Boolean? {
         if (!entry.isPdf) return null
         val file = filesOf(listOf(entry))?.single() ?: return null
-        return runCatching { pdfEngine.inspect(file).isEncrypted }.getOrNull()
+        return runSuspendCatching { pdfEngine.inspect(file).isEncrypted }.getOrNull()
     }
 
     fun mergePdfs(paneId: PaneId, entries: List<FileEntry>, outputName: String, password: String?) {
@@ -973,27 +1019,26 @@ class BrowserViewModel @Inject constructor(
         viewModelScope.launch {
             val sources = filesOf(entries) ?: return@launch
             val folder = outputFolder(paneId, sources) ?: return@launch
-            _uiState.update { it.copy(toolBusyMessage = busy) }
-            runCatching {
+            runSuspendCatching {
                 toolJobs.run(busy.removeSuffix("…")) {
                     build(sources, FileFormatters.uniqueSibling(folder, cleanName, isDirectory = false), password)
                 }
             }.onSuccess { out ->
-                _uiState.update { it.copy(toolBusyMessage = null) }
                 showMessage(done(out) + passwordNote(password))
                 showToolResult(paneId, folder)
             }.onFailure { err ->
-                _uiState.update { it.copy(toolBusyMessage = null) }
                 showMessage(err.friendly("Couldn't create $cleanName. One of the files may be damaged, or there isn't enough free space."))
             }
         }
     }
 
-    private fun withExtension(name: String, extension: String): String =
-        name.trim().let {
-            if (it.endsWith(".$extension", ignoreCase = true)) FileFormatters.fitName(it.dropLast(extension.length + 1), it.takeLast(extension.length + 1))
-            else FileFormatters.fitName(it, ".$extension")
-        }
+    private fun withExtension(name: String, extension: String): String {
+        val trimmed = name.trim()
+        val hasExt = trimmed.endsWith(".$extension", ignoreCase = true)
+        val stem = (if (hasExt) trimmed.dropLast(extension.length + 1) else trimmed).trim().ifEmpty { "untitled" }
+        val ext = if (hasExt) trimmed.takeLast(extension.length + 1) else ".$extension"
+        return FileFormatters.fitName(stem, ext)
+    }
 
     private fun passwordNote(password: String?): String = if (password != null) " It needs your password to open." else ""
 
@@ -1007,10 +1052,6 @@ class BrowserViewModel @Inject constructor(
     fun resolveShareableUri(reference: StorageReference): Uri? =
         storageRegistry.resolveShareableUri(reference)
 
-    fun resolveConflict(decision: ConflictDecision) {
-        operationEngine.resolveConflict(decision)
-    }
-
     fun buildAllFilesIntent() = permissionCoordinator.buildAllFilesAccessIntent()
 
     fun runtimeMediaPermissions() = permissionCoordinator.runtimeMediaPermissionsToRequest()
@@ -1019,10 +1060,11 @@ class BrowserViewModel @Inject constructor(
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
-    private suspend fun loadLocationsAndInitialDirectory(initialTarget: StorageReference?) {
+    private suspend fun loadLocationsAndInitialDirectoryLocked(initialTarget: StorageReference?) {
+        if (initialized) return
         permissionCoordinator.refresh()
-        val locations = runCatching { storageRegistry.listAllLocations() }.getOrDefault(emptyList())
-        val media = runCatching { storageRegistry.listMediaCategoryLocations() }.getOrDefault(emptyList())
+        val locations = runSuspendCatching { storageRegistry.listAllLocations() }.getOrDefault(emptyList())
+        val media = runSuspendCatching { storageRegistry.listMediaCategoryLocations() }.getOrDefault(emptyList())
         _uiState.update { it.copy(storageLocations = locations, mediaLocations = media) }
 
         val perms = permissionCoordinator.state.value
@@ -1035,6 +1077,7 @@ class BrowserViewModel @Inject constructor(
             ?: defaultPrimary
 
         initialized = true
+        pendingExternalTarget = null
         if (defaultPrimary != null) openDirectory(PaneId.PRIMARY, defaultPrimary)
         if (defaultSecondary != null) openDirectory(PaneId.SECONDARY, defaultSecondary)
     }
@@ -1066,12 +1109,24 @@ class BrowserViewModel @Inject constructor(
         sortJobs.remove(paneId)?.cancel()
         if (input.size < BACKGROUND_SORT_MIN) {
             val visible = compute(input)
-            updatePane(paneId) { it.copy(visibleEntries = visible) }
+            val visibleKeys = visible.mapTo(HashSet()) { it.reference.stableKey }
+            updatePane(paneId) {
+                it.copy(
+                    visibleEntries = visible,
+                    selectedKeys = it.selectedKeys.filterTo(HashSet()) { key -> key in visibleKeys },
+                )
+            }
             return
         }
         sortJobs[paneId] = viewModelScope.launch {
             val visible = withContext(Dispatchers.Default) { compute(input) }
-            updatePane(paneId) { it.copy(visibleEntries = visible) }
+            val visibleKeys = visible.mapTo(HashSet()) { it.reference.stableKey }
+            updatePane(paneId) {
+                it.copy(
+                    visibleEntries = visible,
+                    selectedKeys = it.selectedKeys.filterTo(HashSet()) { key -> key in visibleKeys },
+                )
+            }
         }
     }
 

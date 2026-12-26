@@ -1,7 +1,8 @@
 package app.aetherfiles
 
-import app.aetherfiles.core.designsystem.components.AetherButton
-import app.aetherfiles.core.designsystem.components.AetherCancelButton
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,7 +19,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import app.aetherfiles.core.designsystem.theme.AetherLayout
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -31,7 +31,6 @@ import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.SdStorage
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SwapHoriz
-import app.aetherfiles.core.designsystem.components.AetherDialog
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -47,8 +46,9 @@ import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteDefaul
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -63,11 +63,24 @@ import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.HasDefaultViewModelProviderFactory
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.CreationExtras
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import app.aetherfiles.core.designsystem.components.AetherBrandMark
+import app.aetherfiles.core.designsystem.components.AetherButton
+import app.aetherfiles.core.designsystem.components.AetherCancelButton
+import app.aetherfiles.core.designsystem.components.AetherConflictResolutionDialog
+import app.aetherfiles.core.designsystem.components.AetherDialog
+import app.aetherfiles.core.designsystem.theme.AetherLayout
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.FileCategory
@@ -115,6 +128,19 @@ private val BackStackSaver = listSaver<SnapshotStateList<AppRoute>, String>(
     },
 )
 
+private val StorageReferenceSaver = Saver<StorageReference?, ArrayList<String?>>(
+    save = { ref -> ref?.let { arrayListOf(it.providerId, it.id, it.displayPath) } },
+    restore = { v ->
+        runCatching {
+            StorageReference(
+                providerId = v[0] ?: return@runCatching null,
+                id = v[1] ?: return@runCatching null,
+                displayPath = v[2].orEmpty(),
+            )
+        }.getOrNull()
+    },
+)
+
 /** Restored entries are read-only: their rights are re-read from storage, never trusted from saved state. */
 private val ViewedEntrySaver = Saver<FileEntry?, ArrayList<Any?>>(
     save = { entry ->
@@ -151,6 +177,35 @@ private val fullScreenRoutes = setOf(
     AppRoute.VIEWER,
 )
 
+/**
+ * Provides a dedicated [ViewModelStore] for each full-screen route (viewers, search, analyzer,
+ * duplicates, recycle bin) and clears it on exit so ViewModel.onCleared() fires immediately,
+ * releasing native PDF renderers, page caches, and background scans.
+ */
+@Composable
+private fun ScopedRouteHost(
+    routeKey: Any,
+    content: @Composable () -> Unit,
+) {
+    val parent = LocalViewModelStoreOwner.current
+    val owner = remember(routeKey, parent) {
+        val store = ViewModelStore()
+        val factoryParent = parent as? HasDefaultViewModelProviderFactory
+        object : ViewModelStoreOwner, HasDefaultViewModelProviderFactory {
+            override val viewModelStore: ViewModelStore = store
+            override val defaultViewModelProviderFactory: ViewModelProvider.Factory
+                get() = factoryParent?.defaultViewModelProviderFactory
+                    ?: ViewModelProvider.NewInstanceFactory()
+            override val defaultViewModelCreationExtras: CreationExtras
+                get() = factoryParent?.defaultViewModelCreationExtras ?: CreationExtras.Empty
+        }
+    }
+    DisposableEffect(owner) {
+        onDispose { owner.viewModelStore.clear() }
+    }
+    CompositionLocalProvider(LocalViewModelStoreOwner provides owner, content = content)
+}
+
 /** A page inside the safe area, centred and no wider than [AetherLayout.MaxContentWidth] unless [fullWidth]. */
 @Composable
 private fun PageFrame(fullWidth: Boolean, content: @Composable () -> Unit) {
@@ -186,20 +241,20 @@ fun AetherAppRoot(
     navViewModel: AppNavigationViewModel = hiltViewModel(),
 ) {
     val palette = AetherTheme.palette
+    val context = LocalContext.current
     val drawerUiState by navViewModel.drawerState.collectAsStateWithLifecycle()
+    val pendingConflict by navViewModel.pendingConflict.collectAsStateWithLifecycle()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
 
     // Saved so the app comes back where the user was after Android kills it in the background.
     val backStack = rememberSaveable(saver = BackStackSaver) { mutableStateListOf(AppRoute.HOME) }
     val currentRoute = backStack.lastOrNull() ?: AppRoute.HOME
-    var pendingBrowseTarget by remember { mutableStateOf<StorageReference?>(null) }
-    var browseRequestId by remember { mutableIntStateOf(0) }
+    var pendingBrowseTarget by rememberSaveable(stateSaver = StorageReferenceSaver) { mutableStateOf<StorageReference?>(null) }
+    var browseRequestId by rememberSaveable { mutableIntStateOf(0) }
     var viewedEntry by rememberSaveable(stateSaver = ViewedEntrySaver) { mutableStateOf<FileEntry?>(null) }
-    if (currentRoute == AppRoute.VIEWER && viewedEntry == null) {
-        SideEffect { backStack.remove(AppRoute.VIEWER) }
-    }
     var nearbyEntry by remember { mutableStateOf(NearbyEntry.VIEW) }
+    var notificationPrompted by rememberSaveable { mutableStateOf(false) }
 
     fun navigateTo(route: AppRoute) {
         if (backStack.lastOrNull() == route) return
@@ -215,6 +270,18 @@ fun AetherAppRoot(
     fun navigateBack() {
         if (backStack.size > 1) {
             backStack.removeAt(backStack.lastIndex)
+        }
+    }
+
+    // Handle missing or externally-routed viewer entries in an effect rather than during composition.
+    LaunchedEffect(currentRoute, viewedEntry) {
+        if (currentRoute != AppRoute.VIEWER) return@LaunchedEffect
+        val entry = viewedEntry
+        if (entry == null) {
+            backStack.remove(AppRoute.VIEWER)
+        } else if (ViewerRouter.classify(entry) == ViewerKind.EXTERNAL) {
+            onOpenFileExternal(entry)
+            backStack.remove(AppRoute.VIEWER)
         }
     }
 
@@ -258,6 +325,23 @@ fun AetherAppRoot(
     val mediaPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { navViewModel.onAccessResult() }
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { navViewModel.onAccessResult() }
+
+    // Defer POST_NOTIFICATIONS until the first-run storage access prompt isn't showing so dialogs don't stack.
+    LaunchedEffect(showAccessPrompt, notificationPrompted) {
+        if (!showAccessPrompt && !notificationPrompted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notificationPrompted = true
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     if (showAccessPrompt) {
         AetherDialog(
@@ -277,7 +361,7 @@ fun AetherAppRoot(
                         navViewModel.markAccessPrompted()
                         val intent = navViewModel.buildAllFilesIntent()
                         if (intent != null) {
-                            allFilesLauncher.launch(intent)
+                            runCatching { allFilesLauncher.launch(intent) }
                         } else {
                             mediaPermLauncher.launch(navViewModel.runtimeMediaPermissions())
                         }
@@ -442,42 +526,48 @@ fun AetherAppRoot(
         ) {
             when {
                 currentRoute in fullScreenRoutes -> PageFrame(fullWidth = currentRoute == AppRoute.VIEWER) {
-                    when (currentRoute) {
-                        AppRoute.SEARCH -> SearchScreen(
-                            onBack = ::navigateBack,
-                            onOpenDirectory = navigateToLocation,
-                            onOpenFile = openFile,
-                        )
-                        AppRoute.RECYCLE_BIN -> RecycleBinScreen(onBack = ::navigateBack)
-                        AppRoute.STORAGE_ANALYZER -> StorageAnalyzerScreen(
-                            onBack = ::navigateBack,
-                            onOpenFile = openFile,
-                        )
-                        AppRoute.DUPLICATES -> DuplicatesScreen(
-                            onBack = ::navigateBack,
-                            onOpenFile = openFile,
-                        )
-                        AppRoute.VIEWER -> {
-                            val entry = viewedEntry
-                            when {
-                                entry == null -> navigateBack()
-                                else -> when (ViewerRouter.classify(entry)) {
-                                    ViewerKind.PDF -> PdfViewerScreen(entry = entry, onBack = ::navigateBack)
-                                    ViewerKind.ARCHIVE -> ArchiveViewerScreen(
-                                        entry = entry,
-                                        onBack = ::navigateBack,
-                                        onOpenExtractedFolder = navigateToLocation,
-                                    )
-                                    ViewerKind.TEXT -> TextViewerScreen(entry = entry, onBack = ::navigateBack)
-                                    ViewerKind.IMAGE -> ImageViewerScreen(entry = entry, onBack = ::navigateBack)
-                                    ViewerKind.EXTERNAL -> {
-                                        onOpenFileExternal(entry)
-                                        navigateBack()
+                    val routeKey = if (currentRoute == AppRoute.VIEWER) {
+                        currentRoute to viewedEntry?.reference?.stableKey
+                    } else {
+                        currentRoute
+                    }
+                    ScopedRouteHost(routeKey = routeKey) {
+                        when (currentRoute) {
+                            AppRoute.SEARCH -> SearchScreen(
+                                onBack = ::navigateBack,
+                                onOpenDirectory = navigateToLocation,
+                                onOpenFile = openFile,
+                            )
+                            AppRoute.RECYCLE_BIN -> RecycleBinScreen(onBack = ::navigateBack)
+                            AppRoute.STORAGE_ANALYZER -> StorageAnalyzerScreen(
+                                onBack = ::navigateBack,
+                                onOpenFile = openFile,
+                            )
+                            AppRoute.DUPLICATES -> DuplicatesScreen(
+                                onBack = ::navigateBack,
+                                onOpenFile = openFile,
+                            )
+                            AppRoute.VIEWER -> {
+                                val entry = viewedEntry
+                                if (entry != null) {
+                                    when (ViewerRouter.classify(entry)) {
+                                        ViewerKind.PDF -> PdfViewerScreen(entry = entry, onBack = ::navigateBack)
+                                        ViewerKind.ARCHIVE -> ArchiveViewerScreen(
+                                            entry = entry,
+                                            onBack = ::navigateBack,
+                                            onOpenExtractedFolder = { folder ->
+                                                backStack.remove(AppRoute.VIEWER)
+                                                navigateToLocation(folder)
+                                            },
+                                        )
+                                        ViewerKind.TEXT -> TextViewerScreen(entry = entry, onBack = ::navigateBack)
+                                        ViewerKind.IMAGE -> ImageViewerScreen(entry = entry, onBack = ::navigateBack)
+                                        ViewerKind.EXTERNAL -> Unit
                                     }
                                 }
                             }
+                            else -> Unit
                         }
-                        else -> Unit
                     }
                 }
                 else -> {
@@ -515,7 +605,8 @@ fun AetherAppRoot(
                                 item(
                                     selected = currentRoute == tab.route,
                                     onClick = {
-                                        if (tab == TopBarTab.BROWSE) {
+                                        // Only reset Browse to root when re-tapping the already active Browse tab.
+                                        if (tab == TopBarTab.BROWSE && currentRoute == AppRoute.BROWSE) {
                                             pendingBrowseTarget = null
                                             browseRequestId++
                                         }
@@ -545,8 +636,8 @@ fun AetherAppRoot(
                                     onOpenTransfers = { navigateTo(AppRoute.TRANSFERS) },
                                     onOpenFileExternal = openFile,
                                     onSend = { entries ->
-                                        navViewModel.sendNearby(entries)
-                                        nearbyEntry = NearbyEntry.SEND
+                                        val hasLocal = navViewModel.sendNearby(entries)
+                                        if (hasLocal) nearbyEntry = NearbyEntry.SEND
                                         navigateTo(AppRoute.TRANSFERS)
                                     },
                                 )
@@ -585,5 +676,13 @@ fun AetherAppRoot(
                 )
                 .widthIn(max = AetherLayout.MaxCardWidth),
         )
+
+        // Global transfer conflict prompt so navigating away from Browse can never deadlock Copy/Move.
+        pendingConflict?.let { prompt ->
+            AetherConflictResolutionDialog(
+                prompt = prompt,
+                onResolve = navViewModel::resolveConflict,
+            )
+        }
     }
 }

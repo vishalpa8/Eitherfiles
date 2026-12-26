@@ -30,6 +30,18 @@ class PdfTrailerInspectorTest {
     }
 
     @Test
+    fun `comment mentioning Encrypt bails out safely and adjacent delimiter is detected`() {
+        val commented = writePdf("comment.pdf", classicPdf(trailerExtras = "% /Encrypt 3 0 R\n/ID [<ab12><cd34>]"))
+        assertNull(PdfTrailerInspector.isEncrypted(commented))
+
+        val hexEscaped = writePdf("hex.pdf", classicPdf(trailerExtras = "/#45ncrypt 3 0 R"))
+        assertNull(PdfTrailerInspector.isEncrypted(hexEscaped))
+
+        val adjacent = writePdf("adjacent.pdf", classicPdf(trailerExtras = "/Encrypt<< /Filter /Standard /V 4 >>"))
+        assertEquals(true, PdfTrailerInspector.isEncrypted(adjacent))
+    }
+
+    @Test
     fun `multiple xref subsections and nested dictionaries are walked`() {
         val pdf = writePdf(
             "sections.pdf",

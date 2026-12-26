@@ -15,9 +15,12 @@ import app.aetherfiles.core.model.FileChangeNotifier
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.StorageReference
+import app.aetherfiles.core.model.runSuspendCatching
 import app.aetherfiles.core.storage.StorageRegistry
+import app.aetherfiles.core.storage.hasFilePath
 import app.aetherfiles.core.storage.local.LocalStorageProvider
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -57,8 +60,11 @@ class NearbyController @Inject internal constructor(
     val state: StateFlow<NearbyState> = _state.asStateFlow()
 
     private val queueLock = Mutex()
+    private val startLock = Mutex()
     private var started = false
     private var joinedGroup = false
+    private var setupJob: Job? = null
+    private var attemptId = 0L
     private var idleTimeout: Job? = null
     private var notifiedKey = ""
     private var notifiedAtMs = 0L
@@ -68,6 +74,8 @@ class NearbyController @Inject internal constructor(
      * and those of batches that didn't finish included, can be told apart and indexed.
      */
     private var savedBefore: Set<String>? = null
+    private var savedBeforeSession: Long = 0L
+    private var savedBeforeJob: Job? = null
     private val indexLock = Mutex()
 
     val receiveDir: File
@@ -87,8 +95,8 @@ class NearbyController @Inject internal constructor(
 
     /**
      * Switches the person has to turn on before a transfer can start: Wi-Fi always, and Location
-     * on versions where Wi-Fi Direct needs it. Wi-Fi takes a moment to come up after being
-     * turned on, so a radio still starting is waited for.
+     * on versions where Wi-Fi Direct needs it (when Location permission is granted). Wi-Fi takes a
+     * moment to come up after being turned on, so a radio still starting is waited for.
      */
     suspend fun switchesOff(): List<NearbySwitch> {
         val wifi = context.getSystemService(WifiManager::class.java)
@@ -98,6 +106,7 @@ class NearbyController @Inject internal constructor(
         return buildList {
             if (wifi != null && !wifi.isWifiEnabled) add(NearbySwitch.WIFI)
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
+                directLinkPermissions().isEmpty() &&
                 location != null && !LocationManagerCompat.isLocationEnabled(location)
             ) {
                 add(NearbySwitch.LOCATION)
@@ -105,31 +114,83 @@ class NearbyController @Inject internal constructor(
         }
     }
 
-    fun startReceiving() = scope.launch {
-        if (_state.value.phase.isOpen) end()
-        _state.value = NearbyState(role = NearbyRole.RECEIVE, phase = NearbyPhase.STARTING)
-        prepare()
-        receiveDir.mkdirs()
-        scope.launch { indexLock.withLock { savedBefore = withContext(Dispatchers.IO) { savedFiles() } } }
-        val session = attempt { engine.receive(receiveDir.path, journalDir()) } ?: return@launch
-        _state.update { it.copy(session = session) }
-        val tickets = attempt { engine.receiveTickets(null) } ?: return@launch
-        TapToPair.serve(tickets.tapTicket)
-        _state.update { it.copy(phase = NearbyPhase.READY, ticket = tickets.ticket) }
-        NearbyService.start(context, _state.value.note())
-        armIdleTimeout(session)
-        val group = if (directLinkPermissions().isEmpty()) wifiDirect.createGroup() else null
-        if (_state.value.session != session || !_state.value.phase.isOpen) {
-            if (group != null) wifiDirect.removeGroup()
-            return@launch
+    /** Returns true if at least one selected entry resides on local device storage. */
+    fun hasLocalEntries(entries: List<FileEntry>): Boolean =
+        entries.any { it.reference.hasFilePath }
+
+    fun startReceiving(): Job {
+        setupJob?.cancel()
+        val myAttempt = ++attemptId
+        val job = scope.launch {
+            if (_state.value.phase.isOpen) end()
+            _state.value = NearbyState(role = NearbyRole.RECEIVE, phase = NearbyPhase.STARTING)
+            attempt(myAttempt) { prepare() } ?: return@launch
+            val dir = receiveDir
+            val journals = attempt(myAttempt) {
+                withContext(Dispatchers.IO) {
+                    dir.mkdirs()
+                    journalDir()
+                }
+            } ?: return@launch
+            val session = attempt(myAttempt) {
+                withContext(Dispatchers.IO) { engine.receive(dir.path, journals) }
+            } ?: return@launch
+            if (attemptId != myAttempt) {
+                withContext(Dispatchers.IO) { runCatching { engine.stopReceiving(session) } }
+                return@launch
+            }
+            _state.update { it.copy(session = session) }
+            savedBeforeJob?.cancel()
+            savedBeforeJob = scope.launch {
+                indexLock.withLock {
+                    val files = withContext(Dispatchers.IO) { savedFiles() }
+                    if (_state.value.session == session) {
+                        savedBefore = files
+                        savedBeforeSession = session
+                    }
+                }
+            }
+            val tickets = attempt(myAttempt) {
+                withContext(Dispatchers.IO) { engine.receiveTickets(null) }
+            } ?: return@launch
+            if (attemptId != myAttempt || _state.value.session != session) return@launch
+            TapToPair.serve(tickets.tapTicket)
+            _state.update { it.copy(phase = NearbyPhase.READY, ticket = tickets.ticket) }
+            NearbyService.start(context, _state.value.note())
+            armIdleTimeout(session)
+            val group = if (directLinkPermissions().isEmpty()) wifiDirect.createGroup() else null
+            val current = _state.value
+            if (attemptId != myAttempt || current.session != session || !current.phase.isOpen) {
+                if (group != null) wifiDirect.removeGroup()
+                return@launch
+            }
+            // If a sender already connected (or is awaiting approval) while the P2P group spun up,
+            // do not re-enable NFC pairing and clean up the unused group.
+            if (current.everConnected || current.phase != NearbyPhase.READY) {
+                if (group != null) wifiDirect.removeGroupIfUnused(null)
+                return@launch
+            }
+            if (group == null) {
+                _state.update { it.copy(directUnavailable = true) }
+                return@launch
+            }
+            val withGroup = attempt(myAttempt) {
+                withContext(Dispatchers.IO) { engine.receiveTickets(group) }
+            } ?: return@launch
+            val refreshed = _state.value
+            if (attemptId == myAttempt && refreshed.session == session && refreshed.phase == NearbyPhase.READY && !refreshed.everConnected) {
+                TapToPair.serve(withGroup.tapTicket)
+                _state.update {
+                    if (it.session == session && it.phase == NearbyPhase.READY && !it.everConnected) {
+                        it.copy(ticket = withGroup.ticket)
+                    } else {
+                        it
+                    }
+                }
+            }
         }
-        if (group == null) {
-            _state.update { it.copy(directUnavailable = true) }
-            return@launch
-        }
-        val withGroup = attempt { engine.receiveTickets(group) } ?: return@launch
-        TapToPair.serve(withGroup.tapTicket)
-        _state.update { if (it.session == session) it.copy(ticket = withGroup.ticket) else it }
+        setupJob = job
+        return job
     }
 
     fun answer(accept: Boolean) {
@@ -139,7 +200,7 @@ class NearbyController @Inject internal constructor(
             when {
                 !delivered -> it.copy(request = null, peer = null, phase = NearbyPhase.READY, notice = NearbyText.REQUEST_GONE)
                 accept -> it.copy(request = null, phase = NearbyPhase.WAITING)
-                else -> it.copy(request = null, phase = NearbyPhase.READY)
+                else -> it.copy(request = null, peer = null, phase = NearbyPhase.READY)
             }
         }
     }
@@ -155,30 +216,56 @@ class NearbyController @Inject internal constructor(
             return false
         }
         if (current.isSending && current.phase.isOpen) return true
-        if (current.phase.isOpen) cleanUp(wasSending = false)
+        if (current.phase.isOpen) {
+            setupJob?.cancel()
+            attemptId++
+            cleanUp(wasSending = false, session = current.session)
+        }
         _state.value = NearbyState(role = NearbyRole.SEND, phase = NearbyPhase.READY, staged = current.staged)
         return true
     }
 
     /** Connects to the receiver whose code was scanned or tapped. */
-    fun connect(ticket: String) = scope.launch {
-        prepare()
-        val info = runCatching { engine.readTicket(ticket) }.getOrNull()
-        if (info == null) {
-            _state.update { it.copy(notice = NearbyText.NOT_A_CODE) }
-            return@launch
+    fun connect(ticket: String): Job {
+        val current = _state.value
+        if (current.isSending && (current.phase == NearbyPhase.STARTING || current.phase == NearbyPhase.WAITING || current.phase == NearbyPhase.CONNECTED)) {
+            return setupJob ?: scope.launch {}
         }
-        val staged = _state.value.staged
-        _state.value = NearbyState(role = NearbyRole.SEND, phase = NearbyPhase.STARTING, peer = info.name, staged = staged)
-        NearbyService.start(context, _state.value.note())
-        val direct = info.wifi?.takeIf { directLinkPermissions().isEmpty() }?.let { wifiDirect.join(it) }
-        joinedGroup = direct != null
-        if (_state.value.phase != NearbyPhase.STARTING || !_state.value.isSending) {
-            cleanUp(wasSending = true)
-            return@launch
+        setupJob?.cancel()
+        val myAttempt = ++attemptId
+        val job = scope.launch {
+            attempt(myAttempt) { prepare() } ?: return@launch
+            val info = withContext(Dispatchers.IO) { runSuspendCatching { engine.readTicket(ticket) } }.getOrNull()
+            if (info == null) {
+                if (attemptId == myAttempt) {
+                    _state.update { it.copy(notice = NearbyText.NOT_A_CODE) }
+                }
+                return@launch
+            }
+            if (attemptId != myAttempt) return@launch
+            val staged = _state.value.staged
+            _state.value = NearbyState(role = NearbyRole.SEND, phase = NearbyPhase.STARTING, peer = info.name, staged = staged)
+            NearbyService.start(context, _state.value.note())
+            val direct = info.wifi?.takeIf { directLinkPermissions().isEmpty() }?.let { wifiDirect.join(it) }
+            joinedGroup = direct != null
+            if (attemptId != myAttempt || _state.value.phase != NearbyPhase.STARTING || !_state.value.isSending) {
+                if (joinedGroup) {
+                    joinedGroup = false
+                    wifiDirect.removeGroup()
+                }
+                return@launch
+            }
+            val session = attempt(myAttempt) {
+                withContext(Dispatchers.IO) { engine.connect(ticket, direct) }
+            } ?: return@launch
+            if (attemptId != myAttempt) {
+                withContext(Dispatchers.IO) { runCatching { engine.disconnect(session) } }
+                return@launch
+            }
+            _state.update { it.copy(session = session) }
         }
-        val session = attempt { engine.connect(ticket, direct) } ?: return@launch
-        _state.update { it.copy(session = session) }
+        setupJob = job
+        return job
     }
 
     /** Sends browser items: files, and folders with everything inside, from this device's storage. */
@@ -192,8 +279,9 @@ class NearbyController @Inject internal constructor(
         if (!_state.value.canQueue && !_state.value.isSending && !prepareToSend()) return@launch
         if (left > 0) _state.update { it.copy(notice = NearbyText.notOnDevice(left)) }
         val files = StagedFiles(local.map { it.second }, FileFormatters.selectionTitle(local.map { it.first }))
-        if (_state.value.canQueue) {
-            queue(files)
+        val current = _state.value
+        if (current.canQueue) {
+            queue(files, current.session)
         } else {
             _state.update { it.copy(staged = it.staged + files) }
         }
@@ -202,19 +290,21 @@ class NearbyController @Inject internal constructor(
     fun unstage(files: StagedFiles) = _state.update { it.copy(staged = it.staged - files) }
 
     fun cancelBatch(id: Int) {
-        runCatching { engine.cancelBatch(id, _state.value.isSending) }
+        val current = _state.value
+        runCatching { engine.cancelBatch(id, current.isSending, current.session) }
     }
 
     /** Stops everything still to come: waiting batches first, so none starts in place of the moving one. */
     fun cancelAll() {
-        val state = _state.value
-        val unfinished = state.unfinished.sortedBy { it.state == BatchState.MOVING }
-        unfinished.forEach { runCatching { engine.cancelBatch(it.id, state.isSending) } }
+        val current = _state.value
+        val unfinished = current.unfinished.sortedBy { it.state == BatchState.MOVING }
+        unfinished.forEach { runCatching { engine.cancelBatch(it.id, current.isSending, current.session) } }
     }
 
     fun skipFile(batch: Int, file: Int) {
-        val sending = _state.value.isSending
-        val done = runCatching { engine.skipFile(batch, file, sending) }.getOrDefault(false)
+        val current = _state.value
+        val sending = current.isSending
+        val done = runCatching { engine.skipFile(batch, file, sending, current.session) }.getOrDefault(false)
         if (!done && sending) _state.update { it.copy(notice = NearbyText.SKIP_UNSUPPORTED) }
     }
 
@@ -225,7 +315,11 @@ class NearbyController @Inject internal constructor(
     fun disconnect() = scope.launch {
         val state = _state.value
         when {
-            state.isSending && state.phase == NearbyPhase.READY -> _state.value = NearbyState()
+            state.isSending && state.phase == NearbyPhase.READY -> {
+                setupJob?.cancel()
+                attemptId++
+                _state.value = NearbyState()
+            }
             state.phase.isOpen && !state.everConnected -> {
                 end()
                 _state.value = NearbyState()
@@ -242,15 +336,23 @@ class NearbyController @Inject internal constructor(
 
     fun clearNotice() = _state.update { it.copy(notice = null) }
 
-    private suspend fun queue(files: StagedFiles) = queueLock.withLock {
-        val result = withContext(Dispatchers.IO) { runCatching { engine.queue(files.paths) } }
+    private suspend fun queue(files: StagedFiles, session: Long) = queueLock.withLock {
+        if (_state.value.session != session || !_state.value.canQueue) {
+            _state.update { it.copy(notice = NearbyText.CONNECTION_ENDED) }
+            return@withLock
+        }
+        val result = withContext(Dispatchers.IO) { runSuspendCatching { engine.queue(files.paths, session) } }
         result.onSuccess { queued ->
             _state.update { state ->
+                if (state.session != session) return@update state
                 state.withQueued(files.title, queued.batches)
                     .copy(notice = if (queued.skipped > 0) NearbyText.skipped(queued.skipped) else state.notice)
             }
         }.onFailure { error ->
-            _state.update { it.copy(notice = if (it.canQueue) friendlyQueueError(error) else NearbyText.CONNECTION_ENDED) }
+            _state.update {
+                if (it.session != session) it
+                else it.copy(notice = if (it.canQueue) friendlyQueueError(error) else NearbyText.CONNECTION_ENDED)
+            }
         }
     }
 
@@ -264,8 +366,8 @@ class NearbyController @Inject internal constructor(
         _state.value = after
         when (event.kind) {
             NearbyEvent.Kind.CONNECTED -> onConnected(after, event)
-            NearbyEvent.Kind.COMPLETED, NearbyEvent.Kind.BATCH_FAILED -> if (!after.isSending) indexReceived()
-            NearbyEvent.Kind.DISCONNECTED, NearbyEvent.Kind.FAILED -> cleanUp(after.isSending)
+            NearbyEvent.Kind.COMPLETED, NearbyEvent.Kind.BATCH_FAILED -> if (!after.isSending) indexReceived(session = after.session)
+            NearbyEvent.Kind.DISCONNECTED, NearbyEvent.Kind.FAILED -> cleanUp(after.isSending, session = after.session)
             else -> Unit
         }
         notify(after)
@@ -277,7 +379,8 @@ class NearbyController @Inject internal constructor(
             val staged = state.staged
             if (staged.isNotEmpty()) {
                 _state.update { it.copy(staged = emptyList()) }
-                scope.launch { staged.forEach { queue(it) } }
+                val session = state.session
+                scope.launch { staged.forEach { queue(it, session) } }
             }
         } else {
             TapToPair.serve(null)
@@ -289,11 +392,18 @@ class NearbyController @Inject internal constructor(
      * Makes newly saved files show up everywhere: in the browser at once, and in gallery and
      * music apps. The last time, when the connection closes, also forgets the folder's files.
      */
-    private fun indexReceived(last: Boolean = false) = scope.launch {
+    private fun indexReceived(session: Long, last: Boolean = false) = scope.launch {
+        savedBeforeJob?.join()
         indexLock.withLock {
+            if (savedBeforeSession != session) return@withLock
             val before = savedBefore ?: return@withLock
             val now = withContext(Dispatchers.IO) { savedFiles() }
-            savedBefore = if (last) null else now
+            if (last) {
+                savedBefore = null
+                savedBeforeSession = 0L
+            } else {
+                savedBefore = now
+            }
             val added = now - before
             if (added.isEmpty()) return@withLock
             val folders = buildSet {
@@ -335,21 +445,46 @@ class NearbyController @Inject internal constructor(
     }
 
     private fun end() {
-        val sending = _state.value.isSending
-        runCatching { if (sending) engine.disconnect() else engine.stopReceiving() }
-        _state.update { it.copy(phase = NearbyPhase.ENDED, request = null, progress = null) }
-        cleanUp(sending)
+        setupJob?.cancel()
+        attemptId++
+        val current = _state.value
+        val sending = current.isSending
+        val session = current.session
+        val hadConnection = current.everConnected
+        _state.update {
+            it.copy(
+                phase = NearbyPhase.ENDED,
+                batches = it.cancelUnfinished(),
+                request = null,
+                progress = null,
+            )
+        }
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    if (sending) engine.disconnect(session) else engine.stopReceiving(session)
+                }
+            }
+            if (hadConnection) {
+                // Give the Bye packet a brief moment to flush over TCP before tearing down Wi-Fi Direct.
+                delay(BYE_FLUSH_MS)
+            }
+            cleanUp(wasSending = sending, session = session)
+        }
     }
 
     /** Lets go of everything a connection held: the service, the tap code and the Wi-Fi Direct group. */
-    private fun cleanUp(wasSending: Boolean) {
+    private fun cleanUp(wasSending: Boolean, session: Long) {
+        // Ignore cleanup for an older session if a newer session is already open.
+        val current = _state.value
+        if (current.phase.isOpen && current.session != 0L && current.session != session) return
         idleTimeout?.cancel()
         TapToPair.serve(null)
         NearbyService.stop(context)
         notifiedKey = ""
         if (!wasSending) {
-            indexReceived(last = true)
-            runCatching { engine.stopReceiving() }
+            indexReceived(session = session, last = true)
+            scope.launch(Dispatchers.IO) { runCatching { engine.stopReceiving(session) } }
             wifiDirect.removeGroup()
         } else if (joinedGroup) {
             joinedGroup = false
@@ -358,22 +493,40 @@ class NearbyController @Inject internal constructor(
     }
 
     private suspend fun prepare() {
-        if (started) return
-        engine.start(context.filesDir.path, deviceName())
-        started = true
-        if (directLinkPermissions().isEmpty()) wifiDirect.removeLeftover()
+        startLock.withLock {
+            if (started) return
+            val identityDir = withContext(Dispatchers.IO) {
+                val noBackup = context.noBackupFilesDir.apply { mkdirs() }
+                // Migrate any legacy identity.bin out of backed-up filesDir.
+                val legacy = File(context.filesDir, "identity.bin")
+                val target = File(noBackup, "identity.bin")
+                if (legacy.exists() && !target.exists()) {
+                    runCatching { legacy.copyTo(target, overwrite = false); legacy.delete() }
+                }
+                noBackup.path
+            }
+            val name = deviceName()
+            withContext(Dispatchers.IO) { engine.start(identityDir, name) }
+            started = true
+            if (directLinkPermissions().isEmpty()) wifiDirect.removeLeftover()
+        }
     }
 
     /** Runs [action]; on failure the connection shows a plain message instead. */
-    private inline fun <T> attempt(action: () -> T): T? = try {
+    private suspend inline fun <T> attempt(myAttempt: Long, action: () -> T): T? = try {
         action()
+    } catch (e: CancellationException) {
+        throw e
     } catch (_: Exception) {
-        _state.update { it.copy(phase = NearbyPhase.FAILED, error = NearbyText.GENERIC, notice = null) }
-        cleanUp(_state.value.isSending)
+        if (attemptId == myAttempt) {
+            val current = _state.value
+            _state.update { it.copy(phase = NearbyPhase.FAILED, error = NearbyText.GENERIC, notice = null) }
+            cleanUp(wasSending = current.isSending, session = current.session)
+        }
         null
     }
 
-    private fun journalDir(): String = File(context.filesDir, "nearby-journals").apply { mkdirs() }.path
+    private fun journalDir(): String = File(context.noBackupFilesDir, "nearby-journals").apply { mkdirs() }.path
 
     private fun granted(permission: String) =
         ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
@@ -391,6 +544,7 @@ class NearbyController @Inject internal constructor(
         const val PART_SUFFIX = ".nvpart"
         const val NOTIFY_INTERVAL_MS = 1_000L
         const val RECEIVE_IDLE_MS = 10 * 60_000L
+        const val BYE_FLUSH_MS = 350L
         const val WIFI_SETTLE_TRIES = 30
         const val WIFI_SETTLE_MS = 100L
     }

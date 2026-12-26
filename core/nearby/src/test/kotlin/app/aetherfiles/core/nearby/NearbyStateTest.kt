@@ -240,6 +240,19 @@ class NearbyStateTest {
     }
 
     @Test
+    fun `wifi direct group validation rejects malformed peer credentials`() {
+        assertTrue(WifiDirectLink.isValidWifiGroup(WifiGroup("DIRECT-ab-Aether", "12345678", 5180)))
+        assertFalse(WifiDirectLink.isValidWifiGroup(WifiGroup("", "12345678", 5180)))
+        assertFalse(WifiDirectLink.isValidWifiGroup(WifiGroup("BadSsid-1234", "12345678", 5180)))
+        assertFalse(WifiDirectLink.isValidWifiGroup(WifiGroup("DIRECT-ab-Aether", "short", 5180)))
+        assertFalse(WifiDirectLink.isValidWifiGroup(WifiGroup("DIRECT-ab-Aether", "a".repeat(64), 5180)))
+        assertTrue(WifiDirectLink.isValidFrequency(5180))
+        assertTrue(WifiDirectLink.isValidFrequency(2412))
+        assertFalse(WifiDirectLink.isValidFrequency(0))
+        assertFalse(WifiDirectLink.isValidFrequency(999))
+    }
+
+    @Test
     fun `titles`() {
         assertEquals("1 file", batchTitle(null, 1))
         assertEquals("a.jpg", batchTitle("a.jpg", 1))

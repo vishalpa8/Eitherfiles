@@ -51,7 +51,7 @@ class MediaStoreStorageProvider @Inject constructor(
             rootReference = rootReference(root),
             totalBytes = null,
             availableBytes = null,
-            capabilities = MEDIA_CAPABILITIES,
+            capabilities = FileCapabilities.READ_ONLY,
         )
     }
 
@@ -85,6 +85,27 @@ class MediaStoreStorageProvider @Inject constructor(
 
     override suspend fun stat(reference: StorageReference): Result<FileMetadata> = withContext(Dispatchers.IO) {
         runCatching {
+            val categoryRoot = MediaCategoryRoot.entries.firstOrNull { it.id == reference.id }
+            if (categoryRoot != null) {
+                return@runCatching FileMetadata(
+                    entry = FileEntry(
+                        reference = reference,
+                        name = categoryRoot.label,
+                        parentReference = null,
+                        isDirectory = true,
+                        sizeBytes = 0L,
+                        lastModifiedEpochMs = 0L,
+                        mimeType = null,
+                        extension = "",
+                        category = app.aetherfiles.core.model.FileCategory.FOLDERS,
+                        isHidden = false,
+                        capabilities = FileCapabilities.READ_ONLY,
+                    ),
+                    isReadable = true,
+                    isWritable = false,
+                    contentUriString = null,
+                )
+            }
             val uri = reference.id.toUri()
             val projection = arrayOf(
                 MediaStore.MediaColumns.DISPLAY_NAME,
@@ -172,7 +193,8 @@ class MediaStoreStorageProvider @Inject constructor(
     ): Result<OutputStream> =
         Result.failure(UnsupportedOperationException("MediaStore category views are read-only destinations."))
 
-    override suspend fun capabilitiesOf(reference: StorageReference): FileCapabilities = MEDIA_CAPABILITIES
+    override suspend fun capabilitiesOf(reference: StorageReference): FileCapabilities =
+        if (MediaCategoryRoot.entries.any { it.id == reference.id }) FileCapabilities.READ_ONLY else MEDIA_CAPABILITIES
 
     override suspend fun getBreadcrumbs(reference: StorageReference): List<BreadcrumbSegment> {
         val root = MediaCategoryRoot.entries.firstOrNull { it.id == reference.id }
@@ -234,16 +256,44 @@ class MediaStoreStorageProvider @Inject constructor(
                     showHidden = showHidden,
                 )
             } else {
-                emptyList()
+                @Suppress("DEPRECATION")
+                queryCollection(
+                    collection = MediaStore.Files.getContentUri("external"),
+                    selection = "${MediaStore.MediaColumns.DATA} LIKE ?",
+                    selectionArgs = arrayOf("%/Download/%"),
+                    parentRef = parentRef,
+                    limit = limit,
+                    showHidden = showHidden,
+                )
             }
-            MediaCategoryRoot.DOCUMENTS -> queryCollection(
-                collection = MediaStore.Files.getContentUri("external"),
-                selection = "${MediaStore.Files.FileColumns.MIME_TYPE} LIKE ? OR ${MediaStore.Files.FileColumns.MIME_TYPE} = ?",
-                selectionArgs = arrayOf("text/%", "application/pdf"),
-                parentRef = parentRef,
-                limit = limit,
-                showHidden = showHidden,
-            )
+            MediaCategoryRoot.DOCUMENTS -> {
+                val mimeCol = MediaStore.Files.FileColumns.MIME_TYPE
+                val exactMimes = arrayOf(
+                    "application/pdf",
+                    "application/msword",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "application/vnd.ms-excel",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    "application/vnd.ms-powerpoint",
+                    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    "application/vnd.oasis.opendocument.text",
+                    "application/vnd.oasis.opendocument.spreadsheet",
+                    "application/vnd.oasis.opendocument.presentation",
+                    "application/rtf",
+                    "application/json",
+                    "application/xml",
+                    "application/epub+zip",
+                )
+                val placeholders = exactMimes.joinToString(",") { "?" }
+                queryCollection(
+                    collection = MediaStore.Files.getContentUri("external"),
+                    selection = "$mimeCol LIKE ? OR $mimeCol IN ($placeholders)",
+                    selectionArgs = arrayOf("text/%", *exactMimes),
+                    parentRef = parentRef,
+                    limit = limit,
+                    showHidden = showHidden,
+                )
+            }
         }
     }
 
@@ -262,12 +312,28 @@ class MediaStoreStorageProvider @Inject constructor(
             MediaStore.MediaColumns.DATE_MODIFIED,
             MediaStore.MediaColumns.MIME_TYPE,
         )
-        val visibleSelection = if (showHidden) {
-            selection
-        } else {
-            listOfNotNull(selection?.let { "($it)" }, "${MediaStore.MediaColumns.DISPLAY_NAME} NOT LIKE '.%'")
-                .joinToString(" AND ")
+        val clauses = mutableListOf<String>()
+        selection?.let { clauses += "($it)" }
+        // Exclude directory rows in MediaStore.Files (MIME_TYPE IS NULL or empty directory entries)
+        if (collection == MediaStore.Files.getContentUri("external")) {
+            clauses += "${MediaStore.Files.FileColumns.MIME_TYPE} IS NOT NULL"
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            clauses += "${MediaStore.MediaColumns.IS_PENDING} = 0"
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            clauses += "${MediaStore.MediaColumns.IS_TRASHED} = 0"
+        }
+        if (!showHidden) {
+            clauses += "${MediaStore.MediaColumns.DISPLAY_NAME} NOT LIKE '.%'"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                clauses += "(${MediaStore.MediaColumns.RELATIVE_PATH} IS NULL OR (${MediaStore.MediaColumns.RELATIVE_PATH} NOT LIKE '.%' AND ${MediaStore.MediaColumns.RELATIVE_PATH} NOT LIKE '%/.%'))"
+            } else {
+                @Suppress("DEPRECATION")
+                clauses += "(${MediaStore.MediaColumns.DATA} IS NULL OR ${MediaStore.MediaColumns.DATA} NOT LIKE '%/.%')"
+            }
+        }
+        val visibleSelection = clauses.takeIf { it.isNotEmpty() }?.joinToString(" AND ")
         val entries = mutableListOf<FileEntry>()
         queryNewest(collection, projection, visibleSelection, selectionArgs, limit)?.use { cursor ->
             val idIdx = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)

@@ -179,6 +179,7 @@ class BrowserViewModelTest {
         val indexer = mockk<FileIndexer>(relaxed = true)
         val indexedSearch = mockk<IndexedSearch> {
             coEvery { search(any(), any(), any(), any(), any()) } returns null
+            coEvery { searchWithStatus(any(), any(), any(), any(), any()) } returns null
             coEvery { children(any(), any()) } returns null
         }
 

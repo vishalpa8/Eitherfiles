@@ -56,30 +56,31 @@ class NearbyService : Service() {
     private fun hold() {
         if (wakeLock == null) {
             wakeLock = getSystemService(PowerManager::class.java)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "aether:nearby")
-                .apply { setReferenceCounted(false) }
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "aether:nearby")
+                ?.apply { setReferenceCounted(false) }
             @Suppress("DEPRECATION") // The low-latency mode needs API 29; older devices get full high-performance.
             val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 WifiManager.WIFI_MODE_FULL_LOW_LATENCY
             } else {
                 WifiManager.WIFI_MODE_FULL_HIGH_PERF
             }
-            wifiLock = getSystemService(WifiManager::class.java).createWifiLock(mode, "aether:nearby")
-                .apply { setReferenceCounted(false) }
+            wifiLock = getSystemService(WifiManager::class.java)
+                ?.createWifiLock(mode, "aether:nearby")
+                ?.apply { setReferenceCounted(false) }
         }
-        wakeLock?.acquire(IDLE_RELEASE_MS * 2)
-        wifiLock?.acquire()
+        runCatching { wakeLock?.acquire(IDLE_RELEASE_MS * 2) }
+        runCatching { wifiLock?.acquire() }
         handler.removeCallbacks(release)
         handler.postDelayed(release, IDLE_RELEASE_MS)
     }
 
     private fun releaseLocks() {
-        wakeLock?.takeIf { it.isHeld }?.release()
-        wifiLock?.takeIf { it.isHeld }?.release()
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
     }
 
     override fun onDestroy() {
-        instance = null
+        if (instance === this) instance = null
         handler.removeCallbacks(release)
         releaseLocks()
         super.onDestroy()
@@ -106,7 +107,7 @@ class NearbyService : Service() {
         fun start(context: Context, note: NearbyNote) {
             current = note
             active = true
-            context.getSystemService(NotificationManager::class.java).createNotificationChannel(
+            context.getSystemService(NotificationManager::class.java)?.createNotificationChannel(
                 NotificationChannel(CHANNEL, "Nearby transfers", NotificationManager.IMPORTANCE_LOW).apply {
                     description = "Progress of files sent to or received from nearby devices."
                 },
@@ -118,18 +119,21 @@ class NearbyService : Service() {
             }
         }
 
-        /** Shows [note]; a percent of 0 to 100 means data is moving, so the locks are held. */
+        /** Shows [note]; any non-null percent (0..100 moving, or -1 reconnecting) holds the locks. */
         fun update(context: Context, note: NearbyNote) {
             if (!active) return
             current = note
-            runCatching { context.getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(context, note)) }
-            if ((note.percent ?: -1) >= 0) instance?.hold()
+            runCatching {
+                context.getSystemService(NotificationManager::class.java)
+                    ?.notify(NOTIFICATION_ID, notification(context, note))
+            }
+            if (note.percent != null) instance?.hold()
         }
 
         fun stop(context: Context) {
-            if (!active) return
             active = false
-            context.stopService(Intent(context, NearbyService::class.java))
+            runCatching { context.stopService(Intent(context, NearbyService::class.java)) }
+            runCatching { context.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID) }
         }
 
         private fun notification(context: Context, note: NearbyNote): Notification {

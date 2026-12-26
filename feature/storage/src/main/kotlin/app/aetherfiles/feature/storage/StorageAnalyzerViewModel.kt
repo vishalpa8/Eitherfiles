@@ -6,22 +6,25 @@ import app.aetherfiles.core.database.preferences.AppPreferencesRepository
 import app.aetherfiles.core.indexing.AnalyzedVolume
 import app.aetherfiles.core.indexing.CategoryShare
 import app.aetherfiles.core.indexing.FileIndexer
-import app.aetherfiles.core.indexing.IndexedSearch
 import app.aetherfiles.core.indexing.IndexState
+import app.aetherfiles.core.indexing.IndexedSearch
 import app.aetherfiles.core.indexing.SizedEntry
 import app.aetherfiles.core.indexing.StorageAnalyzer
 import app.aetherfiles.core.model.FileCategory
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileOperation
 import app.aetherfiles.core.model.OperationStatus
+import app.aetherfiles.core.model.runSuspendCatching
 import app.aetherfiles.core.operations.FileOperationEngine
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.distinctUntilChangedBy
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -68,11 +71,24 @@ class StorageAnalyzerViewModel @Inject constructor(
     val uiState: StateFlow<AnalyzerUiState> = _uiState.asStateFlow()
 
     private var includeHidden = false
+    private var reloadJob: Job? = null
+    private var childrenJob: Job? = null
+    private var categoryJob: Job? = null
+    private val deletingPaths = HashSet<String>()
 
     init {
         indexer.ensureFresh()
         viewModelScope.launch {
-            includeHidden = preferencesRepository.preferences.first().showHiddenFiles
+            preferencesRepository.preferences
+                .map { it.showHiddenFiles }
+                .distinctUntilChanged()
+                .collect { hidden ->
+                    val changed = includeHidden != hidden
+                    includeHidden = hidden
+                    if (changed && _uiState.value.selectedVolume != null) reload()
+                }
+        }
+        viewModelScope.launch {
             if (!indexer.state.value.isReady) reload()
             indexer.state
                 .distinctUntilChangedBy { listOf(it.isReady, it.isIndexing, it.lastIndexedEpochMs, it.revision) }
@@ -87,11 +103,20 @@ class StorageAnalyzerViewModel @Inject constructor(
     }
 
     fun selectVolume(volume: AnalyzedVolume) {
-        _uiState.update { it.copy(selectedVolume = volume, pathStack = listOf(volume.path)) }
+        _uiState.update {
+            it.copy(
+                selectedVolume = volume,
+                pathStack = listOf(volume.path),
+                openCategory = null,
+                categoryFiles = emptyList(),
+                isLoading = true,
+            )
+        }
         reload()
     }
 
     fun selectTab(tab: AnalyzerTab) {
+        categoryJob?.cancel()
         _uiState.update { it.copy(tab = tab, openCategory = null, categoryFiles = emptyList()) }
     }
 
@@ -100,13 +125,20 @@ class StorageAnalyzerViewModel @Inject constructor(
         _uiState.update {
             if (it.openCategory == category) it else it.copy(openCategory = category, categoryFiles = emptyList())
         }
-        viewModelScope.launch {
+        categoryJob?.cancel()
+        categoryJob = viewModelScope.launch {
             val files = withContext(Dispatchers.IO) {
-                runCatching { indexedSearch.filesInCategory(root, category, includeHidden) }
+                runSuspendCatching { indexedSearch.filesInCategory(root, category, includeHidden) }
                     .getOrDefault(emptyList())
                     .map { SizedEntry(it, it.sizeBytes, 0) }
             }
-            _uiState.update { if (it.openCategory == category) it.copy(categoryFiles = files) else it }
+            _uiState.update {
+                if (it.openCategory == category && it.selectedVolume?.path == root) {
+                    it.copy(categoryFiles = files)
+                } else {
+                    it
+                }
+            }
         }
     }
 
@@ -115,6 +147,7 @@ class StorageAnalyzerViewModel @Inject constructor(
         val state = _uiState.value
         return when {
             state.tab == AnalyzerTab.TYPES && state.openCategory != null -> {
+                categoryJob?.cancel()
                 _uiState.update { it.copy(openCategory = null, categoryFiles = emptyList()) }
                 true
             }
@@ -143,18 +176,22 @@ class StorageAnalyzerViewModel @Inject constructor(
     }
 
     fun moveToTrash(entry: FileEntry) {
+        val path = entry.reference.id
+        if (!deletingPaths.add(path)) return
         operationEngine.enqueue(FileOperation.Trash(listOf(entry))) { result ->
             viewModelScope.launch {
+                deletingPaths.remove(path)
                 val ok = result.status == OperationStatus.COMPLETED
                 _uiState.update {
                     it.copy(message = if (ok) "Moved \"${entry.name}\" to Recycle Bin." else result.message ?: "Couldn't delete.")
                 }
                 // The index re-syncs from the change signal and its revision bump reloads totals.
                 if (ok) {
-                    val path = entry.reference.id
                     _uiState.update { s ->
+                        val nextChildren = s.children.filterNot { it.entry.reference.id == path }
                         s.copy(
-                            children = s.children.filterNot { it.entry.reference.id == path },
+                            children = nextChildren,
+                            currentTotalBytes = nextChildren.sumOf { it.sizeBytes },
                             largestFiles = s.largestFiles.filterNot { it.entry.reference.id == path },
                             categoryFiles = s.categoryFiles.filterNot { it.entry.reference.id == path },
                         )
@@ -169,7 +206,8 @@ class StorageAnalyzerViewModel @Inject constructor(
     }
 
     private fun reload() {
-        viewModelScope.launch {
+        reloadJob?.cancel()
+        reloadJob = viewModelScope.launch {
             val volumes = analyzer.volumes()
             val selected = _uiState.value.selectedVolume?.let { prev -> volumes.firstOrNull { it.path == prev.path } }
                 ?: volumes.firstOrNull()
@@ -187,19 +225,32 @@ class StorageAnalyzerViewModel @Inject constructor(
             }
             loadChildren()
             val largest = analyzer.largestFiles(root, includeHidden)
-            val categories = analyzer.categories(root)
-            _uiState.update { it.copy(largestFiles = largest, categories = categories) }
+            val categories = analyzer.categories(root, includeHidden)
+            _uiState.update { state ->
+                if (state.selectedVolume?.path != root) state
+                else state.copy(largestFiles = largest, categories = categories)
+            }
             _uiState.value.openCategory?.let(::openCategory)
         }
     }
 
     private fun loadChildren() {
         val path = _uiState.value.currentPath ?: return
-        viewModelScope.launch {
-            val children = analyzer.children(path, includeHidden)
-            val stack = _uiState.value.pathStack
-            if (!File(path).exists() && stack.size > 1) {
-                _uiState.update { it.copy(pathStack = stack.dropLast(1)) }
+        childrenJob?.cancel()
+        childrenJob = viewModelScope.launch {
+            val (children, exists) = withContext(Dispatchers.IO) {
+                analyzer.children(path, includeHidden) to File(path).exists()
+            }
+            val currentState = _uiState.value
+            if (currentState.currentPath != path) return@launch
+            if (!exists && currentState.pathStack.size > 1) {
+                _uiState.update { state ->
+                    if (state.currentPath == path && state.pathStack.size > 1) {
+                        state.copy(pathStack = state.pathStack.dropLast(1))
+                    } else {
+                        state
+                    }
+                }
                 loadChildren()
                 return@launch
             }

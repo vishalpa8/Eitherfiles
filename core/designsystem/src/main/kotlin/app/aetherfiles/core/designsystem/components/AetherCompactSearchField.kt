@@ -133,6 +133,7 @@ fun AetherRecentSearchRow(
     searches: List<String>,
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onClear: (() -> Unit)? = null,
 ) {
     if (searches.isEmpty()) return
     val palette = AetherTheme.palette
@@ -168,8 +169,14 @@ fun AetherRecentSearchRow(
                         style = MaterialTheme.typography.labelMedium,
                         color = palette.inkPrimary,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+        }
+        if (onClear != null) {
+            AetherTextButton(onClick = onClear) {
+                Text("Clear", color = palette.inkSecondary, style = MaterialTheme.typography.labelMedium)
             }
         }
     }

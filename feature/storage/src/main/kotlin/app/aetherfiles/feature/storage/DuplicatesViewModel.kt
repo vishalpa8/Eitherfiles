@@ -40,6 +40,8 @@ data class DuplicatesUiState(
     val hasScanned: Boolean = false,
     val message: String? = null,
 ) {
+    val selectedCount: Int
+        get() = groups.sumOf { g -> g.files.count { it.reference.id in selectedPaths } }
     val selectedBytes: Long
         get() = groups.sumOf { g -> g.sizeBytes * g.files.count { it.reference.id in selectedPaths } }
     val wastedBytes: Long get() = groups.sumOf { it.wastedBytes }
@@ -87,25 +89,36 @@ class DuplicatesViewModel @Inject constructor(
             // Only files seen for the first time are auto-selected, so the user's choices survive a rescan.
             val known = _uiState.value.groups.flatMapTo(HashSet()) { g -> g.files.map { it.reference.id } }
             val handled = Collections.newSetFromMap(IdentityHashMap<DuplicateGroup, Boolean>())
-            finder.scan(includeHidden = includeHidden).collect { scan ->
-                val autoSelect = ArrayList<String>()
-                scan.groups.forEach { group ->
-                    if (!handled.add(group)) return@forEach
-                    group.files.drop(1).forEach { if (it.reference.id !in known) autoSelect += it.reference.id }
-                    group.files.forEach { known += it.reference.id }
+            try {
+                finder.scan(includeHidden = includeHidden).collect { scan ->
+                    val autoSelect = ArrayList<String>()
+                    scan.groups.forEach { group ->
+                        if (!handled.add(group)) return@forEach
+                        group.files.drop(1).forEach { if (it.reference.id !in known) autoSelect += it.reference.id }
+                        group.files.forEach { known += it.reference.id }
+                    }
+                    _uiState.update { state ->
+                        val nextSelected = sanitizeSelection(scan.groups, state.selectedPaths + autoSelect)
+                        state.copy(
+                            groups = scan.groups,
+                            selectedPaths = nextSelected,
+                            checkedSizes = scan.checkedSizes,
+                            totalSizes = scan.totalSizes,
+                            isScanning = !scan.isComplete,
+                            hasScanned = scan.isComplete || state.hasScanned,
+                        )
+                    }
                 }
-                _uiState.update { state ->
-                    state.copy(
-                        groups = scan.groups,
-                        selectedPaths = state.selectedPaths + autoSelect,
-                        checkedSizes = scan.checkedSizes,
-                        totalSizes = scan.totalSizes,
-                        isScanning = !scan.isComplete,
-                        hasScanned = scan.isComplete || state.hasScanned,
-                    )
-                }
+            } finally {
+                _uiState.update { it.copy(isScanning = false) }
             }
         }
+    }
+
+    fun cancelScan() {
+        scanJob?.cancel()
+        scanJob = null
+        _uiState.update { it.copy(isScanning = false) }
     }
 
     fun toggle(group: DuplicateGroup, path: String) {
@@ -122,37 +135,44 @@ class DuplicatesViewModel @Inject constructor(
 
     fun moveSelectedToTrash() {
         val state = _uiState.value
-        if (state.groups.none { g -> g.files.any { it.reference.id in state.selectedPaths } }) return
+        if (state.isScanning) {
+            _uiState.update { it.copy(message = "Wait for the scan to finish or cancel it before deleting.") }
+            return
+        }
+        if (state.selectedCount == 0) return
         if (removing) return
         removing = true
         viewModelScope.launch {
-            val plan = try {
-                withContext(Dispatchers.IO) { planRemoval(state.groups, state.selectedPaths) }
-            } finally {
-                removing = false
-            }
-            val skippedNote = if (plan.skipped > 0) {
-                " Skipped ${FileFormatters.count(plan.skipped, "file")} that changed since the scan or would have removed the last copy."
-            } else {
-                ""
-            }
-            if (plan.targets.isEmpty()) {
-                _uiState.update { it.copy(message = "Nothing was moved.$skippedNote Scan again to refresh.") }
-                return@launch
-            }
-            val targetPaths = plan.targets.mapTo(HashSet()) { it.reference.id }
-            operationEngine.enqueue(FileOperation.Trash(plan.targets)) { result ->
-                viewModelScope.launch {
-                    pruneMissing { it in targetPaths }
-                    _uiState.update { s ->
-                        s.copy(
-                            message = when (result.status) {
-                                OperationStatus.COMPLETED -> "Moved ${FileFormatters.count(result.succeededCount, "duplicate")} to Recycle Bin."
-                                else -> result.message ?: "Some files couldn't be moved."
-                            } + skippedNote,
-                        )
+            var handedOffToEngine = false
+            try {
+                val plan = withContext(Dispatchers.IO) { planRemoval(state.groups, state.selectedPaths) }
+                val skippedNote = if (plan.skipped > 0) {
+                    " Skipped ${FileFormatters.count(plan.skipped, "file")} that changed since the scan or would have removed the last copy."
+                } else {
+                    ""
+                }
+                if (plan.targets.isEmpty()) {
+                    _uiState.update { it.copy(message = "Nothing was moved.$skippedNote Scan again to refresh.") }
+                    return@launch
+                }
+                val targetPaths = plan.targets.mapTo(HashSet()) { it.reference.id }
+                operationEngine.enqueue(FileOperation.Trash(plan.targets)) { result ->
+                    viewModelScope.launch {
+                        removing = false
+                        pruneMissing { it in targetPaths }
+                        _uiState.update { s ->
+                            s.copy(
+                                message = when (result.status) {
+                                    OperationStatus.COMPLETED -> "Moved ${FileFormatters.count(result.succeededCount, "duplicate")} to Recycle Bin."
+                                    else -> result.message ?: "Some files couldn't be moved."
+                                } + skippedNote,
+                            )
+                        }
                     }
                 }
+                handedOffToEngine = true
+            } finally {
+                if (!handedOffToEngine) removing = false
             }
         }
     }
@@ -201,13 +221,27 @@ class DuplicatesViewModel @Inject constructor(
         }
         if (missing.isEmpty()) return
         _uiState.update { s ->
+            val survivingGroups = s.groups
+                .map { g -> g.copy(files = g.files.filter { it.reference.id !in missing }) }
+                .filter { it.files.size > 1 }
             s.copy(
-                groups = s.groups
-                    .map { g -> g.copy(files = g.files.filter { it.reference.id !in missing }) }
-                    .filter { it.files.size > 1 },
-                selectedPaths = s.selectedPaths - missing,
+                groups = survivingGroups,
+                selectedPaths = sanitizeSelection(survivingGroups, s.selectedPaths - missing),
             )
         }
+    }
+
+    /** Intersects selection with surviving files and enforces the keep-at-least-one-copy invariant. */
+    private fun sanitizeSelection(groups: List<DuplicateGroup>, selected: Set<String>): Set<String> {
+        if (selected.isEmpty() || groups.isEmpty()) return emptySet()
+        val valid = groups.flatMapTo(HashSet()) { g -> g.files.map { it.reference.id } }
+        val result = selected.filterTo(HashSet()) { it in valid }
+        groups.forEach { group ->
+            if (group.files.isNotEmpty() && group.files.all { it.reference.id in result }) {
+                result.remove(group.files.first().reference.id)
+            }
+        }
+        return result
     }
 
     fun dismissMessage() {

@@ -74,9 +74,10 @@ fun StorageAnalyzerScreen(
     }
 
     val folderTitle = state.currentPath?.takeIf { state.canGoUp }?.let { File(it).name }
+    val openCategory = state.openCategory
     val title = when {
         state.tab == AnalyzerTab.FOLDERS && folderTitle != null -> folderTitle
-        state.tab == AnalyzerTab.TYPES && state.openCategory != null -> state.openCategory!!.label
+        state.tab == AnalyzerTab.TYPES && openCategory != null -> openCategory.label
         else -> "Storage Analyzer"
     }
 

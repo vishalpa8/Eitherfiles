@@ -84,7 +84,7 @@ fun RecycleBinScreen(
                 subtitle = "${FileFormatters.count(state.totalCount, "item")} · ${FileFormatters.formatBytes(state.totalBytes)}",
                 onBack = onBack,
                 actions = {
-                    if (state.totalCount > 0) {
+                    if (state.totalCount > 0 && !state.isEmptying) {
                         AetherTextButton(onClick = { confirmEmpty = true }) {
                             Text("Empty Bin", color = palette.destructive)
                         }
@@ -115,6 +115,7 @@ fun RecycleBinScreen(
                     items(state.items, key = { it.id }) { item ->
                         TrashRow(
                             item = item,
+                            isBusy = state.isEmptying || item.id in state.busyIds,
                             onRestore = { viewModel.restore(item) },
                             onDelete = { pendingDelete = item },
                         )
@@ -186,6 +187,7 @@ fun RecycleBinScreen(
 @Composable
 private fun TrashRow(
     item: TrashItem,
+    isBusy: Boolean,
     onRestore: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -193,10 +195,24 @@ private fun TrashRow(
     val ext = FileFormatters.extractExtension(item.originalName, item.isDirectory)
     val category = FileFormatters.classifyCategory(item.isDirectory, ext, item.mimeType)
     val days = item.remainingDays()
+    val expiryLabel = when {
+        days <= 0 -> "Expiring soon"
+        days == 1 -> "1 day left"
+        else -> "$days days left"
+    }
+    val parentFolder = item.originalReference.displayPath
+        .trimEnd('/')
+        .substringBeforeLast('/', "")
+        .substringAfterLast('/')
+        .takeIf { it.isNotBlank() }
 
     AetherListRow(
         title = item.originalName,
-        subtitle = "${FileFormatters.formatBytes(item.sizeBytes)} · ${if (days == 1) "1 day" else "$days days"} left",
+        subtitle = listOfNotNull(
+            FileFormatters.formatBytes(item.sizeBytes),
+            parentFolder,
+            expiryLabel,
+        ).joinToString(" · "),
         leading = {
             AetherFileThumbnail(
                 filePath = item.trashedLocalPath,
@@ -207,8 +223,20 @@ private fun TrashRow(
             )
         },
         trailing = {
-            AetherIconButton(Icons.Outlined.RestoreFromTrash, "Restore", onRestore, tint = palette.accent)
-            AetherIconButton(Icons.Outlined.DeleteForever, "Delete forever", onDelete, tint = palette.destructive)
+            AetherIconButton(
+                icon = Icons.Outlined.RestoreFromTrash,
+                contentDescription = "Restore",
+                onClick = onRestore,
+                enabled = !isBusy,
+                tint = palette.accent,
+            )
+            AetherIconButton(
+                icon = Icons.Outlined.DeleteForever,
+                contentDescription = "Delete forever",
+                onClick = onDelete,
+                enabled = !isBusy,
+                tint = palette.destructive,
+            )
         },
     )
 }

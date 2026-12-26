@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.FolderZip
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -157,10 +158,22 @@ fun ArchiveViewerScreen(
         ) {
             if (state.isListing && state.error == null && !state.needsPassword) {
                 ArchiveListingProgress(bytesRead = state.listingBytesRead, totalBytes = state.listingTotalBytes)
+            } else if (state.isLoading) {
+                AetherProgressBar(fraction = null)
             }
             when {
                 state.isLoading -> Unit
                 state.error != null -> AetherErrorState(title = "Couldn't read archive", message = state.error.orEmpty())
+                state.isEncrypted && state.entries.isEmpty() -> AetherEmptyState(
+                    title = "Archive is locked",
+                    subtitle = "Enter the password to view or extract its contents.",
+                    icon = Icons.Outlined.Lock,
+                    actionLabel = "Unlock",
+                    onActionClick = {
+                        pendingExtractSubfolder = null
+                        viewModel.requestPasswordPrompt()
+                    },
+                )
                 state.entries.isEmpty() -> AetherEmptyState(
                     title = "Archive is empty",
                     subtitle = "No files were found inside this archive.",
@@ -199,8 +212,12 @@ fun ArchiveViewerScreen(
 
     if (state.needsPassword) {
         var password by remember { mutableStateOf("") }
+        val dismissPassword = {
+            pendingExtractSubfolder = null
+            viewModel.dismissPasswordPrompt()
+        }
         AetherDialog(
-            onDismissRequest = viewModel::dismissPasswordPrompt,
+            onDismissRequest = dismissPassword,
             title = { Text("Archive password", color = palette.inkPrimary) },
             text = {
                 AetherPasswordField(
@@ -216,6 +233,7 @@ fun ArchiveViewerScreen(
                     enabled = password.isNotEmpty(),
                     onClick = {
                         val sub = pendingExtractSubfolder
+                        pendingExtractSubfolder = null
                         if (sub != null) {
                             viewModel.extract(toSubfolder = sub, passwordOverride = password)
                         } else {
@@ -226,7 +244,7 @@ fun ArchiveViewerScreen(
                     Text(if (pendingExtractSubfolder != null) "Extract" else "Open")
                 }
             },
-            dismissButton = { AetherCancelButton(onClick = viewModel::dismissPasswordPrompt) },
+            dismissButton = { AetherCancelButton(onClick = dismissPassword) },
         )
     }
 }

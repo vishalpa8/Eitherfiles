@@ -3,11 +3,14 @@ package app.aetherfiles.core.operations
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.file.Files
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentLinkedQueue
 
@@ -64,7 +67,7 @@ class BufferedStreamCopier(
     ): Long {
         var totalCopied = 0L
         var pendingDelta = 0L
-        var lastReportMs = System.currentTimeMillis()
+        var lastReportMonoMs = System.nanoTime() / 1_000_000L
 
         while (true) {
             currentCoroutineContext().ensureActive()
@@ -81,11 +84,11 @@ class BufferedStreamCopier(
                 totalCopied += read
                 pendingDelta += read
 
-                val now = System.currentTimeMillis()
-                if (now - lastReportMs >= PROGRESS_THROTTLE_MS) {
+                val now = System.nanoTime() / 1_000_000L
+                if (now - lastReportMonoMs >= PROGRESS_THROTTLE_MS) {
                     onBytesDelta(pendingDelta)
                     pendingDelta = 0L
-                    lastReportMs = now
+                    lastReportMonoMs = now
                 }
             }
         }
@@ -114,10 +117,15 @@ class BufferedStreamCopier(
         shouldPause: () -> Boolean = { false },
         onBytesDelta: (delta: Long) -> Unit = {},
     ): Long {
+        val attrs = Files.readAttributes(sourceFile.toPath(), BasicFileAttributes::class.java)
+        if (!attrs.isRegularFile) {
+            throw IOException("Cannot copy special file: ${sourceFile.name}")
+        }
         var position = startOffset.coerceAtLeast(0L)
         var pendingDelta = 0L
-        var lastReportMs = System.currentTimeMillis()
+        var lastReportMonoMs = System.nanoTime() / 1_000_000L
         var fallback: ByteBuffer? = null
+        var transferToFailed = false
 
         FileChannel.open(sourceFile.toPath(), StandardOpenOption.READ).use { src ->
             FileChannel.open(tempFile.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { dst ->
@@ -132,10 +140,19 @@ class BufferedStreamCopier(
                         if (pendingDelta > 0L) onBytesDelta(pendingDelta)
                         throw OperationPausedException(position)
                     }
-                    var moved = src.transferTo(position, minOf(TRANSFER_CHUNK_BYTES, size - position), dst)
+                    var moved = if (!transferToFailed) {
+                        try {
+                            src.transferTo(position, minOf(TRANSFER_CHUNK_BYTES, size - position), dst)
+                        } catch (_: IOException) {
+                            transferToFailed = true
+                            0L
+                        }
+                    } else {
+                        0L
+                    }
                     if (moved <= 0L) {
                         // Some file systems refuse in-kernel copies; read and write the chunk instead.
-                        val buffer = fallback ?: ByteBuffer.allocateDirect(
+                        val buffer = fallback ?: ByteBuffer.allocate(
                             bufferBytes.coerceIn(MIN_BUFFER_BYTES, MAX_BUFFER_BYTES),
                         ).also { fallback = it }
                         buffer.clear()
@@ -148,11 +165,11 @@ class BufferedStreamCopier(
                     position += moved
                     pendingDelta += moved
 
-                    val now = System.currentTimeMillis()
-                    if (now - lastReportMs >= PROGRESS_THROTTLE_MS) {
+                    val now = System.nanoTime() / 1_000_000L
+                    if (now - lastReportMonoMs >= PROGRESS_THROTTLE_MS) {
                         onBytesDelta(pendingDelta)
                         pendingDelta = 0L
-                        lastReportMs = now
+                        lastReportMonoMs = now
                     }
                 }
                 if (syncOnComplete) dst.force(false)
@@ -165,15 +182,25 @@ class BufferedStreamCopier(
     }
 
     /**
-     * Whether the last [windowBytes] of the first [length] bytes of [partial] equal the same range of
-     * [source]: a cheap check that a partial copy left by an earlier run is still intact.
+     * Checks head, middle, and the last [windowBytes] of the first [length] bytes of [partial]
+     * against [source] so a corrupted or modified partial file is rejected before byte-offset resume.
      */
     fun prefixTailMatches(source: File, partial: File, length: Long, windowBytes: Long): Boolean = runCatching {
         if (length <= 0L || source.length() < length || partial.length() < length) return@runCatching false
-        val start = (length - windowBytes).coerceAtLeast(0L)
         FileChannel.open(source.toPath(), StandardOpenOption.READ).use { a ->
             FileChannel.open(partial.toPath(), StandardOpenOption.READ).use { b ->
-                rangesEqual(a, b, start, length - start)
+                val tailStart = (length - windowBytes).coerceAtLeast(0L)
+                if (!rangesEqual(a, b, tailStart, length - tailStart)) return@runCatching false
+                if (tailStart > 0L) {
+                    val sample = minOf(PREFIX_SAMPLE_BYTES, tailStart)
+                    if (!rangesEqual(a, b, 0L, sample)) return@runCatching false
+                    val midStart = (tailStart / 2L).coerceAtLeast(sample)
+                    if (midStart < tailStart) {
+                        val midLen = minOf(PREFIX_SAMPLE_BYTES, tailStart - midStart)
+                        if (!rangesEqual(a, b, midStart, midLen)) return@runCatching false
+                    }
+                }
+                true
             }
         }
     }.getOrDefault(false)
@@ -236,6 +263,7 @@ class BufferedStreamCopier(
 
     companion object {
         private const val COMPARE_CHUNK_BYTES = 256 * 1024
+        private const val PREFIX_SAMPLE_BYTES = 1024L * 1024L
         const val MIN_BUFFER_BYTES = 64 * 1024
         const val DEFAULT_BUFFER_BYTES = 256 * 1024
         const val MAX_BUFFER_BYTES = 1024 * 1024

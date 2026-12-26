@@ -28,6 +28,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -123,13 +124,12 @@ class EngineAttackTest {
     @Test
     fun `keep-both copy of a maximum length name still succeeds`() = runBlocking {
         val longName = "a".repeat(251) + ".txt"
-        val src = try {
+        val src = runCatching {
             File(rootDir, longName).apply { writeText("long") }
-        } catch (e: Exception) {
-            println("SKIP: host file system refuses 255-char names: ${e.message}")
-            return@runBlocking
-        }
-        val result = engine.execute(FileOperation.Copy(listOf(entry(src)), ref(rootDir), ConflictResolution.KEEP_BOTH))
+        }.getOrNull()
+        Assume.assumeTrue("Host file system refuses 255-char names", src != null)
+        val sourceFile = src!!
+        val result = engine.execute(FileOperation.Copy(listOf(entry(sourceFile)), ref(rootDir), ConflictResolution.KEEP_BOTH))
         assertEquals("${result.message} ${result.failedItems.map { it.reason }}", OperationStatus.COMPLETED, result.status)
         val copies = rootDir.listFiles()!!.filter { it.name.endsWith(".txt") }
         assertEquals(copies.map { it.name.length }.toString(), 2, copies.size)
@@ -206,10 +206,7 @@ class EngineAttackTest {
         var dir = File(rootDir, "deep")
         val top = dir
         repeat(400) { dir = File(dir, "d") }
-        if (!dir.mkdirs()) {
-            println("SKIP: host can't create a 400-level tree")
-            return@runBlocking
-        }
+        Assume.assumeTrue("Host can't create a 400-level tree", dir.mkdirs())
         File(dir, "bottom.txt").writeText("bottom")
         val dest = File(rootDir, "deepdest").apply { mkdirs() }
         val result = engine.execute(FileOperation.Copy(listOf(entry(top)), ref(dest), ConflictResolution.KEEP_BOTH))

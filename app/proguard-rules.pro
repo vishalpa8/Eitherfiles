@@ -10,10 +10,16 @@
     @javax.inject.Inject *;
 }
 
-# PdfBox-Android, Commons Compress, Zip4j, Zstd-JNI
+# PdfBox-Android, BouncyCastle, Commons Compress, Zip4j, Zstd-JNI
 -keep class com.tom_roush.pdfbox.** { *; }
 -keep class com.tom_roush.fontbox.** { *; }
 -dontwarn com.tom_roush.**
+# BouncyCastle providers, digests, and ciphers are instantiated dynamically by PdfBox when
+# opening or saving password-protected PDFs; stripping them breaks encrypted PDFs in release builds.
+-keep class org.bouncycastle.jce.provider.** { *; }
+-keep class org.bouncycastle.jcajce.provider.** { *; }
+-keep class org.bouncycastle.crypto.** { *; }
+-keep class org.bouncycastle.asn1.** { *; }
 -dontwarn org.bouncycastle.**
 -dontwarn org.apache.commons.compress.**
 -keep class com.github.luben.zstd.** { *; }
@@ -25,4 +31,7 @@
 -keep class org.tukaani.xz.** { *; }
 -dontwarn org.tukaani.xz.**
 -keep class net.lingala.zip4j.** { *; }
+
+# Nearby Rust JNI bridge: method names and signatures are resolved natively by libaether_nearby.so.
+-keep class app.aetherfiles.core.nearby.NearbyNative { *; }
 

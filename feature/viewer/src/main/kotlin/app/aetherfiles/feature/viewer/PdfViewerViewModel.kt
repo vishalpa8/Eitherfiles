@@ -9,10 +9,13 @@ import androidx.core.graphics.createBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.aetherfiles.core.indexing.FileIndexer
+import app.aetherfiles.core.model.FileChangeNotifier
 import app.aetherfiles.core.model.FileFormatters
+import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.operations.ToolJobRunner
 import app.aetherfiles.core.pdf.PdfEngine
 import app.aetherfiles.core.pdf.PdfException
+import app.aetherfiles.core.storage.local.LocalStorageProvider
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +53,7 @@ class PdfViewerViewModel @Inject constructor(
     private val pdfEngine: PdfEngine,
     private val fileIndexer: FileIndexer,
     private val toolJobs: ToolJobRunner,
+    private val changeNotifier: FileChangeNotifier,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(PdfViewerUiState())
@@ -57,9 +61,11 @@ class PdfViewerViewModel @Inject constructor(
 
     private val rendererMutex = Mutex()
     private var sourceFile: File? = null
+    private var loadedStamp: Pair<Long, Long>? = null
     private var currentPassword: String = ""
     private var pfd: ParcelFileDescriptor? = null
     private var renderer: PdfRenderer? = null
+    private var openJob: Job? = null
     private var prefetchJob: Job? = null
 
     @Volatile
@@ -72,16 +78,21 @@ class PdfViewerViewModel @Inject constructor(
     }
 
     fun load(file: File) {
-        if (sourceFile?.absolutePath == file.absolutePath && renderer != null) return
+        val stamp = file.length() to file.lastModified()
+        if (sourceFile?.absolutePath == file.absolutePath && loadedStamp == stamp && renderer != null) return
         sourceFile = file
+        loadedStamp = null
         currentPassword = ""
+        prefetchJob?.cancel()
+        openJob?.cancel()
         _uiState.value = PdfViewerUiState(fileName = file.name, isLoading = true)
-        viewModelScope.launch { openInternal(password = "") }
+        openJob = viewModelScope.launch { openInternal(password = "") }
     }
 
     fun submitPassword(password: String) {
         if (password.isEmpty()) return
-        viewModelScope.launch {
+        openJob?.cancel()
+        openJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, passwordError = null) }
             openInternal(password)
         }
@@ -89,12 +100,18 @@ class PdfViewerViewModel @Inject constructor(
 
     fun lock(password: String, inPlace: Boolean) {
         val file = sourceFile ?: return
+        if (_uiState.value.isBusy) return
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
+            if (inPlace) {
+                prefetchJob?.cancel()
+                rendererMutex.withLock { releaseRendererLocked() }
+            }
             runCatching {
-                toolJobs.run("Lock ${file.name}") { pdfEngine.lockPdf(file, password, inPlace) }
+                toolJobs.run("Lock ${file.name}", lockKey = file.absolutePath) {
+                    pdfEngine.lockPdf(file, password, inPlace).also { notifyParentChanged(file) }
+                }
             }.onSuccess { out ->
-                file.parentFile?.absolutePath?.let(fileIndexer::refreshDirectory)
                 if (inPlace) {
                     currentPassword = password
                     openInternal(password)
@@ -103,6 +120,7 @@ class PdfViewerViewModel @Inject constructor(
                     _uiState.update { it.copy(isBusy = false, message = "Saved a locked copy as ${out.name}.") }
                 }
             }.onFailure { err ->
+                if (inPlace) openInternal(currentPassword)
                 _uiState.update { it.copy(isBusy = false, message = err.friendly("Couldn't lock ${file.name}. The file may be damaged.")) }
             }
         }
@@ -110,12 +128,18 @@ class PdfViewerViewModel @Inject constructor(
 
     fun unlock(password: String, inPlace: Boolean) {
         val file = sourceFile ?: return
+        if (_uiState.value.isBusy) return
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
+            if (inPlace) {
+                prefetchJob?.cancel()
+                rendererMutex.withLock { releaseRendererLocked() }
+            }
             runCatching {
-                toolJobs.run("Unlock ${file.name}") { pdfEngine.unlockPdf(file, password, inPlace) }
+                toolJobs.run("Unlock ${file.name}", lockKey = file.absolutePath) {
+                    pdfEngine.unlockPdf(file, password, inPlace).also { notifyParentChanged(file) }
+                }
             }.onSuccess { out ->
-                file.parentFile?.absolutePath?.let(fileIndexer::refreshDirectory)
                 if (inPlace) {
                     currentPassword = ""
                     openInternal("")
@@ -124,6 +148,7 @@ class PdfViewerViewModel @Inject constructor(
                     _uiState.update { it.copy(isBusy = false, message = "Saved an unlocked copy as ${out.name}.") }
                 }
             }.onFailure { err ->
+                if (inPlace) openInternal(currentPassword)
                 _uiState.update { it.copy(isBusy = false, message = err.friendly("Couldn't unlock ${file.name}. The file may be damaged.")) }
             }
         }
@@ -132,19 +157,19 @@ class PdfViewerViewModel @Inject constructor(
     fun split(pageSpec: String) {
         val file = sourceFile ?: return
         val parent = file.parentFile ?: return
+        if (_uiState.value.isBusy) return
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             val stem = file.name.removeSuffix(".pdf").removeSuffix(".PDF")
             val password = currentPassword
             runCatching {
-                toolJobs.run("Extract pages from ${file.name}") {
+                toolJobs.run("Extract pages from ${file.name}", lockKey = file.absolutePath) {
                     val dest = withContext(Dispatchers.IO) {
                         FileFormatters.uniqueSibling(parent, FileFormatters.fitName(stem, " (pages).pdf"), isDirectory = false)
                     }
-                    pdfEngine.splitPdf(file, pageSpec, dest, password)
+                    pdfEngine.splitPdf(file, pageSpec, dest, password).also { notifyParentChanged(file) }
                 }
             }.onSuccess { out ->
-                parent.absolutePath.let(fileIndexer::refreshDirectory)
                 _uiState.update { it.copy(isBusy = false, message = "Saved the pages as ${out.name}.") }
             }.onFailure { err ->
                 _uiState.update { it.copy(isBusy = false, message = err.friendly("Couldn't extract pages from ${file.name}.")) }
@@ -154,18 +179,22 @@ class PdfViewerViewModel @Inject constructor(
 
     fun rotateAll(degrees: Int) {
         val file = sourceFile ?: return
+        if (_uiState.value.isBusy) return
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             val password = currentPassword
+            prefetchJob?.cancel()
+            rendererMutex.withLock { releaseRendererLocked() }
             runCatching {
-                toolJobs.run("Rotate ${file.name}") {
+                toolJobs.run("Rotate ${file.name}", lockKey = file.absolutePath) {
                     pdfEngine.rotatePages(file, degrees, pageIndicesOneBased = null, inPlace = true, password = password)
+                        .also { notifyParentChanged(file) }
                 }
             }.onSuccess {
-                file.parentFile?.absolutePath?.let(fileIndexer::refreshDirectory)
                 openInternal(currentPassword)
                 _uiState.update { it.copy(isBusy = false, message = "Rotated every page $degrees°.") }
             }.onFailure { err ->
+                openInternal(currentPassword)
                 _uiState.update { it.copy(isBusy = false, message = err.friendly("Couldn't rotate the pages of ${file.name}.")) }
             }
         }
@@ -174,22 +203,34 @@ class PdfViewerViewModel @Inject constructor(
     fun reorder(orderSpec: String) {
         val file = sourceFile ?: return
         val total = _uiState.value.pageCount
+        if (_uiState.value.isBusy) return
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             val password = currentPassword
+            prefetchJob?.cancel()
+            rendererMutex.withLock { releaseRendererLocked() }
             runCatching {
                 val order = app.aetherfiles.core.pdf.PageRangeParser.parse(orderSpec, total)
-                toolJobs.run("Reorder pages of ${file.name}") {
+                toolJobs.run("Reorder pages of ${file.name}", lockKey = file.absolutePath) {
                     pdfEngine.reorderPages(file, order, inPlace = true, password = password)
+                        .also { notifyParentChanged(file) }
                 }
             }.onSuccess {
-                file.parentFile?.absolutePath?.let(fileIndexer::refreshDirectory)
                 openInternal(currentPassword)
                 _uiState.update { it.copy(isBusy = false, message = "Changed the page order.") }
             }.onFailure { err ->
+                openInternal(currentPassword)
                 _uiState.update { it.copy(isBusy = false, message = err.friendly("Couldn't change the page order of ${file.name}.")) }
             }
         }
+    }
+
+    private fun notifyParentChanged(file: File) {
+        val parent = file.parentFile ?: return
+        fileIndexer.refreshDirectory(parent.absolutePath)
+        changeNotifier.notifyChanged(
+            listOf(StorageReference(LocalStorageProvider.PROVIDER_ID, parent.absolutePath, parent.absolutePath)),
+        )
     }
 
     /** Already-rendered bitmap for [index] at [targetWidthPx], without touching the renderer. */
@@ -303,19 +344,28 @@ class PdfViewerViewModel @Inject constructor(
                 descriptor.close()
                 throw t
             }
-            val installed = rendererMutex.withLock {
-                if (cleared) {
-                    false
-                } else {
-                    releaseRendererLocked()
-                    pfd = descriptor
-                    renderer = pdfRenderer
-                    true
+            var pageCount = 0
+            val installed = try {
+                rendererMutex.withLock {
+                    if (cleared) {
+                        false
+                    } else {
+                        releaseRendererLocked()
+                        pfd = descriptor
+                        renderer = pdfRenderer
+                        pageCount = pdfRenderer.pageCount
+                        loadedStamp = file.length() to file.lastModified()
+                        true
+                    }
                 }
+            } catch (t: Throwable) {
+                runCatching { pdfRenderer.close() }
+                runCatching { descriptor.close() }
+                throw t
             }
             if (!installed) {
-                pdfRenderer.close()
-                descriptor.close()
+                runCatching { pdfRenderer.close() }
+                runCatching { descriptor.close() }
                 return@withContext
             }
             _uiState.update {
@@ -324,7 +374,7 @@ class PdfViewerViewModel @Inject constructor(
                     isEncrypted = inspection.isEncrypted,
                     needsPassword = false,
                     passwordError = null,
-                    pageCount = pdfRenderer.pageCount,
+                    pageCount = pageCount,
                     error = null,
                     renderVersion = it.renderVersion + 1,
                 )
@@ -354,6 +404,7 @@ class PdfViewerViewModel @Inject constructor(
 
     override fun onCleared() {
         cleared = true
+        openJob?.cancel()
         prefetchJob?.cancel()
         releaseIfCleared()
     }

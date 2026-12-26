@@ -1,8 +1,10 @@
 package app.aetherfiles
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.os.Build
 import android.util.Log
+import app.aetherfiles.core.designsystem.components.trimThumbnailCache
 import app.aetherfiles.core.operations.BackgroundWorkKeeper
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.operations.TrashCleanupWorker
@@ -44,16 +46,27 @@ class AetherApplication : Application() {
         runCatching { TrashCleanupWorker.schedulePeriodic(this) }
     }
 
-    /** Keeps the last crash's stack trace in the app's external files folder for diagnosis. */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            trimThumbnailCache(evictAll = level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+        }
+    }
+
+    private val crashLock = Any()
+
+    /** Keeps the last crash's stack trace in private internal storage for diagnosis. */
     private fun installCrashRecorder() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             runCatching {
-                // Traces can name the user's files. The external app folder is private only from Android 11.
-                val dir = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) getExternalFilesDir(null) ?: filesDir else filesDir
-                File(dir, "last-crash.txt").writeText(
-                    "${Date()} on ${thread.name}\n${Log.getStackTraceString(error)}",
-                )
+                synchronized(crashLock) {
+                    // Always store in private internal filesDir; external files dir is readable over USB MTP
+                    // and by any app holding MANAGE_EXTERNAL_STORAGE.
+                    File(filesDir, "last-crash.txt").writeText(
+                        "${Date()} on ${thread.name}\n${Log.getStackTraceString(error)}",
+                    )
+                }
             }
             previous?.uncaughtException(thread, error)
         }

@@ -1,7 +1,10 @@
 package app.aetherfiles.feature.settings
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.aetherfiles.core.database.dao.SafGrantDao
+import app.aetherfiles.core.database.entity.SafGrantEntity
 import app.aetherfiles.core.database.preferences.AppPreferencesRepository
 import app.aetherfiles.core.model.AppPreferences
 import app.aetherfiles.core.model.AppUpdateManager
@@ -27,6 +30,7 @@ data class ToolsSettingsUiState(
     val preferences: AppPreferences = AppPreferences(),
     val permissionState: PermissionState? = null,
     val favorites: List<FavoriteLocation> = emptyList(),
+    val safGrants: List<SafGrantEntity> = emptyList(),
     val updateState: AppUpdateState = AppUpdateState.Idle,
     val message: String? = null,
 )
@@ -36,22 +40,27 @@ class SettingsViewModel @Inject constructor(
     private val preferencesRepository: AppPreferencesRepository,
     private val permissionCoordinator: PermissionCoordinator,
     private val storageRegistry: StorageRegistry,
+    private val safGrantDao: SafGrantDao,
     private val updateManager: AppUpdateManager,
 ) : ViewModel() {
 
     private val _message = MutableStateFlow<String?>(null)
 
     val uiState: StateFlow<ToolsSettingsUiState> = combine(
-        preferencesRepository.preferences,
-        permissionCoordinator.state,
-        storageRegistry.observeFavorites(),
+        combine(
+            preferencesRepository.preferences,
+            permissionCoordinator.state,
+            storageRegistry.observeFavorites(),
+        ) { prefs, perms, favorites -> Triple(prefs, perms, favorites) },
+        safGrantDao.observeAll(),
         updateManager.state,
         _message,
-    ) { prefs, perms, favorites, updateState, msg ->
+    ) { (prefs, perms, favorites), safGrants, updateState, msg ->
         ToolsSettingsUiState(
             preferences = prefs,
             permissionState = perms,
             favorites = favorites,
+            safGrants = safGrants,
             updateState = updateState,
             message = msg,
         )
@@ -77,14 +86,41 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { preferencesRepository.setFoldersFirst(foldersFirst) }
     }
 
-    fun setDefaultSort(field: SortField, direction: SortDirection) {
-        viewModelScope.launch { preferencesRepository.setDefaultSort(field, direction) }
+    fun setDefaultSortField(field: SortField) {
+        viewModelScope.launch { preferencesRepository.setDefaultSortField(field) }
+    }
+
+    fun setDefaultSortDirection(direction: SortDirection) {
+        viewModelScope.launch { preferencesRepository.setDefaultSortDirection(direction) }
     }
 
     fun removeFavorite(reference: StorageReference) {
         viewModelScope.launch {
             storageRegistry.removeFavorite(reference)
         }
+    }
+
+    fun addSafFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            storageRegistry.safProvider.registerTreeGrant(treeUri).fold(
+                onSuccess = { loc -> _message.value = "Added folder \"${loc.label}\"." },
+                onFailure = { err -> _message.value = err.message ?: "Couldn't grant folder access." },
+            )
+        }
+    }
+
+    fun rootReferenceFor(grant: SafGrantEntity) =
+        storageRegistry.safProvider.rootReferenceFor(grant.treeUri, grant.label)
+
+    fun revokeSafFolder(grant: SafGrantEntity) {
+        viewModelScope.launch {
+            storageRegistry.safProvider.revokeTreeGrant(grant.treeUri)
+            _message.value = "Removed access to \"${grant.label}\"."
+        }
+    }
+
+    fun showMessage(text: String) {
+        _message.value = text
     }
 
     fun dismissMessage() {

@@ -270,7 +270,13 @@ fun AetherPill(
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (detail != null) {
-                    Text(detail, style = MaterialTheme.typography.labelSmall, color = palette.inkSecondary, maxLines = 1)
+                    Text(
+                        text = detail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.inkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -410,7 +416,7 @@ fun AetherBreadcrumbBar(
 ) {
     val palette = AetherTheme.palette
     val scrollState = rememberScrollState()
-    LaunchedEffect(segments.size) {
+    LaunchedEffect(segments) {
         scrollState.animateScrollTo(scrollState.maxValue)
     }
 

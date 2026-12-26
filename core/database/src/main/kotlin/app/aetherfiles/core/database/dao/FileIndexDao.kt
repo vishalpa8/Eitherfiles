@@ -43,7 +43,8 @@ interface FileIndexDao {
         """
         SELECT * FROM file_index WHERE rowid IN (
             SELECT rowid FROM file_index
-            WHERE nameLower LIKE '%' || :query || '%' ESCAPE '\'
+            WHERE parentPath != ''
+              AND nameLower LIKE '%' || :query || '%' ESCAPE '\'
               AND (:category IS NULL OR category = :category)
               AND (:includeHidden = 1 OR isHidden = 0)
             ORDER BY modifiedEpochMs DESC
@@ -113,7 +114,14 @@ interface FileIndexDao {
     )
     suspend fun filesInCategory(rootPath: String, category: String, includeHidden: Boolean, limit: Int): List<FileIndexEntity>
 
-    @Query("UPDATE file_index SET sizeBytes = sizeBytes + :sizeDelta, itemCount = itemCount + :itemDelta WHERE path IN (:paths)")
+    @Query(
+        """
+        UPDATE file_index
+        SET sizeBytes = MAX(0, sizeBytes + :sizeDelta),
+            itemCount = MAX(0, itemCount + :itemDelta)
+        WHERE path IN (:paths)
+        """,
+    )
     suspend fun addToTotals(paths: List<String>, sizeDelta: Long, itemDelta: Int)
 
     @Query(
@@ -129,12 +137,12 @@ interface FileIndexDao {
     @Query(
         """
         SELECT category, SUM(sizeBytes) AS totalBytes, COUNT(*) AS fileCount FROM file_index
-        WHERE isDirectory = 0 AND rootPath = :rootPath
+        WHERE isDirectory = 0 AND rootPath = :rootPath AND (:includeHidden = 1 OR isHidden = 0)
         GROUP BY category
         ORDER BY totalBytes DESC
         """,
     )
-    suspend fun categoryUsage(rootPath: String): List<CategoryUsage>
+    suspend fun categoryUsage(rootPath: String, includeHidden: Boolean): List<CategoryUsage>
 
     @Query(
         """

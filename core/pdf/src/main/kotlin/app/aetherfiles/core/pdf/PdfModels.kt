@@ -19,6 +19,8 @@ open class PdfException(message: String, cause: Throwable? = null) : Exception(m
 
 /** Parses 1-based page range strings like `"1-3, 5, 8-10"` into ordered 1-based page numbers. */
 object PageRangeParser {
+    private const val MAX_OUTPUT_PAGES = 10_000
+
     fun parse(spec: String, totalPages: Int): List<Int> {
         if (totalPages <= 0) throw PdfException.InvalidPages("This PDF has no pages.")
         val trimmed = spec.trim()
@@ -38,6 +40,10 @@ object PageRangeParser {
                 if (start < 1 || end < 1 || start > totalPages || end > totalPages) {
                     throw PdfException.InvalidPages("Pages must be between 1 and $totalPages.")
                 }
+                val span = kotlin.math.abs(end - start) + 1
+                if (pages.size + span > MAX_OUTPUT_PAGES) {
+                    throw PdfException.InvalidPages("Too many pages selected (limit $MAX_OUTPUT_PAGES).")
+                }
                 if (start <= end) {
                     for (p in start..end) pages += p
                 } else {
@@ -48,6 +54,9 @@ object PageRangeParser {
                     ?: throw PdfException.InvalidPages("Invalid page number \"$part\".")
                 if (page < 1 || page > totalPages) {
                     throw PdfException.InvalidPages("Page $page is out of range (1–$totalPages).")
+                }
+                if (pages.size + 1 > MAX_OUTPUT_PAGES) {
+                    throw PdfException.InvalidPages("Too many pages selected (limit $MAX_OUTPUT_PAGES).")
                 }
                 pages += page
             }

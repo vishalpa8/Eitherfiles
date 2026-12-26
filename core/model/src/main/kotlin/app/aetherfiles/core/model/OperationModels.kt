@@ -1,5 +1,7 @@
 package app.aetherfiles.core.model
 
+import java.util.UUID
+
 enum class OperationType(val label: String) {
     COPY("Copy"),
     MOVE("Move"),
@@ -51,6 +53,7 @@ data class ConflictPrompt(
     val operationId: String,
     val sourceEntry: FileEntry,
     val existingTarget: FileEntry,
+    val promptId: String = UUID.randomUUID().toString(),
 )
 
 sealed interface FileOperation {
@@ -120,8 +123,9 @@ data class OperationProgress(
      */
     val fraction: Float
         get() {
+            if (status == OperationStatus.COMPLETED) return 1f
             val total = totalBytes.coerceAtLeast(0L) + totalItems.coerceAtLeast(0) * PER_ITEM_WORK_BYTES
-            if (total <= 0L) return if (status == OperationStatus.COMPLETED) 1f else 0f
+            if (total <= 0L) return 0f
             val done = completedBytes.coerceAtLeast(0L) + completedItems.coerceAtLeast(0) * PER_ITEM_WORK_BYTES
             return (done.toDouble() / total).toFloat().coerceIn(0f, 1f)
         }
@@ -210,6 +214,8 @@ data class TrashItem(
 ) {
     fun remainingDays(nowEpochMs: Long = System.currentTimeMillis()): Int {
         val diffMs = (expiresAtEpochMs - nowEpochMs).coerceAtLeast(0L)
-        return ((diffMs + 86_399_999L) / 86_400_000L).toInt()
+        if (diffMs == 0L) return 0
+        val days = (diffMs - 1L) / 86_400_000L + 1L
+        return days.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }
 }

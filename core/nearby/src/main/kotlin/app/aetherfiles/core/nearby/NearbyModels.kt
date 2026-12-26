@@ -207,6 +207,8 @@ data class NearbyState(
             NearbyEvent.Kind.COMPLETED -> upsert(event.batch) { existing ->
                 val batch = existing ?: placeholder(event.batch ?: 0)
                 batch.copy(
+                    files = if (event.totalFiles > 0) event.totalFiles else batch.files,
+                    bytes = if (event.totalBytes > 0) event.totalBytes else batch.bytes,
                     state = BatchState.DONE,
                     rows = batch.rows.map {
                         if (it.state == FileState.SKIPPED) it else it.copy(state = FileState.DONE, doneBytes = it.size)
@@ -268,7 +270,7 @@ data class NearbyState(
 
     private fun placeholder(id: Int) = NearbyBatch(id, "Files", 0, 0)
 
-    private fun cancelUnfinished(): List<NearbyBatch> = batches.map {
+    internal fun cancelUnfinished(): List<NearbyBatch> = batches.map {
         if (it.state == BatchState.QUEUED || it.state == BatchState.MOVING) it.copy(state = BatchState.CANCELLED) else it
     }
 

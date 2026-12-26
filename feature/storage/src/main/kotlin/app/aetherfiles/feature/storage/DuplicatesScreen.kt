@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Checkbox
@@ -84,14 +85,16 @@ fun DuplicatesScreen(
                 subtitle = subtitle,
                 onBack = onBack,
                 actions = {
-                    if (!state.isScanning && state.index.isReady && !state.index.isIndexing) {
+                    if (state.isScanning) {
+                        AetherIconButton(Icons.Outlined.Close, "Cancel scan", viewModel::cancelScan)
+                    } else if (state.index.isReady && !state.index.isIndexing) {
                         AetherIconButton(Icons.Outlined.Refresh, "Scan again", viewModel::scan)
                     }
                 },
             )
         },
         bottomBar = {
-            if (state.selectedPaths.isNotEmpty()) {
+            if (state.selectedCount > 0 && !state.isScanning) {
                 Surface(color = palette.surfacePrimary, modifier = Modifier.fillMaxWidth()) {
                     AetherButton(
                         onClick = { confirmTrash = true },
@@ -101,7 +104,7 @@ fun DuplicatesScreen(
                             .widthIn(max = AetherLayout.MaxActionWidth)
                             .fillMaxWidth(),
                     ) {
-                        Text("Move ${state.selectedPaths.size} to Recycle Bin · ${FileFormatters.formatBytes(state.selectedBytes)}")
+                        Text("Move ${state.selectedCount} to Recycle Bin · ${FileFormatters.formatBytes(state.selectedBytes)}")
                     }
                 }
             }
@@ -168,14 +171,18 @@ fun DuplicatesScreen(
 
     if (confirmTrash) {
         val selected = state.groups.flatMap { it.files }.filter { it.reference.id in state.selectedPaths }
-        AetherConfirmTrashDialog(
-            names = selected.map { it.name },
-            onConfirm = {
-                confirmTrash = false
-                viewModel.moveSelectedToTrash()
-            },
-            onDismiss = { confirmTrash = false },
-        )
+        if (selected.isEmpty()) {
+            confirmTrash = false
+        } else {
+            AetherConfirmTrashDialog(
+                names = selected.map { it.name },
+                onConfirm = {
+                    confirmTrash = false
+                    viewModel.moveSelectedToTrash()
+                },
+                onDismiss = { confirmTrash = false },
+            )
+        }
     }
 }
 

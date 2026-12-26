@@ -1,5 +1,9 @@
 package app.aetherfiles.feature.settings
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
@@ -17,7 +21,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PieChart
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Star
@@ -31,6 +37,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -41,6 +49,7 @@ import app.aetherfiles.core.designsystem.components.AetherCard
 import app.aetherfiles.core.designsystem.components.AetherChip
 import app.aetherfiles.core.designsystem.components.AetherIconButton
 import app.aetherfiles.core.designsystem.components.AetherListRow
+import app.aetherfiles.core.designsystem.components.AetherOutlinedButton
 import app.aetherfiles.core.designsystem.components.AetherSectionHeader
 import app.aetherfiles.core.designsystem.components.AetherStatusChip
 import app.aetherfiles.core.designsystem.components.AetherTabPage
@@ -52,6 +61,7 @@ import app.aetherfiles.core.model.SortDirection
 import app.aetherfiles.core.model.SortField
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.model.ViewMode
+import app.aetherfiles.core.storage.saf.SafStorageProvider
 
 @Composable
 fun ToolsAndSettingsScreen(
@@ -67,6 +77,7 @@ fun ToolsAndSettingsScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val palette = AetherTheme.palette
+    val context = LocalContext.current
     val triggerInstall = rememberUpdateInstaller(viewModel::canRequestPackageInstalls, viewModel::installUpdate)
 
     val allFilesLauncher = rememberLauncherForActivityResult(
@@ -77,8 +88,17 @@ fun ToolsAndSettingsScreen(
 
     val mediaPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
-    ) {
+    ) { results ->
         viewModel.refreshPermissions()
+        if (results.isNotEmpty() && results.values.none { it }) {
+            viewModel.showMessage("Permission denied. Enable Storage access in Android App Settings to browse files.")
+        }
+    }
+
+    val safFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) viewModel.addSafFolder(uri)
     }
 
     LifecycleResumeEffect(Unit) {
@@ -152,17 +172,86 @@ fun ToolsAndSettingsScreen(
                     }
                     if (!perms.canBrowseLocalDirectly) {
                         Spacer(modifier = Modifier.height(AetherSpacing.xs))
-                        AetherButton(
-                            onClick = {
-                                val intent = viewModel.buildAllFilesIntent()
-                                if (intent != null) allFilesLauncher.launch(intent)
-                                else mediaPermLauncher.launch(viewModel.runtimeMediaPermissions())
-                            },
-                        ) {
-                            Text("Allow Access")
+                        Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+                            AetherButton(
+                                onClick = {
+                                    val intent = viewModel.buildAllFilesIntent()
+                                    if (intent != null) {
+                                        try {
+                                            allFilesLauncher.launch(intent)
+                                        } catch (_: ActivityNotFoundException) {
+                                            viewModel.showMessage("Open App Settings to grant storage access.")
+                                        }
+                                    } else {
+                                        mediaPermLauncher.launch(viewModel.runtimeMediaPermissions())
+                                    }
+                                },
+                            ) {
+                                Text("Allow Access")
+                            }
+                            AetherOutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        allFilesLauncher.launch(
+                                            Intent(
+                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                Uri.fromParts("package", context.packageName, null),
+                                            ),
+                                        )
+                                    }
+                                },
+                            ) {
+                                Text("App Settings", color = palette.inkSecondary)
+                            }
                         }
                     }
                 }
+            }
+        }
+
+        // Granted SAF Folders (External / Document Provider Access)
+        item(key = "saf_header") {
+            AetherSectionHeader(
+                title = "Granted Folders",
+                actionLabel = "Add folder",
+                onActionClick = {
+                    try {
+                        safFolderLauncher.launch(null)
+                    } catch (_: ActivityNotFoundException) {
+                        viewModel.showMessage("No folder picker is available on this device.")
+                    }
+                },
+            )
+        }
+        if (state.safGrants.isEmpty()) {
+            item(key = "saf_empty") {
+                AetherCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.CreateNewFolder, null, tint = palette.inkMuted, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(AetherSpacing.xs))
+                        Text(
+                            text = "Grant access to SD cards, USB drives, or cloud document folders.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                        )
+                    }
+                }
+            }
+        } else {
+            items(state.safGrants, key = { "saf_${it.treeUri}" }) { grant ->
+                AetherListRow(
+                    title = grant.label,
+                    onClick = { onOpenLocation(viewModel.rootReferenceFor(grant)) },
+                    leading = { Icon(Icons.Outlined.FolderOpen, null, tint = palette.accent) },
+                    trailing = {
+                        AetherIconButton(
+                            Icons.Outlined.Close,
+                            "Revoke access to ${grant.label}",
+                            { viewModel.revokeSafFolder(grant) },
+                            tint = palette.inkSecondary,
+                        )
+                    },
+                )
             }
         }
 
@@ -244,7 +333,7 @@ fun ToolsAndSettingsScreen(
                         AetherChip(
                             label = field.label,
                             selected = prefs.defaultSortField == field,
-                            onClick = { viewModel.setDefaultSort(field, prefs.defaultSortDirection) },
+                            onClick = { viewModel.setDefaultSortField(field) },
                         )
                     }
                 }
@@ -258,7 +347,7 @@ fun ToolsAndSettingsScreen(
                                 else -> dir.label
                             },
                             selected = prefs.defaultSortDirection == dir,
-                            onClick = { viewModel.setDefaultSort(prefs.defaultSortField, dir) },
+                            onClick = { viewModel.setDefaultSortDirection(dir) },
                         )
                     }
                 }
@@ -284,8 +373,20 @@ private fun RowScope.ToolTile(icon: ImageVector, title: String, detail: String, 
             Icon(icon, null, tint = palette.accent, modifier = Modifier.size(20.dp))
             Spacer(modifier = Modifier.width(AetherSpacing.xs))
             Column {
-                Text(title, style = MaterialTheme.typography.titleSmall, color = palette.inkPrimary, maxLines = 1)
-                Text(detail, style = MaterialTheme.typography.bodySmall, color = palette.inkSecondary, maxLines = 1)
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = palette.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

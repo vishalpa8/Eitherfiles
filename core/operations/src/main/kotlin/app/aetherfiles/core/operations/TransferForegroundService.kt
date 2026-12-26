@@ -20,6 +20,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -57,7 +58,16 @@ class BackgroundWorkMonitor @Inject constructor(
             recycleBin.progress.value.isNotEmpty() ||
             toolJobs.running.value.isNotEmpty()
 
+    fun currentSummary(): BackgroundWorkSummary {
+        val titles = engine.activeOperations.value.map { it.title } +
+            recycleBin.progress.value.values.map { it.title } +
+            toolJobs.running.value.map { it.title }
+        return BackgroundWorkSummary(count = titles.size, headline = titles.firstOrNull())
+    }
+
     fun pauseTransfers() = engine.pauseAllTransfers()
+
+    fun cancelTools() = toolJobs.cancelAll()
 }
 
 /**
@@ -89,22 +99,30 @@ class TransferForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observing = false
+    private var lastStartId: Int = -1
+    private var idleStopJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
+        idleStopJob?.cancel()
+        idleStopJob = null
         // Must be called promptly after startForegroundService, even if the work already ended.
+        val initialSummary = monitor.currentSummary().let {
+            if (it.isBusy) it else BackgroundWorkSummary(1, null)
+        }
         val started = runCatching {
             ServiceCompat.startForeground(
                 this,
                 NOTIFICATION_ID,
-                buildNotification(BackgroundWorkSummary(1, null)),
+                buildNotification(initialSummary),
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0,
             )
         }
         if (started.isFailure) {
             Log.w(TAG, "Couldn't keep background work in the foreground", started.exceptionOrNull())
-            stopSelf()
+            stopSelfResult(startId)
             return START_NOT_STICKY
         }
         if (!observing) {
@@ -119,11 +137,15 @@ class TransferForegroundService : Service() {
         scope.launch {
             monitor.summary.sample(UPDATE_INTERVAL_MS).collect { summary ->
                 if (summary.isBusy) {
+                    idleStopJob?.cancel()
+                    idleStopJob = null
                     notifySafely(buildNotification(summary))
-                } else {
+                } else if (idleStopJob?.isActive != true) {
                     // A queued job usually starts right after the last one ends.
-                    delay(IDLE_GRACE_MS)
-                    if (!monitor.isBusy) stopNow()
+                    idleStopJob = scope.launch {
+                        delay(IDLE_GRACE_MS)
+                        if (!monitor.isBusy) stopNow(force = false)
+                    }
                 }
             }
         }
@@ -135,7 +157,8 @@ class TransferForegroundService : Service() {
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
         monitor.pauseTransfers()
-        stopNow()
+        monitor.cancelTools()
+        stopNow(force = true)
     }
 
     override fun onDestroy() {
@@ -143,9 +166,14 @@ class TransferForegroundService : Service() {
         super.onDestroy()
     }
 
-    private fun stopNow() {
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
+    private fun stopNow(force: Boolean) {
+        if (!force && monitor.isBusy) return
+        if (force) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        } else if (lastStartId != -1 && stopSelfResult(lastStartId)) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
     }
 
     private fun buildNotification(summary: BackgroundWorkSummary): Notification {

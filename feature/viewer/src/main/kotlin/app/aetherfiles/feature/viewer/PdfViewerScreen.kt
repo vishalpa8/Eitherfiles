@@ -64,6 +64,7 @@ import app.aetherfiles.core.designsystem.components.AetherButton
 import app.aetherfiles.core.designsystem.components.AetherCancelButton
 import app.aetherfiles.core.designsystem.components.AetherCard
 import app.aetherfiles.core.designsystem.components.AetherDialog
+import app.aetherfiles.core.designsystem.components.AetherEmptyState
 import app.aetherfiles.core.designsystem.components.AetherErrorState
 import app.aetherfiles.core.designsystem.components.AetherIconButton
 import app.aetherfiles.core.designsystem.components.AetherPasswordField
@@ -101,6 +102,7 @@ fun PdfViewerScreen(
     var showSplitDialog by remember { mutableStateOf(false) }
     var showReorderDialog by remember { mutableStateOf(false) }
     var zoom by remember { mutableFloatStateOf(1f) }
+    var panX by remember { mutableFloatStateOf(0f) }
     var renderZoom by remember { mutableFloatStateOf(1f) }
 
     LaunchedEffect(zoom) {
@@ -184,7 +186,7 @@ fun PdfViewerScreen(
                 .padding(innerPadding)
                 .background(palette.canvas),
         ) {
-            if (state.isBusy) AetherProgressBar(fraction = null, height = 3.dp)
+            if (state.isBusy || state.isLoading) AetherProgressBar(fraction = null, height = 3.dp)
             when {
                 state.isLoading -> Unit
                 state.needsPassword -> {
@@ -199,10 +201,16 @@ fun PdfViewerScreen(
                         message = state.error.orEmpty(),
                     )
                 }
+                state.pageCount <= 0 -> {
+                    AetherEmptyState(
+                        title = "No pages",
+                        subtitle = "This PDF document contains no readable pages.",
+                    )
+                }
                 else -> {
                     val density = LocalDensity.current
                     val containerWidthPx = LocalWindowInfo.current.containerSize.width
-                    val widthPx = containerWidthPx - with(density) { 24.dp.roundToPx() }
+                    val widthPx = (containerWidthPx - with(density) { 24.dp.roundToPx() }).coerceAtLeast(320)
                     LaunchedEffect(listState, state.renderVersion, widthPx) {
                         snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index }
                             .filterNotNull()
@@ -215,11 +223,12 @@ fun PdfViewerScreen(
                         state = listState,
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(Unit) {
-                                detectTransformGestures { _, _, zoomChange, _ ->
-                                    if (zoomChange != 1f) {
-                                        zoom = (zoom * zoomChange).coerceIn(1f, 3f)
-                                    }
+                            .pointerInput(widthPx) {
+                                detectTransformGestures { _, pan, zoomChange, _ ->
+                                    val nextZoom = (zoom * zoomChange).coerceIn(1f, 3f)
+                                    zoom = nextZoom
+                                    val maxPanX = (widthPx * (nextZoom - 1f)) / 2f
+                                    panX = if (nextZoom > 1f) (panX + pan.x).coerceIn(-maxPanX, maxPanX) else 0f
                                 }
                             },
                         contentPadding = PaddingValues(12.dp),
@@ -231,6 +240,7 @@ fun PdfViewerScreen(
                                 renderVersion = state.renderVersion,
                                 widthPx = widthPx,
                                 zoom = zoom,
+                                panX = panX,
                                 renderZoom = renderZoom,
                                 cached = viewModel::cachedPage,
                                 render = viewModel::renderPage,
@@ -288,6 +298,7 @@ private fun PdfPageItem(
     renderVersion: Int,
     widthPx: Int,
     zoom: Float,
+    panX: Float,
     renderZoom: Float,
     cached: (Int, Int) -> Bitmap?,
     render: suspend (Int, Int) -> Bitmap?,
@@ -317,6 +328,7 @@ private fun PdfPageItem(
             .graphicsLayer {
                 scaleX = zoom
                 scaleY = zoom
+                translationX = panX
             },
     ) {
         val bmp = bitmap

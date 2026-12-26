@@ -30,4 +30,15 @@ class PageRangeParserTest {
             // expected
         }
     }
+
+    @Test
+    fun `rejects range that expands past page cap`() {
+        val hugeSpec = List(200) { "1-100" }.joinToString(",")
+        try {
+            PageRangeParser.parse(hugeSpec, totalPages = 100)
+            fail("Expected InvalidPages")
+        } catch (_: PdfException.InvalidPages) {
+            // expected
+        }
+    }
 }

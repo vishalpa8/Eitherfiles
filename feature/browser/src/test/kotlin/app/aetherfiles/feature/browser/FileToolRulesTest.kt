@@ -81,6 +81,18 @@ class FileToolRulesTest {
     }
 
     @Test
+    fun `read-only folder hides all output-writing tools`() {
+        assertEquals(
+            emptyList<FileTool>(),
+            fileToolsFor(listOf(pdf), { it.extension in setOf("zip", "7z") }, lockState, canWriteOutput = false),
+        )
+        assertEquals(
+            emptyList<FileTool>(),
+            fileToolsFor(listOf(zip), { it.extension in setOf("zip", "7z") }, lockState, canWriteOutput = false),
+        )
+    }
+
+    @Test
     fun `suggested names come from the item, or the folder several share`() {
         assertEquals("c", suggestedOutputName(listOf(pdf), "Merged"))
         assertEquals("Folder", suggestedOutputName(listOf(folder), "Archive"))

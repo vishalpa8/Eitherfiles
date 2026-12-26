@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.BasicTextField
@@ -47,6 +48,7 @@ import app.aetherfiles.core.designsystem.components.AetherCompactSearchField
 import app.aetherfiles.core.designsystem.components.AetherDialog
 import app.aetherfiles.core.designsystem.components.AetherErrorState
 import app.aetherfiles.core.designsystem.components.AetherIconButton
+import app.aetherfiles.core.designsystem.components.AetherProgressBar
 import app.aetherfiles.core.designsystem.components.AetherTopBar
 import app.aetherfiles.core.designsystem.components.rememberSyncedTextFieldState
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
@@ -140,8 +142,21 @@ fun TextViewerScreen(
                     actions = {
                         if (!state.isLoading && state.error == null) {
                             if (state.isEditing) {
-                                AetherIconButton(Icons.Outlined.Check, "Save", viewModel::save, tint = palette.accent)
+                                AetherIconButton(
+                                    Icons.Outlined.Check,
+                                    "Save",
+                                    { if (!state.isSaving) viewModel.save() },
+                                    tint = palette.accent,
+                                )
                             } else {
+                                if (state.isDirty) {
+                                    AetherIconButton(
+                                        Icons.Outlined.Check,
+                                        "Save",
+                                        { if (!state.isSaving) viewModel.save() },
+                                        tint = palette.accent,
+                                    )
+                                }
                                 if (state.isJson && state.prettyJson != null) {
                                     AetherIconButton(
                                         Icons.Outlined.Code,
@@ -167,6 +182,7 @@ fun TextViewerScreen(
                 .padding(innerPadding)
                 .background(palette.canvas),
         ) {
+            if (state.isLoading || state.isSaving) AetherProgressBar(fraction = null)
             when {
                 state.isLoading -> Unit
                 state.error != null -> AetherErrorState(title = "Couldn't read file", message = state.error.orEmpty())
@@ -181,6 +197,7 @@ fun TextViewerScreen(
                         cursorBrush = SolidColor(palette.accent),
                         modifier = Modifier
                             .fillMaxSize()
+                            .imePadding()
                             .padding(AetherSpacing.md),
                     )
                 }

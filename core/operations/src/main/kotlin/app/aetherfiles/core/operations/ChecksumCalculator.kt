@@ -2,6 +2,7 @@ package app.aetherfiles.core.operations
 
 import app.aetherfiles.core.model.ChecksumAlgorithm
 import app.aetherfiles.core.model.StorageReference
+import app.aetherfiles.core.model.runSuspendCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -54,7 +55,7 @@ class ChecksumCalculator @Inject constructor(
         reference: StorageReference,
         algorithm: ChecksumAlgorithm,
     ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val provider = providerLookup.providerFor(reference.providerId)
             provider.openInputStream(reference).getOrThrow().use { stream ->
                 compute(stream, algorithm)

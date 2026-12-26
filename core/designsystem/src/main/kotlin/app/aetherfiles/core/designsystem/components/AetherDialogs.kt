@@ -8,22 +8,30 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ProvideTextStyle
-import androidx.compose.material3.Text
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -32,6 +40,10 @@ import androidx.compose.ui.unit.dp
 import app.aetherfiles.core.designsystem.theme.AetherLayout
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
+import app.aetherfiles.core.model.ConflictDecision
+import app.aetherfiles.core.model.ConflictPrompt
+import app.aetherfiles.core.model.ConflictResolution
+import app.aetherfiles.core.model.FileFormatters
 
 /**
  * The app's popup: the same slots as Material's AlertDialog, shown as a sheet at the bottom of the
@@ -63,6 +75,8 @@ fun AetherDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .imePadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(start = AetherSpacing.md, end = AetherSpacing.md, bottom = AetherSpacing.sm),
                 verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
             ) {
@@ -127,6 +141,79 @@ fun AetherConfirmTrashDialog(
 }
 
 /**
+ * Global transfer conflict prompt hosted at the app root so navigating away from Browse
+ * (for example to the Transfers tab) can never deadlock an active Copy or Move.
+ */
+@Composable
+fun AetherConflictResolutionDialog(
+    prompt: ConflictPrompt,
+    onResolve: (ConflictDecision) -> Unit,
+) {
+    val palette = AetherTheme.palette
+    var applyToAll by remember(prompt.promptId) { mutableStateOf(false) }
+    var customName by remember(prompt.promptId) { mutableStateOf(prompt.sourceEntry.name) }
+    val customNameError = remember(customName) {
+        if (customName.isBlank()) null else FileFormatters.validateFileName(customName).exceptionOrNull()?.message
+    }
+    val decide: (ConflictResolution) -> Unit = { onResolve(ConflictDecision(it, applyToAll = applyToAll)) }
+
+    // Require an explicit button tap so brushing the scrim never silently skips a file.
+    AetherDialog(
+        onDismissRequest = {},
+        title = { Text("Item already exists", color = palette.inkPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+                Text(
+                    text = "\"${prompt.sourceEntry.name}\" already exists in the destination folder.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.inkPrimary,
+                )
+                Text(
+                    text = "Source: ${FileFormatters.formatBytes(prompt.sourceEntry.sizeBytes)} · " +
+                        "Existing: ${FileFormatters.formatBytes(prompt.existingTarget.sizeBytes)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
+                AetherTextField(
+                    value = customName,
+                    onValueChange = { customName = it },
+                    label = "Custom name (optional)",
+                    isError = customNameError != null,
+                    supportingText = customNameError,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = applyToAll, onCheckedChange = { applyToAll = it })
+                    Text("Apply to remaining conflicts", style = MaterialTheme.typography.bodySmall, color = palette.inkPrimary)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+                    AetherButton(modifier = Modifier.weight(1f), onClick = { decide(ConflictResolution.KEEP_BOTH) }) {
+                        Text("Keep both")
+                    }
+                    AetherOutlinedButton(modifier = Modifier.weight(1f), onClick = { decide(ConflictResolution.SKIP) }) {
+                        Text("Skip", color = palette.inkPrimary)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+                    AetherOutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        enabled = customName.isNotBlank() && customName.trim() != prompt.sourceEntry.name && customNameError == null,
+                        onClick = {
+                            onResolve(ConflictDecision(resolution = ConflictResolution.RENAME, customName = customName.trim()))
+                        },
+                    ) { Text("Rename", color = palette.accent) }
+                    AetherButton(
+                        modifier = Modifier.weight(1f),
+                        colors = AetherButtonDefaults.destructiveColors(),
+                        onClick = { decide(ConflictResolution.REPLACE) },
+                    ) { Text("Replace") }
+                }
+            }
+        },
+        confirmButton = {},
+    )
+}
+
+/**
  * A slim progress card for long Recycle Bin work (moving in, restoring, deleting). A null [fraction]
  * shows an indeterminate bar while the size is still being measured.
  */
@@ -146,7 +233,13 @@ fun AetherOperationProgressCard(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        Text(text = detail, style = MaterialTheme.typography.bodySmall, color = palette.inkSecondary, maxLines = 1)
+        Text(
+            text = detail,
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.inkSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
         Spacer(modifier = Modifier.height(AetherSpacing.xs))
         AetherProgressBar(fraction = fraction)
     }

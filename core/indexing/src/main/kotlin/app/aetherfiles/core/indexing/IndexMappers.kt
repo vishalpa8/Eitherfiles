@@ -31,7 +31,19 @@ internal fun FileIndexEntity.toFileEntry(): FileEntry {
         extension = extension,
         category = runCatching { FileCategory.valueOf(category) }.getOrDefault(FileCategory.OTHER),
         isHidden = isHidden,
-        capabilities = FileCapabilities.FULL_LOCAL,
+        capabilities = FileCapabilities(
+            canRead = true,
+            canWrite = true,
+            canCreateChild = isDirectory,
+            canDelete = parentPath.isNotEmpty(),
+            canRename = parentPath.isNotEmpty(),
+            canCopyNative = false,
+            canMoveNative = parentPath.isNotEmpty(),
+            supportsAtomicMove = parentPath.isNotEmpty(),
+            supportsByteResume = !isDirectory,
+            supportsTrash = false,
+            supportsShare = !isDirectory,
+        ),
     )
 }
 

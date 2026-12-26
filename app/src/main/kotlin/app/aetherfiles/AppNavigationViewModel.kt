@@ -4,8 +4,11 @@ import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.aetherfiles.core.database.preferences.AppPreferencesRepository
+import app.aetherfiles.core.model.ConflictDecision
+import app.aetherfiles.core.model.ConflictPrompt
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.StorageLocation
+import app.aetherfiles.core.model.runSuspendCatching
 import app.aetherfiles.core.nearby.NearbyController
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.operations.RecycleBinManager
@@ -32,11 +35,13 @@ class AppNavigationViewModel @Inject constructor(
     private val permissionCoordinator: PermissionCoordinator,
     private val preferencesRepository: AppPreferencesRepository,
     private val nearby: NearbyController,
+    private val operationEngine: FileOperationEngine,
     recycleBinManager: RecycleBinManager,
-    operationEngine: FileOperationEngine,
 ) : ViewModel() {
 
     private val _storageLocations = MutableStateFlow<List<StorageLocation>>(emptyList())
+
+    val pendingConflict: StateFlow<ConflictPrompt?> = operationEngine.pendingConflict
 
     val drawerState: StateFlow<DrawerUiState> = combine(
         _storageLocations,
@@ -73,7 +78,7 @@ class AppNavigationViewModel @Inject constructor(
 
     fun refreshLocations() {
         viewModelScope.launch {
-            _storageLocations.value = runCatching { storageRegistry.listAllLocations() }.getOrDefault(emptyList())
+            _storageLocations.value = runSuspendCatching { storageRegistry.listAllLocations() }.getOrDefault(emptyList())
         }
     }
 
@@ -94,7 +99,14 @@ class AppNavigationViewModel @Inject constructor(
         viewModelScope.launch { storageRegistry.recordRecentAccess(entry) }
     }
 
-    fun sendNearby(entries: List<FileEntry>) {
+    fun resolveConflict(decision: ConflictDecision) {
+        operationEngine.resolveConflict(decision)
+    }
+
+    /** Returns true when at least one selected item is on local storage and ready to send. */
+    fun sendNearby(entries: List<FileEntry>): Boolean {
+        val hasLocal = nearby.hasLocalEntries(entries)
         nearby.send(entries)
+        return hasLocal
     }
 }

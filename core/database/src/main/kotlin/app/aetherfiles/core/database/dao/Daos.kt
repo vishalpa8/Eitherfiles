@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Upsert
 import app.aetherfiles.core.database.entity.FavoriteEntity
 import app.aetherfiles.core.database.entity.OperationItemEntity
 import app.aetherfiles.core.database.entity.OperationRecordEntity
@@ -26,7 +27,11 @@ interface OperationRecordDao {
     @Query("SELECT * FROM operation_records WHERE id = :id")
     suspend fun getById(id: String): OperationRecordEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    /**
+     * Uses SQLite ON CONFLICT DO UPDATE instead of INSERT OR REPLACE, which would DELETE and
+     * re-insert the parent row and cascade-delete every child row in `operation_items`.
+     */
+    @Upsert
     suspend fun upsertRecord(record: OperationRecordEntity)
 
     @Query(

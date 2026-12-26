@@ -78,13 +78,13 @@ private data class ProgressSummary(val title: String, val detail: String, val fr
 private fun summarize(jobs: List<RecycleProgress>): ProgressSummary {
     if (jobs.isEmpty()) return ProgressSummary("", "", null)
     val title = if (jobs.size == 1) jobs.first().title else "${jobs.size} Recycle Bin tasks running"
-    val totalBytes = jobs.sumOf { it.totalBytes }
-    val doneBytes = jobs.sumOf { it.completedBytes.coerceAtMost(it.totalBytes) }
-    val totalItems = jobs.sumOf { it.totalItems }
-    val doneItems = jobs.sumOf { it.completedItems.coerceAtMost(it.totalItems) }
-    val measuring = jobs.any { it.fraction == null }
+    val determinateJobs = jobs.filter { it.fraction != null }
+    if (determinateJobs.isEmpty()) return ProgressSummary(title, "Preparing…", null)
+    val totalBytes = determinateJobs.sumOf { it.totalBytes }
+    val doneBytes = determinateJobs.sumOf { it.completedBytes.coerceAtMost(it.totalBytes) }
+    val totalItems = determinateJobs.sumOf { it.totalItems }
+    val doneItems = determinateJobs.sumOf { it.completedItems.coerceAtMost(it.totalItems) }
     return when {
-        measuring -> ProgressSummary(title, "Preparing…", null)
         totalBytes > 0L -> {
             val fraction = (doneBytes.toDouble() / totalBytes).toFloat().coerceIn(0f, 1f)
             ProgressSummary(
@@ -93,10 +93,11 @@ private fun summarize(jobs: List<RecycleProgress>): ProgressSummary {
                 fraction = fraction,
             )
         }
-        else -> {
-            val fraction = (doneItems.toFloat() / totalItems.coerceAtLeast(1)).coerceIn(0f, 1f)
+        totalItems > 0 -> {
+            val fraction = (doneItems.toFloat() / totalItems).coerceIn(0f, 1f)
             ProgressSummary(title, "$doneItems of $totalItems files · ${(fraction * 100).toInt()}%", fraction)
         }
+        else -> ProgressSummary(title, "Working…", null)
     }
 }
 

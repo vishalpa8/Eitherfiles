@@ -24,6 +24,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
@@ -39,6 +41,8 @@ class StorageRegistry @Inject constructor(
     private val recentAccessDao: RecentAccessDao,
     private val preferencesRepository: AppPreferencesRepository,
 ) {
+    private val pruneMutex = Mutex()
+
     private val providers: Map<String, StorageProvider> = mapOf(
         localProvider.providerId to localProvider,
         safProvider.providerId to safProvider,
@@ -52,60 +56,64 @@ class StorageRegistry @Inject constructor(
 
     suspend fun listAllLocations(): List<StorageLocation> {
         val local = localProvider.listLocations()
-        // SAF trees are read here too: an empty list would mean "none mounted" and drop every SAF favorite.
         pruneDisconnectedDeviceData(local, activeSafLocations = null)
         return local
     }
 
     /**
      * Automatically removes favorites, recent access history, and saved folder filters pointing to
-     * removable/external storage or SAF trees that have been disconnected or unmounted.
+     * revoked SAF trees, while keeping user favorites intact when removable SD/USB media is merely
+     * temporarily unmounted.
      */
     suspend fun pruneDisconnectedDeviceData(
         activeLocalLocations: List<StorageLocation>? = null,
         activeSafLocations: List<StorageLocation>? = null,
     ) = withContext(Dispatchers.IO) {
-        val localRoots = (activeLocalLocations ?: localProvider.listLocations())
-            .map { runCatching { File(it.rootReference.id).canonicalPath }.getOrDefault(it.rootReference.id) }
-        val activeSafTreeUris = (activeSafLocations ?: safProvider.listLocations())
-            .map { it.rootReference.id.substringBefore("||") }
-            .toSet()
+        pruneMutex.withLock {
+            val localRoots = (activeLocalLocations ?: localProvider.listLocations())
+                .map { runCatching { File(it.rootReference.id).canonicalPath }.getOrDefault(it.rootReference.id) }
+            // Only prune SAF entries when the persisted URI grant itself was revoked — never on
+            // transient unmount of an SD card or USB drive.
+            val persistedSafTrees = runCatching {
+                context.contentResolver.persistedUriPermissions.map { it.uri.toString() }.toSet()
+            }.getOrNull() ?: (activeSafLocations ?: safProvider.listLocations())
+                .map { it.rootReference.id.substringBefore("||") }
+                .toSet()
 
-        // Only the volume decides. Whether the item itself exists can't: without the storage permission
-        // (just reinstalled, or revoked) every file reads as missing, and all favorites would go.
-        fun isLocationMounted(providerId: String, referenceId: String): Boolean = when (providerId) {
-            LocalStorageProvider.PROVIDER_ID -> {
-                val canonical = runCatching { File(referenceId).canonicalPath }.getOrDefault(referenceId)
-                // No roots at all means discovery failed, not that every volume was removed.
-                localRoots.isEmpty() || localRoots.any { root ->
-                    canonical == root || canonical.startsWith("$root${File.separator}")
+            fun isSafGrantActive(referenceId: String): Boolean =
+                referenceId.substringBefore("||") in persistedSafTrees
+
+            fun isLocationMounted(providerId: String, referenceId: String): Boolean = when (providerId) {
+                LocalStorageProvider.PROVIDER_ID -> {
+                    val canonical = runCatching { File(referenceId).canonicalPath }.getOrDefault(referenceId)
+                    localRoots.isEmpty() || localRoots.any { root ->
+                        canonical == root || canonical.startsWith("$root${File.separator}")
+                    }
+                }
+                SafStorageProvider.PROVIDER_ID -> isSafGrantActive(referenceId)
+                else -> true
+            }
+
+            // Favorites on removable local volumes survive temporary unmount; revoked SAF grants are pruned.
+            favoriteDao.getAll().forEach { fav ->
+                if (fav.providerId == SafStorageProvider.PROVIDER_ID && !isSafGrantActive(fav.referenceId)) {
+                    favoriteDao.deleteByKey(fav.stableKey)
                 }
             }
-            SafStorageProvider.PROVIDER_ID -> {
-                val tree = referenceId.substringBefore("||")
-                tree in activeSafTreeUris
+            recentAccessDao.getAll().forEach { recent ->
+                if (!isLocationMounted(recent.providerId, recent.referenceId)) {
+                    recentAccessDao.deleteByKey(recent.stableKey)
+                }
             }
-            else -> true
-        }
-
-        favoriteDao.getAll().forEach { fav ->
-            if (!isLocationMounted(fav.providerId, fav.referenceId)) {
-                favoriteDao.deleteByKey(fav.stableKey)
-            }
-        }
-        recentAccessDao.getAll().forEach { recent ->
-            if (!isLocationMounted(recent.providerId, recent.referenceId)) {
-                recentAccessDao.deleteByKey(recent.stableKey)
-            }
-        }
-        // Keys are StorageReference.stableKey values: "providerId::id".
-        preferencesRepository.pruneFolderFiltersNotMatching { folderKey ->
-            val sepIdx = folderKey.indexOf("::")
-            if (sepIdx <= 0) true
-            else {
-                val providerId = folderKey.substring(0, sepIdx)
-                val refId = folderKey.substring(sepIdx + 2)
-                isLocationMounted(providerId, refId)
+            // Keys are StorageReference.stableKey values: "providerId::id".
+            preferencesRepository.pruneFolderFiltersNotMatching { folderKey ->
+                val sepIdx = folderKey.indexOf("::")
+                if (sepIdx <= 0) true
+                else {
+                    val providerId = folderKey.substring(0, sepIdx)
+                    val refId = folderKey.substring(sepIdx + 2)
+                    if (providerId == SafStorageProvider.PROVIDER_ID) isSafGrantActive(refId) else true
+                }
             }
         }
     }
@@ -200,9 +208,15 @@ class StorageRegistry @Inject constructor(
         when (reference.providerId) {
             LocalStorageProvider.PROVIDER_ID -> {
                 val file = File(reference.id)
-                runCatching { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file) }
+                val canonical = file.canonicalFile
+                if (!canonical.isFile) return@runCatching null
+                val ownAppData = "/Android/data/${context.packageName}"
+                if (canonical.path.contains("$ownAppData/") || canonical.path.endsWith(ownAppData)) {
+                    return@runCatching null
+                }
+                runCatching { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", canonical) }
                     .getOrNull()
-                    ?: VolumeFileProvider.uriFor(context, file)
+                    ?: VolumeFileProvider.uriFor(context, canonical)
             }
             SafStorageProvider.PROVIDER_ID -> safProvider.getDocumentContentUri(reference)
             MediaStoreStorageProvider.PROVIDER_ID -> reference.id.toUri()

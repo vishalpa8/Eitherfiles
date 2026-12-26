@@ -5,8 +5,14 @@ import app.aetherfiles.core.model.FileCategory
 import app.aetherfiles.core.model.FileEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
+
+data class IndexedSearchResult(
+    val entries: List<FileEntry>,
+    val isTruncated: Boolean,
+)
 
 /** Instant name search over the file index. Returns null when the index can't answer yet. */
 @Singleton
@@ -20,17 +26,30 @@ class IndexedSearch @Inject constructor(
         includeHidden: Boolean,
         scopePath: String? = null,
         limit: Int = DEFAULT_LIMIT,
-    ): List<FileEntry>? = withContext(Dispatchers.IO) {
+    ): List<FileEntry>? = searchWithStatus(query, category, includeHidden, scopePath, limit)?.entries
+
+    suspend fun searchWithStatus(
+        query: String,
+        category: FileCategory?,
+        includeHidden: Boolean,
+        scopePath: String? = null,
+        limit: Int = DEFAULT_LIMIT,
+    ): IndexedSearchResult? = withContext(Dispatchers.IO) {
         if (!indexer.state.value.isReady) return@withContext null
-        if (query.isBlank() && category == null) return@withContext emptyList()
-        val pattern = escapeLike(query.trim().lowercase())
+        if (query.isBlank() && category == null) return@withContext IndexedSearchResult(emptyList(), isTruncated = false)
+        val pattern = escapeLike(query.trim().lowercase(Locale.ROOT))
         val scope = scopePath?.trimEnd('/')
+        // When searching inside an explicitly opened hidden folder, don't filter out all its descendants.
+        val effectiveIncludeHidden = includeHidden || (scope != null && isInsideHiddenPath(scope))
+        val fetchLimit = limit + 1
         val rows = if (scope == null) {
-            dao.search(pattern, category?.name, includeHidden, limit)
+            dao.search(pattern, category?.name, effectiveIncludeHidden, fetchLimit)
         } else {
-            dao.searchSubtree(pattern, category?.name, includeHidden, scope, limit)
+            dao.searchSubtree(pattern, category?.name, effectiveIncludeHidden, scope, fetchLimit)
         }
-        indexer.withoutVanished(rows).map { it.toFileEntry() }
+        val hitLimit = rows.size > limit
+        val surviving = indexer.withoutVanished(rows).take(limit).map { it.toFileEntry() }
+        IndexedSearchResult(entries = surviving, isTruncated = hitLimit)
     }
 
     /**
@@ -62,6 +81,9 @@ class IndexedSearch @Inject constructor(
     ): List<FileEntry> = withContext(Dispatchers.IO) {
         indexer.withoutVanished(dao.filesInCategory(rootPath, category.name, includeHidden, limit)).map { it.toFileEntry() }
     }
+
+    private fun isInsideHiddenPath(path: String): Boolean =
+        path.split('/').any { it.startsWith('.') && it != "." && it != ".." }
 
     companion object {
         const val DEFAULT_LIMIT = 500

@@ -34,17 +34,17 @@ interface NearbyEngine {
     fun receive(destDir: String, journalDir: String): Long
     fun receiveTickets(wifi: WifiGroup?): ReceiveTickets
     fun answer(request: Long, accept: Boolean): Boolean
-    fun disconnectReceiving()
-    fun stopReceiving()
+    fun disconnectReceiving(session: Long? = null)
+    fun stopReceiving(session: Long? = null)
 
     /** Connects to the receiver in [ticket]; returns the session its events carry. */
     fun connect(ticket: String, directAddress: String?): Long
-    fun queue(paths: List<String>): QueueResult
-    fun disconnect()
-    fun cancelBatch(batch: Int, sending: Boolean): Boolean
+    fun queue(paths: List<String>, session: Long? = null): QueueResult
+    fun disconnect(session: Long? = null)
+    fun cancelBatch(batch: Int, sending: Boolean, session: Long? = null): Boolean
 
     /** Leaves one file of a batch out; false when the other device's version can't. */
-    fun skipFile(batch: Int, file: Int, sending: Boolean): Boolean
+    fun skipFile(batch: Int, file: Int, sending: Boolean, session: Long? = null): Boolean
 }
 
 /** Talks to the Rust engine through [NearbyNative], one JSON command at a time. */
@@ -55,8 +55,9 @@ internal class NativeNearbyEngine @Inject constructor() : NearbyEngine {
 
     private val pump by lazy {
         Thread({
-            while (true) {
-                val event = NearbyNative.nextEvent()?.let(::parseEvent) ?: continue
+            while (!Thread.currentThread().isInterrupted) {
+                val raw = NearbyNative.nextEvent() ?: break
+                val event = parseEvent(raw) ?: continue
                 // Waits for a slow collector instead of dropping: a lost "completed" would leave a batch hanging.
                 runBlocking { _events.emit(event) }
             }
@@ -90,20 +91,23 @@ internal class NativeNearbyEngine @Inject constructor() : NearbyEngine {
     override fun answer(request: Long, accept: Boolean): Boolean =
         call("answer", JSONObject().put("request", request).put("accept", accept)).optBoolean("delivered")
 
-    override fun disconnectReceiving() {
-        call("disconnectReceiving")
+    override fun disconnectReceiving(session: Long?) {
+        call("disconnectReceiving", JSONObject().apply { if (session != null) put("session", session) })
     }
 
-    override fun stopReceiving() {
-        call("stopReceiving")
+    override fun stopReceiving(session: Long?) {
+        call("stopReceiving", JSONObject().apply { if (session != null) put("session", session) })
     }
 
     override fun connect(ticket: String, directAddress: String?): Long =
         call("connect", JSONObject().put("ticket", ticket).put("directAddress", directAddress ?: JSONObject.NULL))
             .getLong("session")
 
-    override fun queue(paths: List<String>): QueueResult {
-        val result = call("queue", JSONObject().put("paths", JSONArray(paths)))
+    override fun queue(paths: List<String>, session: Long?): QueueResult {
+        val args = JSONObject().put("paths", JSONArray(paths)).apply {
+            if (session != null) put("session", session)
+        }
+        val result = call("queue", args)
         val batches = result.getJSONArray("batches")
         return QueueResult(
             batches = List(batches.length()) { i ->
@@ -114,18 +118,30 @@ internal class NativeNearbyEngine @Inject constructor() : NearbyEngine {
         )
     }
 
-    override fun disconnect() {
-        call("disconnect")
+    override fun disconnect(session: Long?) {
+        call("disconnect", JSONObject().apply { if (session != null) put("session", session) })
     }
 
-    override fun cancelBatch(batch: Int, sending: Boolean): Boolean =
-        call("cancelBatch", JSONObject().put("batch", batch).put("sending", sending)).optBoolean("done")
+    override fun cancelBatch(batch: Int, sending: Boolean, session: Long?): Boolean =
+        call(
+            "cancelBatch",
+            JSONObject().put("batch", batch).put("sending", sending).apply {
+                if (session != null) put("session", session)
+            },
+        ).optBoolean("done")
 
-    override fun skipFile(batch: Int, file: Int, sending: Boolean): Boolean =
-        call("skipFile", JSONObject().put("batch", batch).put("file", file).put("sending", sending)).optBoolean("done")
+    override fun skipFile(batch: Int, file: Int, sending: Boolean, session: Long?): Boolean =
+        call(
+            "skipFile",
+            JSONObject().put("batch", batch).put("file", file).put("sending", sending).apply {
+                if (session != null) put("session", session)
+            },
+        ).optBoolean("done")
 
     private fun call(method: String, args: JSONObject = JSONObject()): JSONObject {
-        val result = JSONObject(NearbyNative.call(method, args.toString()))
+        val raw = NearbyNative.call(method, args.toString())
+            ?: throw NearbyException("The transfer engine returned no response for $method.")
+        val result = JSONObject(raw)
         if (result.has("error")) throw NearbyException(result.getString("error"))
         return result
     }
@@ -180,7 +196,7 @@ internal object NearbyNative {
 
     /** Runs one command; always returns a JSON object, `{"error": ...}` when it failed. */
     @JvmStatic
-    external fun call(method: String, args: String): String
+    external fun call(method: String, args: String): String?
 
     /** Blocks until the engine has an event and returns it as JSON. */
     @JvmStatic

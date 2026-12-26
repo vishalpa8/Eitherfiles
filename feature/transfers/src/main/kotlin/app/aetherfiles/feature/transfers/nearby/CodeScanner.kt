@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import app.aetherfiles.core.model.runSuspendCatching
 import com.google.android.gms.common.moduleinstall.ModuleInstall
 import com.google.android.gms.common.moduleinstall.ModuleInstallClient
 import com.google.android.gms.common.moduleinstall.ModuleInstallRequest
@@ -20,6 +21,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.tasks.await
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal sealed interface ScanResult {
     data class Code(val value: String) : ScanResult
@@ -27,17 +29,20 @@ internal sealed interface ScanResult {
     data class Failed(val message: String) : ScanResult
 }
 
+private val isScanning = AtomicBoolean(false)
+
 /**
  * Google's code scanner: no camera permission and no camera code in the app. Play services
  * downloads it the first time, so the scan waits for that.
  */
 internal suspend fun scanCode(activity: ComponentActivity): ScanResult {
-    val scanner = GmsBarcodeScanning.getClient(
-        activity,
-        GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build(),
-    )
-    val modules = ModuleInstall.getClient(activity)
+    if (!isScanning.compareAndSet(false, true)) return ScanResult.Closed
     return try {
+        val scanner = GmsBarcodeScanning.getClient(
+            activity,
+            GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build(),
+        )
+        val modules = ModuleInstall.getClient(activity)
         prepareScanner(modules, scanner)
         scan(activity, modules, scanner, retry = true)?.let(ScanResult::Code) ?: ScanResult.Closed
     } catch (e: CancellationException) {
@@ -47,6 +52,8 @@ internal suspend fun scanCode(activity: ComponentActivity): ScanResult {
     } catch (e: Exception) {
         Log.w(TAG, "The code scanner didn't start", e)
         ScanResult.Failed("The code scanner didn't start. Try again, or tap the phones instead.")
+    } finally {
+        isScanning.set(false)
     }
 }
 
@@ -65,6 +72,7 @@ private suspend fun scan(
     return try {
         scanUntilClosed(activity, scanner)
     } catch (e: MlKitException) {
+        if (e.errorCode == MlKitException.CODE_SCANNER_CANCELLED) return null
         if (SystemClock.elapsedRealtime() - started >= SCANNER_SHOWN_MS) return null
         if (!retry) throw e
         prepareScanner(modules, scanner)
@@ -118,7 +126,7 @@ private suspend fun scanUntilClosed(activity: ComponentActivity, scanner: GmsBar
  * and it repairs a scanner Play services wrongly reports as ready.
  */
 private suspend fun prepareScanner(modules: ModuleInstallClient, scanner: GmsBarcodeScanner) {
-    val response = runCatching {
+    val response = runSuspendCatching {
         modules.installModules(ModuleInstallRequest.newBuilder().addApi(scanner).build()).await()
     }.getOrNull() ?: return
     if (response.areModulesAlreadyInstalled()) return
@@ -137,4 +145,4 @@ private const val TAG = "CodeScanner"
 private const val SCANNER_SHOWN_MS = 1_500L
 
 /** How long the scanner may take to answer once the app is back in front. */
-private const val SCANNER_ANSWER_GRACE_MS = 300L
+private const val SCANNER_ANSWER_GRACE_MS = 1_500L

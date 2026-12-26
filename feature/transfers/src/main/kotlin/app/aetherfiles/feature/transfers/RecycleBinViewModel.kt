@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.TrashItem
+import app.aetherfiles.core.model.runSuspendCatching
 import app.aetherfiles.core.operations.RecycleBinManager
 import app.aetherfiles.core.operations.RestoreConflictException
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -32,6 +33,8 @@ data class RecycleBinUiState(
     val totalCount: Int = 0,
     val totalBytes: Long = 0L,
     val isLoaded: Boolean = false,
+    val busyIds: Set<String> = emptySet(),
+    val isEmptying: Boolean = false,
     val message: String? = null,
     val restoreConflict: RestoreConflict? = null,
 ) {
@@ -46,22 +49,29 @@ class RecycleBinViewModel @Inject constructor(
 
     private val pageLimit = MutableStateFlow(PAGE_SIZE)
     private val _message = MutableStateFlow<String?>(null)
-    private val _conflict = MutableStateFlow<RestoreConflict?>(null)
+    private val _conflicts = MutableStateFlow<List<RestoreConflict>>(emptyList())
+    private val _busyIds = MutableStateFlow<Set<String>>(emptySet())
+    private val _isEmptying = MutableStateFlow(false)
+
+    private val uiFlags = combine(_message, _conflicts, _busyIds, _isEmptying) { msg, conflicts, busy, emptying ->
+        UiFlags(msg, conflicts.firstOrNull(), busy, emptying)
+    }
 
     val uiState: StateFlow<RecycleBinUiState> = combine(
         pageLimit.flatMapLatest { recycleBinManager.observeTrashPage(it) },
         recycleBinManager.observeTrashCount(),
         recycleBinManager.observeTrashTotalBytes(),
-        _message,
-        _conflict,
-    ) { items, count, bytes, msg, conflict ->
+        uiFlags,
+    ) { items, count, bytes, flags ->
         RecycleBinUiState(
             items = items,
             totalCount = count,
             totalBytes = bytes,
             isLoaded = true,
-            message = msg,
-            restoreConflict = conflict,
+            busyIds = flags.busyIds,
+            isEmptying = flags.isEmptying,
+            message = flags.message,
+            restoreConflict = flags.conflict,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -79,53 +89,90 @@ class RecycleBinViewModel @Inject constructor(
 
     /** Replaces the clashing item: it goes to the Recycle Bin and the restored one takes its place. */
     fun replaceOnRestore() {
-        val conflict = _conflict.value ?: return
-        _conflict.value = null
+        val conflict = _conflicts.value.firstOrNull() ?: return
+        _conflicts.update { it.drop(1) }
         runRestore(conflict.item, replaceExisting = true)
     }
 
     fun dismissRestoreConflict() {
-        _conflict.value = null
+        _conflicts.update { it.drop(1) }
     }
 
     private fun runRestore(item: TrashItem, replaceExisting: Boolean) {
+        if (item.id in _busyIds.value || _isEmptying.value) return
+        _busyIds.update { it + item.id }
         viewModelScope.launch {
-            val result = withContext(NonCancellable) {
-                recycleBinManager.restore(item, replaceExisting = replaceExisting)
+            try {
+                val result = withContext(NonCancellable) {
+                    recycleBinManager.restore(item, replaceExisting = replaceExisting)
+                }
+                result.fold(
+                    onSuccess = { _message.value = "Restored \"${item.originalName}\"." },
+                    onFailure = { err ->
+                        if (err is RestoreConflictException) {
+                            _conflicts.update { queue ->
+                                if (queue.any { it.item.id == item.id }) queue
+                                else queue + RestoreConflict(item, err.existingName, err.destinationLabel)
+                            }
+                        } else {
+                            _message.value = err.message ?: "Restore failed."
+                        }
+                    },
+                )
+            } finally {
+                _busyIds.update { it - item.id }
             }
-            result.fold(
-                onSuccess = { _message.value = "Restored \"${item.originalName}\"." },
-                onFailure = { err ->
-                    if (err is RestoreConflictException) {
-                        _conflict.value = RestoreConflict(item, err.existingName, err.destinationLabel)
-                    } else {
-                        _message.value = err.message ?: "Restore failed."
-                    }
-                },
-            )
         }
     }
 
     fun permanentlyDelete(item: TrashItem) {
+        if (item.id in _busyIds.value || _isEmptying.value) return
+        _busyIds.update { it + item.id }
         viewModelScope.launch {
-            withContext(NonCancellable) { recycleBinManager.permanentlyDelete(item) }.fold(
-                onSuccess = { _message.value = "Deleted \"${item.originalName}\" permanently." },
-                onFailure = { err -> _message.value = err.message ?: "Delete failed." },
-            )
+            try {
+                withContext(NonCancellable) { recycleBinManager.permanentlyDelete(item) }.fold(
+                    onSuccess = { _message.value = "Deleted \"${item.originalName}\" permanently." },
+                    onFailure = { err -> _message.value = err.message ?: "Delete failed." },
+                )
+            } finally {
+                _busyIds.update { it - item.id }
+            }
         }
     }
 
     fun emptyTrash() {
+        if (_isEmptying.value) return
+        _isEmptying.value = true
         viewModelScope.launch {
-            val count = withContext(NonCancellable) { recycleBinManager.emptyTrash() }
-            pageLimit.value = PAGE_SIZE
-            _message.value = "Recycle Bin emptied (${FileFormatters.count(count, "item")})."
+            try {
+                val result = withContext(NonCancellable) {
+                    runSuspendCatching { recycleBinManager.emptyTrash() }
+                }
+                pageLimit.value = PAGE_SIZE
+                result.fold(
+                    onSuccess = { count ->
+                        _message.value = "Recycle Bin emptied (${FileFormatters.count(count, "item")})."
+                    },
+                    onFailure = { err ->
+                        _message.value = err.message ?: "Couldn't empty Recycle Bin."
+                    },
+                )
+            } finally {
+                _isEmptying.value = false
+            }
         }
     }
 
     fun dismissMessage() {
         _message.value = null
     }
+
+    private data class UiFlags(
+        val message: String?,
+        val conflict: RestoreConflict?,
+        val busyIds: Set<String>,
+        val isEmptying: Boolean,
+    )
 
     private companion object {
         const val PAGE_SIZE = 40

@@ -25,8 +25,9 @@ internal fun fileToolsFor(
     entries: List<FileEntry>,
     isArchive: (FileEntry) -> Boolean,
     pdfLocked: Map<String, Boolean>,
+    canWriteOutput: Boolean = true,
 ): List<FileTool> {
-    if (entries.isEmpty() || entries.any { !it.reference.hasFilePath }) return emptyList()
+    if (!canWriteOutput || entries.isEmpty() || entries.any { !it.reference.hasFilePath }) return emptyList()
     val archives = entries.count(isArchive)
     if (archives == entries.size) return listOf(FileTool.EXTRACT)
     if (archives > 0) return emptyList()

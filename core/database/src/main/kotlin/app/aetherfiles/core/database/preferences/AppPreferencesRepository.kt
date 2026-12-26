@@ -4,6 +4,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import app.aetherfiles.core.model.AppPreferences
 import app.aetherfiles.core.model.SavedFolderFilter
@@ -11,7 +12,9 @@ import app.aetherfiles.core.model.SortDirection
 import app.aetherfiles.core.model.SortField
 import app.aetherfiles.core.model.ViewMode
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -30,13 +33,17 @@ class AppPreferencesRepository @Inject constructor(
         val STORAGE_ACCESS_PROMPTED = booleanPreferencesKey("storage_access_prompted")
     }
 
-    val storageAccessPrompted: Flow<Boolean> = dataStore.data.map { it[Keys.STORAGE_ACCESS_PROMPTED] ?: false }
+    private val safeData: Flow<Preferences> = dataStore.data.catch { error ->
+        if (error is IOException) emit(emptyPreferences()) else throw error
+    }
+
+    val storageAccessPrompted: Flow<Boolean> = safeData.map { it[Keys.STORAGE_ACCESS_PROMPTED] ?: false }
 
     suspend fun markStorageAccessPrompted() {
         dataStore.edit { it[Keys.STORAGE_ACCESS_PROMPTED] = true }
     }
 
-    val preferences: Flow<AppPreferences> = dataStore.data.map { prefs ->
+    val preferences: Flow<AppPreferences> = safeData.map { prefs ->
         AppPreferences(
             defaultViewMode = prefs[Keys.VIEW_MODE]
                 ?.let { runCatching { ViewMode.valueOf(it) }.getOrNull() }
@@ -52,13 +59,14 @@ class AppPreferencesRepository @Inject constructor(
         )
     }
 
-    val savedFolderFilters: Flow<Map<String, SavedFolderFilter>> = dataStore.data.map { prefs ->
+    val savedFolderFilters: Flow<Map<String, SavedFolderFilter>> = safeData.map { prefs ->
         decodeFolderFilters(prefs[Keys.SAVED_FOLDER_FILTERS].orEmpty())
     }
 
-    val recentSearches: Flow<List<String>> = dataStore.data.map { prefs ->
+    val recentSearches: Flow<List<String>> = safeData.map { prefs ->
         prefs[Keys.RECENT_SEARCHES]
             ?.split(SEARCH_DELIMITER)
+            ?.map(::unescapeToken)
             ?.filter { it.isNotBlank() }
             .orEmpty()
     }
@@ -78,6 +86,14 @@ class AppPreferencesRepository @Inject constructor(
         }
     }
 
+    suspend fun setDefaultSortField(field: SortField) {
+        dataStore.edit { it[Keys.SORT_FIELD] = field.name }
+    }
+
+    suspend fun setDefaultSortDirection(direction: SortDirection) {
+        dataStore.edit { it[Keys.SORT_DIRECTION] = direction.name }
+    }
+
     suspend fun setFoldersFirst(foldersFirst: Boolean) {
         dataStore.edit { it[Keys.FOLDERS_FIRST] = foldersFirst }
     }
@@ -88,10 +104,11 @@ class AppPreferencesRepository @Inject constructor(
         dataStore.edit { prefs ->
             val current = prefs[Keys.RECENT_SEARCHES]
                 ?.split(SEARCH_DELIMITER)
+                ?.map(::unescapeToken)
                 ?.filter { it.isNotBlank() && !it.equals(trimmed, ignoreCase = true) }
                 .orEmpty()
             val updated = (listOf(trimmed) + current).take(MAX_RECENT_SEARCHES)
-            prefs[Keys.RECENT_SEARCHES] = updated.joinToString(SEARCH_DELIMITER)
+            prefs[Keys.RECENT_SEARCHES] = updated.joinToString(SEARCH_DELIMITER, transform = ::escapeToken)
         }
     }
 
@@ -140,7 +157,7 @@ class AppPreferencesRepository @Inject constructor(
                 "",
                 "",
                 if (f.includeSubfolders) "1" else "0",
-            ).joinToString(FIELD_DELIMITER) { it.replace(FIELD_DELIMITER, "").replace(RECORD_DELIMITER, "") }
+            ).joinToString(FIELD_DELIMITER, transform = ::escapeToken)
         }
 
     private fun decodeFolderFilters(raw: String): Map<String, SavedFolderFilter> {
@@ -149,15 +166,50 @@ class AppPreferencesRepository @Inject constructor(
         raw.split(RECORD_DELIMITER).forEach { line ->
             val parts = line.split(FIELD_DELIMITER)
             if (parts.size < 6 || parts[0].isBlank()) return@forEach
-            val key = parts[0]
+            val key = unescapeToken(parts[0])
+            if (key.isBlank()) return@forEach
             val filter = SavedFolderFilter(
                 folderKey = key,
-                query = parts[1],
+                query = unescapeToken(parts[1]),
                 includeSubfolders = parts[5] != "0",
             )
             if (filter.isActive) result[key] = filter
         }
         return result
+    }
+
+    private fun escapeToken(value: String): String = buildString(value.length) {
+        for (ch in value) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '\u001D' -> append("\\d")
+                '\u001E' -> append("\\e")
+                '\u001F' -> append("\\f")
+                else -> append(ch)
+            }
+        }
+    }
+
+    private fun unescapeToken(value: String): String {
+        if ('\\' !in value) return value
+        return buildString(value.length) {
+            var i = 0
+            while (i < value.length) {
+                val ch = value[i]
+                if (ch == '\\' && i + 1 < value.length) {
+                    when (value[i + 1]) {
+                        '\\' -> { append('\\'); i += 2 }
+                        'd' -> { append('\u001D'); i += 2 }
+                        'e' -> { append('\u001E'); i += 2 }
+                        'f' -> { append('\u001F'); i += 2 }
+                        else -> { append(ch); i++ }
+                    }
+                } else {
+                    append(ch)
+                    i++
+                }
+            }
+        }
     }
 
     private companion object {

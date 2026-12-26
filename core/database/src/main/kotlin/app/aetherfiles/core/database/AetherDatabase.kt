@@ -3,6 +3,7 @@ package app.aetherfiles.core.database
 import androidx.room.Database
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
+import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
 import app.aetherfiles.core.database.dao.FavoriteDao
 import app.aetherfiles.core.database.dao.FileIndexDao
@@ -38,6 +39,8 @@ abstract class AetherDatabase : RoomDatabase() {
     abstract fun recentAccessDao(): RecentAccessDao
     abstract fun safGrantDao(): SafGrantDao
     abstract fun fileIndexDao(): FileIndexDao
+
+    suspend fun <T> runInTransaction(block: suspend () -> T): T = withTransaction(block)
 
     companion object {
         /**

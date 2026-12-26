@@ -1,6 +1,7 @@
 package app.aetherfiles.feature.transfers.nearby
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
@@ -176,8 +177,11 @@ internal fun rememberNearbyUi(
 
     LaunchedEffect(state.notice) {
         val notice = state.notice ?: return@LaunchedEffect
-        snackbar.showSnackbar(notice)
-        viewModel.clearNotice()
+        try {
+            snackbar.showSnackbar(notice)
+        } finally {
+            viewModel.clearNotice()
+        }
     }
 
     // Tapping works while Send waits for a receiver; reader mode stops whenever the app is paused.
@@ -236,8 +240,8 @@ internal fun rememberNearbyUi(
         )
     }
 
-    LaunchedEffect(state.phase.isOpen) {
-        if (!state.phase.isOpen) confirm = null
+    LaunchedEffect(state.phase.isOpen, state.unfinished.isEmpty()) {
+        if (!state.phase.isOpen || state.unfinished.isEmpty()) confirm = null
     }
     confirm?.let { question ->
         val palette = AetherTheme.palette
@@ -295,7 +299,25 @@ internal fun rememberNearbyUi(
                     onClick = {
                         switchPrompt = null
                         afterSettings = action
-                        settingsLauncher.launch(switch.settingsIntent())
+                        val primary = switch.settingsIntent()
+                        val launched = try {
+                            settingsLauncher.launch(primary)
+                            true
+                        } catch (_: ActivityNotFoundException) {
+                            val fallback = switch.fallbackSettingsIntent()
+                            try {
+                                settingsLauncher.launch(fallback)
+                                true
+                            } catch (_: ActivityNotFoundException) {
+                                false
+                            }
+                        }
+                        if (!launched) {
+                            afterSettings = null
+                            scope.launch {
+                                snackbar.showSnackbar("Open your device settings to turn it on, then try again.")
+                            }
+                        }
                     },
                 ) { Text("Turn on") }
             },
@@ -325,6 +347,11 @@ private fun NearbySwitch.settingsIntent(): Intent = when (this) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Settings.Panel.ACTION_WIFI else Settings.ACTION_WIFI_SETTINGS,
     )
     NearbySwitch.LOCATION -> Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+}
+
+private fun NearbySwitch.fallbackSettingsIntent(): Intent = when (this) {
+    NearbySwitch.WIFI -> Intent(Settings.ACTION_WIFI_SETTINGS)
+    NearbySwitch.LOCATION -> Intent(Settings.ACTION_SETTINGS)
 }
 
 /** The top of the Transfers tab: Send and Receive, or the connection they opened. */

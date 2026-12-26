@@ -14,28 +14,22 @@ import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
-import javax.inject.Singleton
 
 @Module
 @InstallIn(SingletonComponent::class)
 abstract class OperationsModule {
     @Binds
-    @Singleton
     abstract fun bindProviderLookup(impl: RegistryProviderLookup): ProviderLookup
 
     @Binds
-    @Singleton
     abstract fun bindOperationJournalStore(impl: RoomOperationJournalStore): OperationJournalStore
 
     @Binds
-    @Singleton
     abstract fun bindTrashStore(impl: RoomTrashStore): TrashStore
 
     @Binds
-    @Singleton
     abstract fun bindTrashRootProvider(impl: AndroidTrashRootProvider): TrashRootProvider
 
     @Binds
-    @Singleton
     abstract fun bindTransferNotificationSink(impl: AndroidTransferNotificationSink): TransferNotificationSink
 }

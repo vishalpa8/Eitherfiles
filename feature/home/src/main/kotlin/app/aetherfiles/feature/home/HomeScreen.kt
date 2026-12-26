@@ -57,6 +57,7 @@ import app.aetherfiles.core.model.MediaCategoryRoot
 import app.aetherfiles.core.model.StorageLocation
 import app.aetherfiles.core.model.StorageProviderType
 import app.aetherfiles.core.model.StorageReference
+import app.aetherfiles.core.nearby.note
 import app.aetherfiles.core.storage.localFilePath
 
 @Composable
@@ -89,7 +90,7 @@ fun HomeScreen(
         val showUpdate = when (uState) {
             is AppUpdateState.Available -> !state.updateDismissed
             is AppUpdateState.Downloading, is AppUpdateState.Installing -> true
-            is AppUpdateState.Error -> uState.retryInfo != null
+            is AppUpdateState.Error -> uState.retryInfo != null && !state.updateDismissed
             else -> false
         }
         if (showUpdate) {
@@ -102,6 +103,34 @@ fun HomeScreen(
         if (state.statusBanner != null) {
             item(key = "banner") {
                 AetherBanner(message = state.statusBanner.orEmpty(), onDismiss = viewModel::dismissBanner)
+            }
+        }
+
+        // Active Nearby transfer summary when open
+        if (state.nearbyState.phase.isOpen) {
+            item(key = "active_nearby") {
+                val note = state.nearbyState.note()
+                AetherCard(elevated = true, onClick = onOpenTransfers) {
+                    Text(
+                        text = note.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = palette.inkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = note.text,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    note.percent?.let { pct ->
+                        Spacer(modifier = Modifier.height(AetherSpacing.xs))
+                        AetherProgressBar(fraction = if (pct < 0) null else pct / 100f)
+                    }
+                }
             }
         }
 

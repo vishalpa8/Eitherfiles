@@ -7,6 +7,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.util.UUID
 
 /**
  * Writes outputs through a hidden `.aetherpart` sibling and swaps it into place only after the
@@ -17,8 +18,11 @@ object AtomicFileWriter {
 
     fun partFileFor(target: File): File {
         val parent = target.absoluteFile.parentFile ?: throw IOException("Unknown folder for ${target.name}")
-        if (!parent.isDirectory && !parent.mkdirs()) throw IOException("Couldn't create folder ${parent.name}.")
-        return File(parent, ".${target.name}.${System.nanoTime()}$PART_SUFFIX")
+        if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) {
+            throw IOException("Couldn't create folder ${parent.name}.")
+        }
+        // Fixed short name so valid 224-255 byte targets never overflow NAME_MAX (255 bytes) or collide on nanoTime.
+        return File(parent, ".aether-${UUID.randomUUID()}$PART_SUFFIX")
     }
 
     inline fun write(target: File, writePart: (part: File) -> Unit): File {
@@ -27,7 +31,7 @@ object AtomicFileWriter {
             writePart(part)
             commit(part, target)
         } catch (t: Throwable) {
-            part.delete()
+            runCatching { Files.deleteIfExists(part.toPath()) }
             throw t
         }
         return target

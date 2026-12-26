@@ -18,6 +18,7 @@ import app.aetherfiles.core.model.StorageLocation
 import app.aetherfiles.core.model.StorageProvider
 import app.aetherfiles.core.model.StorageProviderType
 import app.aetherfiles.core.model.StorageReference
+import app.aetherfiles.core.model.runSuspendCatching
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -64,7 +65,7 @@ class AndroidLocalRootDiscoverer @Inject constructor(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val storageManager = context.getSystemService(StorageManager::class.java)
             storageManager?.storageVolumes?.forEachIndexed { index, volume ->
-                if (volume.state != Environment.MEDIA_MOUNTED) return@forEachIndexed
+                if (volume.state != Environment.MEDIA_MOUNTED && volume.state != Environment.MEDIA_MOUNTED_READ_ONLY) return@forEachIndexed
                 val dir = volume.directory ?: return@forEachIndexed
                 if (!dir.exists()) return@forEachIndexed
                 val canonical = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
@@ -96,7 +97,8 @@ class AndroidLocalRootDiscoverer @Inject constructor(
             // StorageVolume.getDirectory() is Android 11+. Before that, each volume's app folder
             // (".../Android/data/<package>/files") is the public way to find where the volume is mounted.
             context.getExternalFilesDirs(null).drop(1).forEachIndexed { index, appDir ->
-                if (appDir == null || Environment.getExternalStorageState(appDir) != Environment.MEDIA_MOUNTED) return@forEachIndexed
+                val state = appDir?.let { Environment.getExternalStorageState(it) }
+                if (appDir == null || (state != Environment.MEDIA_MOUNTED && state != Environment.MEDIA_MOUNTED_READ_ONLY)) return@forEachIndexed
                 val rootPath = appDir.absolutePath.substringBefore("/Android/data/", missingDelimiterValue = "")
                 if (rootPath.isEmpty()) return@forEachIndexed
                 val dir = File(rootPath)
@@ -115,7 +117,10 @@ class AndroidLocalRootDiscoverer @Inject constructor(
         }
 
         val primary = Environment.getExternalStorageDirectory()
-        if (primary != null && primary.exists() && Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED) {
+        val primaryState = Environment.getExternalStorageState()
+        if (primary != null && primary.exists() &&
+            (primaryState == Environment.MEDIA_MOUNTED || primaryState == Environment.MEDIA_MOUNTED_READ_ONLY)
+        ) {
             val canonical = runCatching { primary.canonicalPath }.getOrDefault(primary.absolutePath)
             if (seenPaths.add(canonical)) {
                 roots.add(
@@ -175,7 +180,7 @@ class LocalStorageProvider @Inject constructor(
         directory: StorageReference,
         showHidden: Boolean,
     ): Result<List<FileEntry>> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val dir = File(directory.id)
             if (!dir.exists()) throw IOException("Directory does not exist: ${dir.path}")
             if (!dir.isDirectory) throw IOException("Not a directory: ${dir.path}")
@@ -223,7 +228,7 @@ class LocalStorageProvider @Inject constructor(
         val dao = index ?: return emptyMap()
         // Everything below a hidden folder is indexed as hidden, so there the index can't count what a listing shows.
         if (!showHidden && dir.absolutePath.split(File.separatorChar).any { it.startsWith('.') }) return emptyMap()
-        return runCatching { dao.subfolders(dir.absolutePath, showHidden) }
+        return runSuspendCatching { dao.subfolders(dir.absolutePath, showHidden) }
             .getOrDefault(emptyList())
             .associateBy { it.path }
     }
@@ -246,8 +251,8 @@ class LocalStorageProvider @Inject constructor(
     override suspend fun stat(reference: StorageReference): Result<FileMetadata> = withContext(Dispatchers.IO) {
         runCatching {
             val file = File(reference.id)
-            if (!file.exists()) throw IOException("File does not exist: ${file.path}")
             val path = file.toPath()
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) throw IOException("File does not exist: ${file.path}")
             val attrs = runCatching {
                 Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
             }.getOrNull()
@@ -256,14 +261,15 @@ class LocalStorageProvider @Inject constructor(
                 createdEpochMs = attrs?.creationTime()?.toMillis()?.takeIf { it > 0L },
                 isReadable = file.canRead(),
                 isWritable = file.canWrite(),
-                isSymbolicLink = runCatching { Files.isSymbolicLink(path) }.getOrDefault(false),
+                isSymbolicLink = attrs?.isSymbolicLink ?: runCatching { Files.isSymbolicLink(path) }.getOrDefault(false),
                 canonicalPath = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath),
             )
         }
     }
 
     override suspend fun exists(reference: StorageReference): Boolean = withContext(Dispatchers.IO) {
-        File(reference.id).exists()
+        val path = File(reference.id).toPath()
+        runCatching { Files.exists(path, LinkOption.NOFOLLOW_LINKS) }.getOrDefault(false)
     }
 
     override suspend fun resolveChild(parent: StorageReference, name: String): StorageReference? =
@@ -327,7 +333,7 @@ class LocalStorageProvider @Inject constructor(
                     Files.move(source.toPath(), step.toPath())
                     try {
                         Files.move(step.toPath(), target.toPath())
-                    } catch (e: IOException) {
+                    } catch (e: Throwable) {
                         runCatching { Files.move(step.toPath(), source.toPath()) }
                         throw e
                     }
@@ -340,9 +346,9 @@ class LocalStorageProvider @Inject constructor(
         }
 
     override suspend fun delete(reference: StorageReference): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val target = File(reference.id)
-            if (!target.exists() && !Files.isSymbolicLink(target.toPath())) return@runCatching
+            if (!Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) return@runSuspendCatching
             deleteRecursivelySafe(target)
         }
     }
@@ -350,9 +356,14 @@ class LocalStorageProvider @Inject constructor(
     override suspend fun deleteEmptyDirectory(reference: StorageReference): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val dir = File(reference.id)
+            val path = dir.toPath()
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return@runCatching
+            if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                throw IOException("Not a directory: ${dir.name}")
+            }
             try {
                 // rmdir refuses a folder that has anything in it, even an entry created a moment ago.
-                Files.deleteIfExists(dir.toPath())
+                Files.deleteIfExists(path)
                 Unit
             } catch (_: DirectoryNotEmptyException) {
                 throw IOException("The folder isn't empty (${dir.list()?.size ?: 0} items).")
@@ -406,21 +417,39 @@ class LocalStorageProvider @Inject constructor(
         val dstParent = File(targetParent.id)
         val dstFile = File(dstParent, validated)
 
-        if (dstFile.exists() && !replace) {
+        if (Files.exists(dstFile.toPath(), LinkOption.NOFOLLOW_LINKS) && !replace) {
             return@withContext Result.failure(IOException("Target already exists: ${dstFile.name}"))
         }
-        // Only a rename counts as native. Across volumes the atomic move is refused and null hands the
-        // job back to the engine's verified, resumable copy (Files.getFileStore can't tell volumes
-        // apart beforehand; it fails on shared storage).
-        val options = if (replace) {
-            arrayOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        } else {
-            arrayOf(StandardCopyOption.ATOMIC_MOVE)
-        }
+        // Only a same-volume rename counts as native. Across volumes return null so the engine uses
+        // its verified, resumable copy. When !replace, avoid ATOMIC_MOVE because POSIX rename(2)
+        // silently overwrites an existing target file created concurrently.
         try {
-            Result.success(toFileEntry(Files.move(srcFile.toPath(), dstFile.toPath(), *options).toFile()))
+            val moved = if (replace) {
+                Files.move(
+                    srcFile.toPath(),
+                    dstFile.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            } else {
+                val srcParent = srcFile.parentFile?.toPath() ?: srcFile.toPath()
+                val sameStore = runCatching {
+                    Files.getFileStore(srcParent) == Files.getFileStore(dstParent.toPath())
+                }.getOrNull()
+                if (sameStore == false) return@withContext null
+                if (sameStore == null) {
+                    val sameDev = runCatching {
+                        android.system.Os.stat(srcParent.toString()).st_dev == android.system.Os.stat(dstParent.path).st_dev
+                    }.getOrNull()
+                    if (sameDev == false) return@withContext null
+                }
+                Files.move(srcFile.toPath(), dstFile.toPath())
+            }
+            Result.success(toFileEntry(moved.toFile()))
         } catch (_: AtomicMoveNotSupportedException) {
             null
+        } catch (_: java.nio.file.FileAlreadyExistsException) {
+            Result.failure(IOException("Target already exists: ${dstFile.name}"))
         } catch (e: IOException) {
             Result.failure(e)
         }
@@ -429,19 +458,20 @@ class LocalStorageProvider @Inject constructor(
     override suspend fun capabilitiesOf(reference: StorageReference): FileCapabilities =
         withContext(Dispatchers.IO) {
             val file = File(reference.id)
-            val writable = file.canWrite() || (file.parentFile?.canWrite() == true)
+            val parentWritable = file.parentFile?.canWrite() == true
+            val canWriteSelf = file.canWrite()
             FileCapabilities(
                 canRead = file.canRead(),
-                canWrite = writable,
-                canCreateChild = file.isDirectory && file.canWrite(),
-                canDelete = file.parentFile?.canWrite() == true,
-                canRename = file.parentFile?.canWrite() == true,
+                canWrite = canWriteSelf,
+                canCreateChild = file.isDirectory && canWriteSelf,
+                canDelete = parentWritable,
+                canRename = parentWritable,
                 canCopyNative = false,
-                canMoveNative = writable,
-                supportsAtomicMove = writable,
-                supportsByteResume = writable,
+                canMoveNative = parentWritable,
+                supportsAtomicMove = parentWritable,
+                supportsByteResume = canWriteSelf || parentWritable,
                 supportsTrash = false,
-                supportsShare = true,
+                supportsShare = !file.isDirectory,
             )
         }
 
@@ -491,17 +521,21 @@ class LocalStorageProvider @Inject constructor(
         return dstPath == srcPath || dstPath.startsWith(srcPath)
     }
 
-    /** Checks for cancellation per item, so stopping the delete of a huge tree takes effect at once. */
-    private suspend fun deleteRecursivelySafe(file: File) {
-        currentCoroutineContext().ensureActive()
-        val path = file.toPath()
-        // Never traverse through symlinks when deleting directories.
-        if (file.isDirectory && !runCatching { Files.isSymbolicLink(path) }.getOrDefault(false)) {
-            file.listFiles()?.forEach { child ->
-                deleteRecursivelySafe(child)
+    /** Iterative post-order delete checking cancellation per item; safe for arbitrarily deep trees. */
+    private suspend fun deleteRecursivelySafe(root: File) {
+        val stack = ArrayDeque<Pair<File, Boolean>>()
+        stack.addLast(root to false)
+        while (stack.isNotEmpty()) {
+            currentCoroutineContext().ensureActive()
+            val (file, visited) = stack.removeLast()
+            val path = file.toPath()
+            if (!visited && file.isDirectory && !runCatching { Files.isSymbolicLink(path) }.getOrDefault(false)) {
+                stack.addLast(file to true)
+                file.listFiles()?.forEach { child -> stack.addLast(child to false) }
+            } else {
+                Files.deleteIfExists(path)
             }
         }
-        Files.deleteIfExists(path)
     }
 
     /** A single item, with its live child count when it is a folder. */

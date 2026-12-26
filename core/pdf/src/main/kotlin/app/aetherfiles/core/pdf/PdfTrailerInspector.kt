@@ -84,6 +84,9 @@ internal object PdfTrailerInspector {
         var i = open
         while (i < text.length - 1) {
             when {
+                text[i] == '%' -> {
+                    while (i < text.length && text[i] != '\n' && text[i] != '\r') i++
+                }
                 text[i] == '(' -> i = skipLiteralString(text, i) ?: return null
                 text[i] == '<' && text[i + 1] == '<' -> {
                     depth++
@@ -115,16 +118,20 @@ internal object PdfTrailerInspector {
         return null
     }
 
-    private fun hasEncryptKey(dict: String): Boolean {
+    private fun hasEncryptKey(dict: String): Boolean? {
+        // Bail out to full PdfBox inspection if the trailer contains hex-escaped PDF names or comments.
+        if ('#' in dict || '%' in dict) return null
         var from = 0
         while (true) {
             val idx = dict.indexOf("/Encrypt", from)
             if (idx < 0) return false
             val next = dict.getOrNull(idx + "/Encrypt".length)
-            if (next == null || !next.isLetterOrDigit()) return true
+            if (next == null || next.isWhitespace() || next in PDF_DELIMITERS) return true
             from = idx + 1
         }
     }
+
+    private val PDF_DELIMITERS = charArrayOf('(', ')', '<', '>', '[', ']', '{', '}', '/', '%')
 
     private fun skipWhitespace(text: String, from: Int): Int {
         var i = from

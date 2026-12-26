@@ -12,13 +12,14 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -46,6 +47,11 @@ data class DuplicateScan(
 class DuplicateFinder @Inject constructor(
     private val dao: FileIndexDao,
 ) {
+    private data class VerifiedCandidate(
+        val row: FileIndexEntity,
+        val fileKey: Any?,
+    )
+
     fun scan(
         minSizeBytes: Long = DEFAULT_MIN_SIZE_BYTES,
         includeHidden: Boolean = false,
@@ -53,7 +59,8 @@ class DuplicateFinder @Inject constructor(
         val sizes = dao.duplicateSizeCandidates(minSizeBytes, includeHidden)
         val groups = ConcurrentLinkedQueue<DuplicateGroup>()
         val checked = AtomicInteger()
-        val lastEmit = AtomicLong()
+        val emitMutex = Mutex()
+        var lastEmitMs = 0L
         send(DuplicateScan(emptyList(), 0, sizes.size, isComplete = false))
 
         sizes.chunked(SIZES_PER_QUERY).forEach { chunk ->
@@ -63,16 +70,20 @@ class DuplicateFinder @Inject constructor(
                     launch(hashing) {
                         groups += duplicatesOfSize(size, candidatesBySize[size].orEmpty())
                         val done = checked.incrementAndGet()
-                        val now = System.currentTimeMillis()
-                        val last = lastEmit.get()
-                        if (now - last > EMIT_INTERVAL_MS && lastEmit.compareAndSet(last, now)) {
-                            send(DuplicateScan(sortedGroups(groups), done, sizes.size, isComplete = false))
+                        emitMutex.withLock {
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmitMs > EMIT_INTERVAL_MS) {
+                                lastEmitMs = now
+                                send(DuplicateScan(sortedGroups(groups), done, sizes.size, isComplete = false))
+                            }
                         }
                     }
                 }
             }
         }
-        send(DuplicateScan(sortedGroups(groups), sizes.size, sizes.size, isComplete = true))
+        emitMutex.withLock {
+            send(DuplicateScan(sortedGroups(groups), sizes.size, sizes.size, isComplete = true))
+        }
     }.flowOn(Dispatchers.IO)
 
     private fun sortedGroups(groups: Collection<DuplicateGroup>) = groups.sortedByDescending { it.wastedBytes }
@@ -81,31 +92,35 @@ class DuplicateFinder @Inject constructor(
         val candidates = rows
             .mapNotNull { row ->
                 val attrs = File(row.path).readAttributesOrNull(followLinks = false)
-                // The time read here (before hashing) lets a later delete check the file is still what was hashed.
-                if (attrs == null || !attrs.isRegularFile || attrs.size() != size) {
+                // The time read here (before hashing) lets post-hash verification and later delete
+                // confirm the file is still exactly what was hashed.
+                if (attrs == null || attrs.isSymbolicLink || !attrs.isRegularFile || attrs.size() != size) {
                     null
                 } else {
-                    row.copy(modifiedEpochMs = attrs.lastModifiedTime().toMillis()) to attrs.fileKey()
+                    VerifiedCandidate(
+                        row = row.copy(modifiedEpochMs = attrs.lastModifiedTime().toMillis()),
+                        fileKey = attrs.fileKey(),
+                    )
                 }
             }
             // Hard links share a file key; removing one of them frees nothing.
-            .distinctBy { (row, fileKey) -> fileKey ?: row.path }
-            .map { it.first }
+            .distinctBy { it.fileKey ?: it.row.path }
         if (candidates.size < 2) return emptyList()
         return candidates
-            .groupBy { partialHash(File(it.path), size) }
+            .groupBy { partialHash(File(it.row.path), size) }
             .filterKeys { it != null }
             .values
             .filter { it.size > 1 }
             .flatMap { partialGroup ->
                 partialGroup
-                    .groupBy { fullHash(File(it.path)) }
+                    .groupBy { fullHash(it, size) }
                     .filterKeys { it != null }
                     .values
                     .filter { it.size > 1 }
             }
             .map { exact ->
                 val ordered = exact
+                    .map { it.row }
                     .sortedWith(compareBy({ it.modifiedEpochMs }, { it.path.length }))
                     .map { it.toFileEntry() }
                 DuplicateGroup(size, ordered)
@@ -113,13 +128,16 @@ class DuplicateFinder @Inject constructor(
     }
 
     private fun partialHash(file: File, size: Long): String? = runCatching {
+        val attrs = file.readAttributesOrNull(followLinks = false) ?: return null
+        if (attrs.isSymbolicLink || !attrs.isRegularFile || attrs.size() != size) return null
         val digest = MessageDigest.getInstance("SHA-256")
         RandomAccessFile(file, "r").use { raf ->
             val buffer = ByteArray(PARTIAL_CHUNK)
             val head = raf.read(buffer)
             if (head > 0) digest.update(buffer, 0, head)
-            if (size > PARTIAL_CHUNK * 2L) {
-                raf.seek(size - PARTIAL_CHUNK)
+            if (size > PARTIAL_CHUNK.toLong()) {
+                val tailOffset = maxOf(PARTIAL_CHUNK.toLong(), size - PARTIAL_CHUNK.toLong())
+                raf.seek(tailOffset)
                 val tail = raf.read(buffer)
                 if (tail > 0) digest.update(buffer, 0, tail)
             }
@@ -127,8 +145,14 @@ class DuplicateFinder @Inject constructor(
         digest.digest().toHex()
     }.getOrNull()
 
-    private suspend fun fullHash(file: File): String? = try {
+    private suspend fun fullHash(candidate: VerifiedCandidate, expectedSize: Long): String? = try {
+        val file = File(candidate.row.path)
+        val before = file.readAttributesOrNull(followLinks = false)
+        if (before == null || before.isSymbolicLink || !before.isRegularFile || before.size() != expectedSize) {
+            return null
+        }
         val digest = MessageDigest.getInstance("SHA-256")
+        var totalRead = 0L
         file.inputStream().use { input ->
             val buffer = ByteArray(FULL_BUFFER)
             while (true) {
@@ -136,9 +160,19 @@ class DuplicateFinder @Inject constructor(
                 val read = input.read(buffer)
                 if (read < 0) break
                 digest.update(buffer, 0, read)
+                totalRead += read
+                if (totalRead > expectedSize) return null
             }
         }
-        digest.digest().toHex()
+        if (totalRead != expectedSize) return null
+        // Re-stat without following links to guarantee the file wasn't modified or replaced during hashing.
+        val after = file.readAttributesOrNull(followLinks = false) ?: return null
+        val unchanged = !after.isSymbolicLink &&
+            after.isRegularFile &&
+            after.size() == expectedSize &&
+            after.lastModifiedTime().toMillis() == candidate.row.modifiedEpochMs &&
+            (candidate.fileKey == null || after.fileKey() == candidate.fileKey)
+        if (!unchanged) null else digest.digest().toHex()
     } catch (_: IOException) {
         null
     } catch (_: SecurityException) {
@@ -150,7 +184,7 @@ class DuplicateFinder @Inject constructor(
         private const val PARTIAL_CHUNK = 64 * 1024
         private const val FULL_BUFFER = 256 * 1024
         private const val EMIT_INTERVAL_MS = 250L
-        private const val SIZES_PER_QUERY = 500
+        private const val SIZES_PER_QUERY = 100
         private const val HASH_PARALLELISM = 3
         private val hashing = Dispatchers.IO.limitedParallelism(HASH_PARALLELISM)
     }

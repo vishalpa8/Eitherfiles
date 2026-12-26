@@ -20,6 +20,7 @@ import app.aetherfiles.core.model.OperationStatus
 import app.aetherfiles.core.model.OperationType
 import app.aetherfiles.core.model.StorageProvider
 import app.aetherfiles.core.model.StorageReference
+import app.aetherfiles.core.model.runSuspendCatching
 import app.aetherfiles.core.storage.local.LocalStorageProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -129,9 +130,15 @@ class FileOperationEngine(
     private val cancelledBeforeStart: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val pauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val conflictMutex = Mutex()
+    private val conflictStateLock = Any()
 
-    @Volatile
-    private var pendingConflictDeferred: CompletableDeferred<ConflictDecision>? = null
+    private data class ActiveConflict(
+        val operationId: String,
+        val promptId: String,
+        val deferred: CompletableDeferred<ConflictDecision>,
+    )
+
+    private var activeConflict: ActiveConflict? = null
 
     private val _activeOperations = MutableStateFlow<List<OperationProgress>>(emptyList())
     val activeOperations: StateFlow<List<OperationProgress>> = _activeOperations.asStateFlow()
@@ -156,15 +163,30 @@ class FileOperationEngine(
         _clipboard.value = null
     }
 
-    fun resolveConflict(decision: ConflictDecision) {
-        val deferred = pendingConflictDeferred
-        pendingConflictDeferred = null
-        _pendingConflict.value = null
-        deferred?.complete(decision)
+    fun resolveConflict(decision: ConflictDecision, promptId: String? = null) {
+        val target = synchronized(conflictStateLock) {
+            val current = activeConflict ?: return
+            if (promptId != null && current.promptId != promptId) return
+            activeConflict = null
+            _pendingConflict.value = null
+            current
+        }
+        target.deferred.complete(decision)
     }
 
     fun pauseOperation(operationId: String) {
         pauseFlags.computeIfAbsent(operationId) { AtomicBoolean(false) }.set(true)
+        val blocked = synchronized(conflictStateLock) {
+            val current = activeConflict
+            if (current != null && current.operationId == operationId) {
+                activeConflict = null
+                _pendingConflict.value = null
+                current
+            } else {
+                null
+            }
+        }
+        blocked?.deferred?.completeExceptionally(OperationPausedException(0L))
     }
 
     /** Pauses every running copy and move; each keeps its journal and resumes where it stopped. */
@@ -179,17 +201,32 @@ class FileOperationEngine(
         val active = activeJobs[operationId]
         if (active != null) {
             active.cancel(CancellationException("Cancelled by user"))
-        } else {
-            if (operationId in scheduledIds) cancelledBeforeStart += operationId
-            // Cancel a queued or paused operation cleanly in the journal and clean up temp files.
-            engineScope.launch {
-                val removedQueued = queueMutex.withLock {
-                    pendingQueue.removeIf { it.operationId == operationId }
+            return
+        }
+        // Coordinate under queueMutex so we never delete a running job's journal or temp files.
+        engineScope.launch {
+            var runningJob: Job? = null
+            val removedQueued = queueMutex.withLock {
+                runningJob = activeJobs[operationId]
+                if (runningJob != null) {
+                    false
+                } else {
+                    val removed = pendingQueue.removeIf { it.operationId == operationId }
+                    if (removed) {
+                        scheduledIds.remove(operationId)
+                        cancelledBeforeStart.remove(operationId)
+                    } else if (operationId in scheduledIds) {
+                        cancelledBeforeStart += operationId
+                    }
+                    removed
                 }
-                if (removedQueued) {
-                    scheduledIds.remove(operationId)
-                    cancelledBeforeStart.remove(operationId)
-                }
+            }
+            if (runningJob != null) {
+                runningJob.cancel(CancellationException("Cancelled by user"))
+                return@launch
+            }
+            val shouldCleanupJournal = removedQueued || operationId !in scheduledIds
+            if (shouldCleanupJournal) {
                 val record = journalStore.getRecord(operationId)
                 if (removedQueued || record != null) {
                     cleanupTempFilesForOperation(operationId)
@@ -274,6 +311,16 @@ class FileOperationEngine(
 
         scheduledIds += operationId
         engineScope.launch {
+            val queued = queueMutex.withLock {
+                if (cancelledBeforeStart.remove(operationId)) {
+                    scheduledIds.remove(operationId)
+                    false
+                } else {
+                    pendingQueue.add(task)
+                    true
+                }
+            }
+            if (!queued) return@launch
             if (operation !is FileOperation.Trash) publishProgress(
                 OperationProgress(
                     operationId = operationId,
@@ -292,7 +339,6 @@ class FileOperationEngine(
                     updatedAtEpochMs = now,
                 ),
             )
-            queueMutex.withLock { pendingQueue.add(task) }
             pumpQueue()
         }
         return operationId
@@ -341,7 +387,39 @@ class FileOperationEngine(
                 },
                 onComplete = onComplete,
             )
-            queueMutex.withLock { pendingQueue.add(task) }
+            val queued = queueMutex.withLock {
+                if (cancelledBeforeStart.remove(operationId)) {
+                    scheduledIds.remove(operationId)
+                    false
+                } else {
+                    pendingQueue.add(task)
+                    true
+                }
+            }
+            if (!queued) {
+                discardCancelled(operationId)
+                return@launch
+            }
+            val now = System.currentTimeMillis()
+            publishProgress(
+                OperationProgress(
+                    operationId = operationId,
+                    type = record.type,
+                    status = OperationStatus.QUEUED,
+                    priority = record.priority,
+                    checksumAlgorithm = record.checksumAlgorithm,
+                    title = record.title,
+                    currentItemName = "Queued...",
+                    completedItems = record.completedItems,
+                    totalItems = record.totalItems,
+                    completedBytes = record.completedBytes,
+                    totalBytes = record.totalBytes,
+                    bytesPerSecond = 0L,
+                    canPause = record.type == OperationType.COPY || record.type == OperationType.MOVE,
+                    startedAtEpochMs = now,
+                    updatedAtEpochMs = now,
+                ),
+            )
             pumpQueue()
         }
         return true
@@ -354,7 +432,14 @@ class FileOperationEngine(
         operation: FileOperation,
         operationId: String = UUID.randomUUID().toString(),
     ): OperationResult = withContext(ioDispatcher) {
-        executeInternal(operation, operationId)
+        scheduledIds += operationId
+        try {
+            executeInternal(operation, operationId)
+        } finally {
+            scheduledIds.remove(operationId)
+            pauseFlags.remove(operationId)
+            _activeOperations.update { list -> list.filterNot { it.operationId == operationId } }
+        }
     }
 
     /**
@@ -405,6 +490,10 @@ class FileOperationEngine(
                 val job = engineScope.launch(start = CoroutineStart.LAZY) {
                     started.set(true)
                     val result = task.runner()
+                    // Release scheduling guards before invoking onComplete so an immediate Resume/Retry tap succeeds.
+                    activeJobs.remove(task.operationId)
+                    pauseFlags.remove(task.operationId)
+                    scheduledIds.remove(task.operationId)
                     task.onComplete?.invoke(result)
                 }
                 activeJobs[task.operationId] = job
@@ -560,25 +649,31 @@ class FileOperationEngine(
             )
         }
 
-        val effectiveConflict = if (record.conflictPolicy == ConflictResolution.ASK) {
-            ConflictResolution.KEEP_BOTH
-        } else {
-            record.conflictPolicy
-        }
+        val effectiveConflict = record.conflictPolicy
 
-        return executeTransfer(
-            operationId = record.id,
-            type = record.type,
-            sources = remainingSources,
-            destinationDirectory = destRef,
-            defaultConflict = effectiveConflict,
-            priority = record.priority,
-            checksumAlgorithm = record.checksumAlgorithm,
-            deleteSourceAfterVerify = record.type == OperationType.MOVE,
-            existingItemsBySource = existingMap,
-            initialCompletedItems = persistedItems.count { it.status == OperationStatus.COMPLETED },
-            initialCompletedBytes = persistedItems.filter { it.status == OperationStatus.COMPLETED }.sumOf { it.completedBytes },
-        )
+        val affectedDirs = buildList {
+            add(destRef)
+            if (record.type == OperationType.MOVE) {
+                remainingSources.mapNotNullTo(this) { it.parentReference }
+            }
+        }
+        return try {
+            executeTransfer(
+                operationId = record.id,
+                type = record.type,
+                sources = remainingSources,
+                destinationDirectory = destRef,
+                defaultConflict = effectiveConflict,
+                priority = record.priority,
+                checksumAlgorithm = record.checksumAlgorithm,
+                deleteSourceAfterVerify = record.type == OperationType.MOVE,
+                existingItemsBySource = existingMap,
+                initialCompletedItems = persistedItems.count { it.status == OperationStatus.COMPLETED },
+                initialCompletedBytes = persistedItems.filter { it.status == OperationStatus.COMPLETED }.sumOf { it.completedBytes },
+            )
+        } finally {
+            changeNotifier.notifyChanged(affectedDirs)
+        }
     }
 
     private suspend fun executeCreateFolder(
@@ -588,18 +683,32 @@ class FileOperationEngine(
         val now = System.currentTimeMillis()
         val title = "Create folder \"${op.name}\""
         persistStart(operationId, OperationType.CREATE_FOLDER, OperationPriority.HIGH, ChecksumAlgorithm.NONE, ConflictResolution.ASK, title, op.name, op.parent, 1, 0L, now)
-        val provider = providerLookup.providerFor(op.parent.providerId)
-        return provider.createDirectory(op.parent, op.name.trim()).fold(
-            onSuccess = { created ->
-                persistFinish(operationId, OperationStatus.COMPLETED, 1, 1, 0L, 0L, null)
-                OperationResult(operationId, OperationStatus.COMPLETED, 1, 0, emptyList(), listOf(created.reference))
-            },
-            onFailure = { error ->
-                val msg = error.message ?: "Failed to create folder."
+        return try {
+            val provider = providerLookup.providerFor(op.parent.providerId)
+            provider.createDirectory(op.parent, op.name.trim()).fold(
+                onSuccess = { created ->
+                    persistFinish(operationId, OperationStatus.COMPLETED, 1, 1, 0L, 0L, null)
+                    OperationResult(operationId, OperationStatus.COMPLETED, 1, 0, emptyList(), listOf(created.reference))
+                },
+                onFailure = { error ->
+                    if (error is CancellationException) throw error
+                    val msg = error.message ?: "Failed to create folder."
+                    persistFinish(operationId, OperationStatus.FAILED, 0, 1, 0L, 0L, msg)
+                    OperationResult(operationId, OperationStatus.FAILED, 0, 0, listOf(OperationItemFailure(op.parent, op.name, msg)), message = msg)
+                },
+            )
+        } catch (cancel: CancellationException) {
+            withContext(NonCancellable) {
+                persistFinish(operationId, OperationStatus.CANCELLED, 0, 1, 0L, 0L, "Cancelled by user")
+            }
+            throw cancel
+        } catch (error: Exception) {
+            val msg = error.message ?: "Failed to create folder."
+            withContext(NonCancellable) {
                 persistFinish(operationId, OperationStatus.FAILED, 0, 1, 0L, 0L, msg)
-                OperationResult(operationId, OperationStatus.FAILED, 0, 0, listOf(OperationItemFailure(op.parent, op.name, msg)), message = msg)
-            },
-        )
+            }
+            OperationResult(operationId, OperationStatus.FAILED, 0, 0, listOf(OperationItemFailure(op.parent, op.name, msg)), message = msg)
+        }
     }
 
     private suspend fun executeCreateFile(
@@ -609,18 +718,32 @@ class FileOperationEngine(
         val now = System.currentTimeMillis()
         val title = "Create file \"${op.name}\""
         persistStart(operationId, OperationType.CREATE_FILE, OperationPriority.HIGH, ChecksumAlgorithm.NONE, ConflictResolution.ASK, title, op.name, op.parent, 1, 0L, now)
-        val provider = providerLookup.providerFor(op.parent.providerId)
-        return provider.createFile(op.parent, op.name.trim(), op.mimeType).fold(
-            onSuccess = { created ->
-                persistFinish(operationId, OperationStatus.COMPLETED, 1, 1, 0L, 0L, null)
-                OperationResult(operationId, OperationStatus.COMPLETED, 1, 0, emptyList(), listOf(created.reference))
-            },
-            onFailure = { error ->
-                val msg = error.message ?: "Failed to create file."
+        return try {
+            val provider = providerLookup.providerFor(op.parent.providerId)
+            provider.createFile(op.parent, op.name.trim(), op.mimeType).fold(
+                onSuccess = { created ->
+                    persistFinish(operationId, OperationStatus.COMPLETED, 1, 1, 0L, 0L, null)
+                    OperationResult(operationId, OperationStatus.COMPLETED, 1, 0, emptyList(), listOf(created.reference))
+                },
+                onFailure = { error ->
+                    if (error is CancellationException) throw error
+                    val msg = error.message ?: "Failed to create file."
+                    persistFinish(operationId, OperationStatus.FAILED, 0, 1, 0L, 0L, msg)
+                    OperationResult(operationId, OperationStatus.FAILED, 0, 0, listOf(OperationItemFailure(op.parent, op.name, msg)), message = msg)
+                },
+            )
+        } catch (cancel: CancellationException) {
+            withContext(NonCancellable) {
+                persistFinish(operationId, OperationStatus.CANCELLED, 0, 1, 0L, 0L, "Cancelled by user")
+            }
+            throw cancel
+        } catch (error: Exception) {
+            val msg = error.message ?: "Failed to create file."
+            withContext(NonCancellable) {
                 persistFinish(operationId, OperationStatus.FAILED, 0, 1, 0L, 0L, msg)
-                OperationResult(operationId, OperationStatus.FAILED, 0, 0, listOf(OperationItemFailure(op.parent, op.name, msg)), message = msg)
-            },
-        )
+            }
+            OperationResult(operationId, OperationStatus.FAILED, 0, 0, listOf(OperationItemFailure(op.parent, op.name, msg)), message = msg)
+        }
     }
 
     private suspend fun executeRename(
@@ -630,18 +753,32 @@ class FileOperationEngine(
         val now = System.currentTimeMillis()
         val title = "Rename \"${op.target.name}\" to \"${op.newName}\""
         persistStart(operationId, OperationType.RENAME, OperationPriority.HIGH, ChecksumAlgorithm.NONE, ConflictResolution.ASK, title, op.target.name, null, 1, 0L, now)
-        val provider = providerLookup.providerFor(op.target.reference.providerId)
-        return provider.rename(op.target.reference, op.newName.trim()).fold(
-            onSuccess = { renamed ->
-                persistFinish(operationId, OperationStatus.COMPLETED, 1, 1, 0L, 0L, null)
-                OperationResult(operationId, OperationStatus.COMPLETED, 1, 0, emptyList(), listOf(renamed.reference))
-            },
-            onFailure = { error ->
-                val msg = error.message ?: "Rename failed."
+        return try {
+            val provider = providerLookup.providerFor(op.target.reference.providerId)
+            provider.rename(op.target.reference, op.newName.trim()).fold(
+                onSuccess = { renamed ->
+                    persistFinish(operationId, OperationStatus.COMPLETED, 1, 1, 0L, 0L, null)
+                    OperationResult(operationId, OperationStatus.COMPLETED, 1, 0, emptyList(), listOf(renamed.reference))
+                },
+                onFailure = { error ->
+                    if (error is CancellationException) throw error
+                    val msg = error.message ?: "Rename failed."
+                    persistFinish(operationId, OperationStatus.FAILED, 0, 1, 0L, 0L, msg)
+                    OperationResult(operationId, OperationStatus.FAILED, 0, 0, listOf(OperationItemFailure(op.target.reference, op.target.name, msg)), message = msg)
+                },
+            )
+        } catch (cancel: CancellationException) {
+            withContext(NonCancellable) {
+                persistFinish(operationId, OperationStatus.CANCELLED, 0, 1, 0L, 0L, "Cancelled by user")
+            }
+            throw cancel
+        } catch (error: Exception) {
+            val msg = error.message ?: "Rename failed."
+            withContext(NonCancellable) {
                 persistFinish(operationId, OperationStatus.FAILED, 0, 1, 0L, 0L, msg)
-                OperationResult(operationId, OperationStatus.FAILED, 0, 0, listOf(OperationItemFailure(op.target.reference, op.target.name, msg)), message = msg)
-            },
-        )
+            }
+            OperationResult(operationId, OperationStatus.FAILED, 0, 0, listOf(OperationItemFailure(op.target.reference, op.target.name, msg)), message = msg)
+        }
     }
 
     private suspend fun executeDelete(
@@ -670,6 +807,7 @@ class FileOperationEngine(
 
         try {
             op.targets.forEachIndexed { index, entry ->
+                currentCoroutineContext().ensureActive()
                 publishProgress(
                     OperationProgress(
                         operationId = operationId,
@@ -705,6 +843,7 @@ class FileOperationEngine(
                         )
                     },
                     onFailure = { err ->
+                        if (err is CancellationException) throw err
                         val reason = err.message ?: "Unable to delete ${entry.name}"
                         failures += OperationItemFailure(entry.reference, entry.name, reason)
                         journalStore.upsertItem(
@@ -1076,6 +1215,16 @@ class FileOperationEngine(
         if (state.pauseFlag.get()) throw OperationPausedException(state.completedBytes)
 
         if (source.isDirectory) {
+            if (srcProvider is LocalStorageProvider && Files.isSymbolicLink(File(source.reference.id).toPath())) {
+                val reason = if (state.durable) {
+                    "Skipped moving folder symlink '${source.name}' to avoid deleting the target directory's contents."
+                } else {
+                    "Skipped folder symlink '${source.name}' to avoid following symbolic links."
+                }
+                state.recordFailure(OperationItemFailure(source.reference, source.name, reason))
+                saveItemState(state, source, targetDirectory, 0L, OperationStatus.FAILED, errorMessage = reason)
+                return false
+            }
             emitProgress(state, source.name)
             val existingDirRef = dstProvider.resolveChild(targetDirectory, resolvedTargetName)
                 ?.takeIf { dstProvider.exists(it) }
@@ -1178,7 +1327,7 @@ class FileOperationEngine(
             val arrived = findTransferredCopy(srcProvider, dstProvider, child, targetSubDir, state)
             if (arrived != null) return !state.durable || removeMovedSource(srcProvider, child, state)
         }
-        val (name, replace) = resolveTargetName(dstProvider, child, targetSubDir, state) ?: return false
+        val (name, replace) = resolveTargetName(dstProvider, child, targetSubDir, state) ?: return !state.durable
         if (tryNativeMove(srcProvider, dstProvider, child, targetSubDir, name, replace, state)) return true
         return transferRecursive(
             srcProvider = srcProvider,
@@ -1252,7 +1401,7 @@ class FileOperationEngine(
             existingTemp != null &&
             existingTemp.exists() &&
             existingItem.sourceFingerprint == currentFingerprint &&
-            existingTemp.length() in 1L until source.sizeBytes &&
+            existingTemp.length() in 1L..source.sizeBytes &&
             // The length alone can't show the partial file was left intact; its last bytes must match too.
             copier.prefixTailMatches(File(source.reference.id), existingTemp, existingTemp.length(), RESUME_CHECK_BYTES)
         existingItem?.tempReference?.takeIf { !it.startsWith("/") }?.let { deleteTempReference(it) }
@@ -1318,6 +1467,7 @@ class FileOperationEngine(
                             shouldPause = { state.pauseFlag.get() },
                         ) { delta ->
                             state.completedBytes += delta
+                            state.sessionBytes += delta
                             emitProgress(state, source.name)
                         }
                         if (state.durable) outStream.fd.sync()
@@ -1436,6 +1586,7 @@ class FileOperationEngine(
     ): Boolean {
         var createdRef: StorageReference? = null
         var bytesCopied = 0L
+        var existingDeleted = false
 
         return try {
             existingItem?.tempReference?.let { deleteTempReference(it) }
@@ -1475,6 +1626,7 @@ class FileOperationEngine(
                         shouldPause = { state.pauseFlag.get() },
                     ) { delta ->
                         state.completedBytes += delta
+                        state.sessionBytes += delta
                         emitProgress(state, source.name)
                     }
                 }
@@ -1485,7 +1637,7 @@ class FileOperationEngine(
             }
             // The provider must report the size we wrote; some only fail when the data reaches storage.
             val storedSize = dstProvider.stat(destinationRef).getOrNull()?.entry?.sizeBytes
-            if (storedSize != null && storedSize > 0L && storedSize != bytesCopied) {
+            if (storedSize != null && bytesCopied > 0L && storedSize != bytesCopied) {
                 throw IOException("Destination verification failed for '${source.name}' (stored $storedSize of $bytesCopied bytes).")
             }
 
@@ -1502,19 +1654,23 @@ class FileOperationEngine(
                 state.recordChecksum(source.reference.stableKey, actualHex)
             }
 
-            // Publish: the old file goes only now that its replacement is complete.
-            if (existingRef != null) {
-                dstProvider.delete(existingRef).getOrElse { err ->
-                    throw IOException("Couldn't replace '$targetName': ${err.message}")
-                }
-            }
-            val published = dstProvider.rename(destinationRef, targetName).getOrElse { err ->
+            // Publish atomically under NonCancellable: once existingRef is deleted, cancellation must
+            // NEVER delete the verified replacement temp file.
+            val published = withContext(NonCancellable) {
                 if (existingRef != null) {
-                    // The old file is already gone; keep the verified copy under its temporary name.
-                    createdRef = null
-                    throw IOException("Copied '${source.name}', but couldn't name it '$targetName' (${err.message}). It was kept as ${temp.name}.")
+                    dstProvider.delete(existingRef).getOrElse { err ->
+                        throw IOException("Couldn't replace '$targetName': ${err.message}")
+                    }
+                    existingDeleted = true
                 }
-                throw err
+                dstProvider.rename(destinationRef, targetName).getOrElse { err ->
+                    if (existingDeleted) {
+                        // The old file is already gone; keep the verified copy under its temporary name.
+                        createdRef = null
+                        throw IOException("Copied '${source.name}', but couldn't name it '$targetName' (${err.message}). It was kept as ${temp.name}.")
+                    }
+                    throw err
+                }
             }
             createdRef = null
 
@@ -1534,7 +1690,9 @@ class FileOperationEngine(
             true
         } catch (paused: OperationPausedException) {
             // Non-seekable provider (e.g., SAF): clean up partial output and mark for safe file-level restart.
-            createdRef?.let { withContext(NonCancellable) { runCatching { dstProvider.delete(it) } } }
+            if (!existingDeleted) {
+                createdRef?.let { withContext(NonCancellable) { runCatching { dstProvider.delete(it) } } }
+            }
             saveItemState(
                 state = state,
                 source = source,
@@ -1545,10 +1703,14 @@ class FileOperationEngine(
             )
             throw paused
         } catch (cancel: CancellationException) {
-            createdRef?.let { withContext(NonCancellable) { runCatching { dstProvider.delete(it) } } }
+            if (!existingDeleted) {
+                createdRef?.let { withContext(NonCancellable) { runCatching { dstProvider.delete(it) } } }
+            }
             throw cancel
         } catch (error: Throwable) {
-            createdRef?.let { runCatching { dstProvider.delete(it) } }
+            if (!existingDeleted) {
+                createdRef?.let { runCatching { dstProvider.delete(it) } }
+            }
             val reason = error.message ?: "Failed transferring '${source.name}'"
             state.recordFailure(OperationItemFailure(source.reference, source.name, reason))
             saveItemState(
@@ -1587,7 +1749,10 @@ class FileOperationEngine(
             val customName = decision.customName
             if (decision.resolution == ConflictResolution.RENAME && !customName.isNullOrBlank()) {
                 val validated = FileFormatters.validateFileName(customName).getOrNull()
-                if (validated != null) return validated to false
+                if (validated != null) {
+                    val unique = computeUniqueName(dstProvider, targetDirectory, source.copy(name = validated))
+                    return unique to false
+                }
             }
             decision.resolution
         }
@@ -1710,15 +1875,27 @@ class FileOperationEngine(
         source: FileEntry,
         existing: FileEntry,
     ): ConflictDecision = conflictMutex.withLock {
+        if (pauseFlags[operationId]?.get() == true) {
+            throw OperationPausedException(0L)
+        }
+        val prompt = ConflictPrompt(operationId, source, existing)
         val deferred = CompletableDeferred<ConflictDecision>()
-        pendingConflictDeferred = deferred
-        _pendingConflict.value = ConflictPrompt(operationId, source, existing)
+        val active = ActiveConflict(operationId, prompt.promptId, deferred)
+        synchronized(conflictStateLock) {
+            if (pauseFlags[operationId]?.get() == true) {
+                throw OperationPausedException(0L)
+            }
+            activeConflict = active
+            _pendingConflict.value = prompt
+        }
         try {
             deferred.await()
         } finally {
-            if (pendingConflictDeferred === deferred) {
-                pendingConflictDeferred = null
-                _pendingConflict.value = null
+            synchronized(conflictStateLock) {
+                if (activeConflict === active) {
+                    activeConflict = null
+                    _pendingConflict.value = null
+                }
             }
         }
     }
@@ -1731,9 +1908,9 @@ class FileOperationEngine(
     }
 
     /**
-     * Journals one item. Small files inside a folder are not journalled: they cost two database
-     * writes each, and a resume walks their folder again and keeps whatever already arrived intact
-     * (see [alreadyTransferred]). Top-level items and files big enough to resume mid-way always are.
+     * Journals one item. Small files inside a folder are not journalled unless they carry a temp
+     * reference or need pause/failure tracking: otherwise a resume walks their folder again and
+     * keeps whatever already arrived intact (see [findTransferredCopy]).
      */
     private suspend fun saveItemState(
         state: TransferCounters,
@@ -1748,7 +1925,10 @@ class FileOperationEngine(
     ) {
         val key = source.reference.stableKey
         val existing = state.journal[key] ?: state.resumeItems[key]?.let { JournalSlot(it.rowId, it.retryCount, it.verifiedChecksum) }
-        if (existing == null && key !in state.topLevelKeys && source.sizeBytes < JOURNAL_MIN_BYTES) return
+        val needsPersistence = tempReference != null ||
+            status == OperationStatus.PAUSED ||
+            status == OperationStatus.FAILED
+        if (existing == null && !needsPersistence && key !in state.topLevelKeys && source.sizeBytes < JOURNAL_MIN_BYTES) return
         val record = OperationItemRecord(
             rowId = existing?.rowId ?: 0L,
             operationId = state.operationId,
@@ -1795,11 +1975,14 @@ class FileOperationEngine(
 
         val journaled = state.resumeItems[source.reference.stableKey]
         val publishedByThisJob = journaled?.status == OperationStatus.COMPLETED &&
-            journaled.destinationReference?.stableKey == existing.reference.stableKey
+            journaled.destinationReference?.stableKey == existing.reference.stableKey &&
+            (state.checksumAlgorithm == ChecksumAlgorithm.NONE || !journaled.verifiedChecksum.isNullOrEmpty())
         val mtimeMatches = dstProvider.providerId == LocalStorageProvider.PROVIDER_ID &&
+            state.checksumAlgorithm == ChecksumAlgorithm.NONE &&
             source.lastModifiedEpochMs > 0L && existing.lastModifiedEpochMs > 0L &&
             abs(existing.lastModifiedEpochMs - source.lastModifiedEpochMs) <= MTIME_TOLERANCE_MS
-        // A copy can trust the timestamp it stamped; a move deletes the source next, so it compares bytes.
+        // A copy without checksum verification can trust the timestamp it stamped; a move or
+        // checksum-verified transfer compares bytes.
         val proven = publishedByThisJob ||
             (!state.durable && mtimeMatches) ||
             sameContent(srcProvider, source.reference, dstProvider, existing.reference, state.bufferSize)
@@ -1820,7 +2003,7 @@ class FileOperationEngine(
         dstProvider: StorageProvider,
         destination: StorageReference,
         bufferSize: Int,
-    ): Boolean = runCatching {
+    ): Boolean = runSuspendCatching {
         srcProvider.openInputStream(source).getOrThrow().use { a ->
             dstProvider.openInputStream(destination).getOrThrow().use { b ->
                 copier.streamsEqual(a, b, bufferSize)
@@ -1862,12 +2045,21 @@ class FileOperationEngine(
         var bytes = 0L
         // Depth first: the stack holds one folder's listing per level, not a whole level of the tree.
         val stack = ArrayDeque(sources.asReversed())
+        val visitedDirs = HashSet<String>()
         while (stack.isNotEmpty() && count < limit) {
             currentCoroutineContext().ensureActive()
             val entry = stack.removeLast()
             count++
             if (entry.isDirectory) {
                 val provider = providerLookup.providerFor(entry.reference.providerId)
+                if (provider is LocalStorageProvider) {
+                    val path = File(entry.reference.id).toPath()
+                    if (Files.isSymbolicLink(path)) continue
+                    val canonical = runCatching { path.toFile().canonicalPath }.getOrNull()
+                    if (canonical != null && !visitedDirs.add(canonical)) continue
+                } else {
+                    if (!visitedDirs.add(entry.reference.stableKey)) continue
+                }
                 val children = provider.listChildren(entry.reference, showHidden = true).getOrDefault(emptyList())
                 stack.addAll(children)
             } else {
@@ -1984,11 +2176,12 @@ class FileOperationEngine(
     }
 
     private fun emitProgress(state: TransferCounters, currentName: String) {
+        val nowNs = System.nanoTime()
+        if (state.lastEmitMonoNs != 0L && nowNs - state.lastEmitMonoNs < EMIT_INTERVAL_NS) return
+        state.lastEmitMonoNs = nowNs
         val now = System.currentTimeMillis()
-        if (now - state.lastEmitMs < EMIT_INTERVAL_MS) return
-        state.lastEmitMs = now
-        val elapsedSec = ((now - state.startedAtMs).coerceAtLeast(1L)) / 1000.0
-        val bps = (state.completedBytes / elapsedSec).toLong().coerceAtLeast(0L)
+        val elapsedSec = ((nowNs - state.startedMonoNs).coerceAtLeast(1_000_000L)) / 1_000_000_000.0
+        val bps = (state.sessionBytes / elapsedSec).toLong().coerceAtLeast(0L)
         publishProgress(
             OperationProgress(
                 operationId = state.operationId,
@@ -2012,8 +2205,12 @@ class FileOperationEngine(
 
     private fun publishProgress(progress: OperationProgress) {
         _activeOperations.update { list ->
-            val filtered = list.filterNot { it.operationId == progress.operationId }
-            listOf(progress) + filtered
+            val idx = list.indexOfFirst { it.operationId == progress.operationId }
+            if (idx >= 0) {
+                list.toMutableList().apply { set(idx, progress) }
+            } else {
+                listOf(progress) + list
+            }
         }
         notificationSink.onProgress(progress)
     }
@@ -2119,7 +2316,9 @@ class FileOperationEngine(
         val bufferSize: Int,
         /** Canonical paths of the local folders being walked right now, to stop at folder links that loop. */
         val openFolders: MutableSet<String> = HashSet(),
-        var lastEmitMs: Long = 0L,
+        val startedMonoNs: Long = System.nanoTime(),
+        var lastEmitMonoNs: Long = 0L,
+        var sessionBytes: Long = 0L,
     ) {
         // A job over millions of files keeps only the first entries of each list, so they can't fill the heap.
         val failures: MutableList<OperationItemFailure> = mutableListOf()
@@ -2149,7 +2348,7 @@ class FileOperationEngine(
         const val MAX_CONCURRENT_JOBS = 4
         const val JOURNAL_MIN_BYTES = 16L * 1024 * 1024
         const val MTIME_TOLERANCE_MS = 2_000L
-        const val EMIT_INTERVAL_MS = 150L
+        const val EMIT_INTERVAL_NS = 150L * 1_000_000L
         const val RESUME_CHECK_BYTES = 8L * 1024 * 1024
         const val MAX_PUBLISH_ATTEMPTS = 10_000
         const val TEMP_REF_PREFIX = "ref:"

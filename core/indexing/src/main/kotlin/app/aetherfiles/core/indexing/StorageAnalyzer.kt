@@ -37,18 +37,21 @@ class StorageAnalyzer @Inject constructor(
     private val indexer: FileIndexer,
 ) {
     suspend fun volumes(): List<AnalyzedVolume> = withContext(Dispatchers.IO) {
-        rootDiscoverer.discoverRoots().map { root ->
+        rootDiscoverer.discoverRoots().mapNotNull { root ->
             val path = root.directory.absolutePath
             val (total, free) = runCatching {
                 val stat = StatFs(path)
                 stat.totalBytes to stat.availableBytes
             }.getOrDefault(root.directory.totalSpace to root.directory.usableSpace)
+            if (total <= 0L) return@mapNotNull null
+            val used = (total - free).coerceAtLeast(0L)
+            val rawIndexed = dao.get(path)?.sizeBytes ?: 0L
             AnalyzedVolume(
                 path = path,
                 label = root.label,
                 totalBytes = total,
-                freeBytes = free,
-                indexedBytes = dao.get(path)?.sizeBytes ?: 0L,
+                freeBytes = free.coerceIn(0L, total),
+                indexedBytes = rawIndexed.coerceIn(0L, used),
             )
         }
     }
@@ -64,13 +67,14 @@ class StorageAnalyzer @Inject constructor(
                 .map { SizedEntry(it.toFileEntry(), it.sizeBytes, 0) }
         }
 
-    suspend fun categories(rootPath: String): List<CategoryShare> = withContext(Dispatchers.IO) {
-        dao.categoryUsage(rootPath).map {
-            CategoryShare(
-                category = runCatching { FileCategory.valueOf(it.category) }.getOrDefault(FileCategory.OTHER),
-                totalBytes = it.totalBytes,
-                fileCount = it.fileCount,
-            )
+    suspend fun categories(rootPath: String, includeHidden: Boolean = false): List<CategoryShare> =
+        withContext(Dispatchers.IO) {
+            dao.categoryUsage(rootPath, includeHidden).map {
+                CategoryShare(
+                    category = runCatching { FileCategory.valueOf(it.category) }.getOrDefault(FileCategory.OTHER),
+                    totalBytes = it.totalBytes,
+                    fileCount = it.fileCount,
+                )
+            }
         }
-    }
 }

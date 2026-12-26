@@ -7,6 +7,7 @@ import app.aetherfiles.core.archive.ArchiveEntryInfo
 import app.aetherfiles.core.archive.ArchiveException
 import app.aetherfiles.core.archive.ArchiveFormat
 import app.aetherfiles.core.indexing.FileIndexer
+import app.aetherfiles.core.model.FileChangeNotifier
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.operations.ToolJobRunner
@@ -50,6 +51,7 @@ class ArchiveViewerViewModel @Inject constructor(
     private val archiveEngine: ArchiveEngine,
     private val fileIndexer: FileIndexer,
     private val toolJobs: ToolJobRunner,
+    private val changeNotifier: FileChangeNotifier,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ArchiveViewerUiState())
@@ -85,7 +87,14 @@ class ArchiveViewerViewModel @Inject constructor(
         if (_uiState.value.isExtracting) return
 
         viewModelScope.launch {
-            _uiState.update { it.copy(isExtracting = true, extractProgressText = "Extracting…", passwordError = null) }
+            _uiState.update {
+                it.copy(
+                    isExtracting = true,
+                    needsPassword = false,
+                    extractProgressText = "Extracting…",
+                    passwordError = null,
+                )
+            }
             var destDir = parent
             runCatching {
                 toolJobs.run("Extract ${file.name}") {
@@ -94,7 +103,7 @@ class ArchiveViewerViewModel @Inject constructor(
                             FileFormatters.uniqueSibling(parent, archiveEngine.defaultExtractFolderName(file.name), isDirectory = true)
                         }
                     }
-                    archiveEngine.extract(file, destDir, password = pwd) { progress ->
+                    val count = archiveEngine.extract(file, destDir, password = pwd) { progress ->
                         val label = if (progress.totalEntries > 0) {
                             "Extracting ${progress.processedEntries} / ${progress.totalEntries} · ${progress.currentEntry}"
                         } else {
@@ -102,9 +111,15 @@ class ArchiveViewerViewModel @Inject constructor(
                         }
                         _uiState.update { it.copy(extractProgressText = label) }
                     }
+                    // Refresh index & browser inside the detached tool job so navigating away still updates listings.
+                    fileIndexer.refreshDirectory(parent.absolutePath)
+                    changeNotifier.notifyChanged(
+                        listOf(StorageReference(LocalStorageProvider.PROVIDER_ID, parent.absolutePath, parent.absolutePath)),
+                    )
+                    count
                 }
             }.onSuccess { count ->
-                parent.absolutePath.let(fileIndexer::refreshDirectory)
+                if (!passwordOverride.isNullOrEmpty()) currentPassword = passwordOverride
                 val ref = StorageReference(
                     providerId = LocalStorageProvider.PROVIDER_ID,
                     id = destDir.absolutePath,
@@ -138,6 +153,10 @@ class ArchiveViewerViewModel @Inject constructor(
                 }
             }
         }
+    }
+
+    fun requestPasswordPrompt() {
+        _uiState.update { it.copy(needsPassword = true, passwordError = null) }
     }
 
     fun dismissPasswordPrompt() {

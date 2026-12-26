@@ -79,7 +79,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -114,8 +117,12 @@ import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.model.ViewMode
 import app.aetherfiles.core.storage.hasFilePath
+import app.aetherfiles.core.storage.local.LocalStorageProvider
 import app.aetherfiles.core.storage.localFilePath
 import app.aetherfiles.feature.viewer.PdfLockUnlockDialog
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun BrowserScreen(
@@ -133,12 +140,25 @@ fun BrowserScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val palette = AetherTheme.palette
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
     var dualPaneRequested by remember(isWideScreen) { mutableStateOf(isWideScreen) }
     val showDualPane = isWideScreen && dualPaneRequested
 
-    var isSearchActive by remember { mutableStateOf(false) }
+    LaunchedEffect(showDualPane) {
+        if (!showDualPane && state.activePane != PaneId.PRIMARY) {
+            viewModel.setActivePane(PaneId.PRIMARY)
+        }
+    }
+
+    val effectiveActivePaneId = if (showDualPane) state.activePane else PaneId.PRIMARY
+    val activePane = state.pane(effectiveActivePaneId)
+
+    var isSearchActive by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(effectiveActivePaneId, activePane.currentDirectory) {
+        isSearchActive = activePane.folderFilter.isActive
+    }
     var showSortDialog by remember { mutableStateOf(false) }
     var createDialogState by remember { mutableStateOf<Pair<PaneId, Boolean>?>(null) }
     var renameDialogState by remember { mutableStateOf<Pair<PaneId, FileEntry>?>(null) }
@@ -147,9 +167,13 @@ fun BrowserScreen(
     var mergePdfsState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
     var imagesToPdfState by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
     val fileTools: (PaneId) -> FileTools = { paneId ->
+        val targetPane = state.pane(paneId)
+        val writable = targetPane.capabilities.canCreateChild ||
+            targetPane.currentDirectory?.providerId != LocalStorageProvider.PROVIDER_ID
         FileTools(
             isArchive = viewModel::isArchiveEntry,
             pdfLocked = viewModel::isPdfLocked,
+            canWriteOutput = writable,
             compress = { compressDialogState = paneId to it },
             extract = { extractDialogState = paneId to it },
             mergePdfs = { mergePdfsState = paneId to it },
@@ -187,22 +211,21 @@ fun BrowserScreen(
         viewModel.clearSnackbar()
     }
 
-    val activePane = state.pane(state.activePane)
     val selectedEntries = remember(activePane.visibleEntries, activePane.selectedKeys) { activePane.selectedEntries }
     val canBrowseLocal = state.permissionState?.canBrowseLocalDirectly == true
 
     val closeSearch: () -> Unit = {
         isSearchActive = false
         viewModel.recordSearch(activePane.folderFilter.query)
-        viewModel.clearCurrentFolderFilter(state.activePane)
+        viewModel.clearCurrentFolderFilter(effectiveActivePaneId)
     }
 
     // Back order: clear selection, close search, go to parent folder, then hand off to the app back stack.
-    BackHandler(enabled = !isDrawerOpen && (activePane.hasSelection || isSearchActive || activePane.canNavigateUp)) {
+    BackHandler(enabled = !isDrawerOpen && (selectedEntries.isNotEmpty() || isSearchActive || activePane.canNavigateUp)) {
         when {
-            activePane.hasSelection -> viewModel.clearSelection(state.activePane)
+            selectedEntries.isNotEmpty() -> viewModel.clearSelection(effectiveActivePaneId)
             isSearchActive -> closeSearch()
-            activePane.canNavigateUp -> viewModel.navigateUp(state.activePane)
+            activePane.canNavigateUp -> viewModel.navigateUp(effectiveActivePaneId)
         }
     }
 
@@ -212,7 +235,7 @@ fun BrowserScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         floatingActionButton = {
             val clipboard = state.clipboard
-            if (!activePane.hasSelection && (clipboard != null || activePane.capabilities.canCreateChild)) {
+            if (selectedEntries.isEmpty() && (clipboard != null || activePane.capabilities.canCreateChild)) {
                 if (clipboard != null) {
                     // Smart contextual quick-actions FAB when Copy / Cut is active
                     Column(
@@ -225,7 +248,7 @@ fun BrowserScreen(
                         ) {
                             if (activePane.capabilities.canCreateChild) {
                                 SmallFloatingActionButton(
-                                    onClick = { createDialogState = state.activePane to true },
+                                    onClick = { createDialogState = effectiveActivePaneId to true },
                                     containerColor = palette.surfaceElevated,
                                     contentColor = palette.inkPrimary,
                                 ) {
@@ -242,7 +265,7 @@ fun BrowserScreen(
                         }
                         if (activePane.capabilities.canCreateChild) {
                             ExtendedFloatingActionButton(
-                                onClick = { viewModel.pasteClipboardHere(state.activePane) },
+                                onClick = { viewModel.pasteClipboardHere(effectiveActivePaneId) },
                                 containerColor = palette.accent,
                                 contentColor = palette.accentOn,
                                 icon = { Icon(Icons.Outlined.ContentPaste, contentDescription = null) },
@@ -276,7 +299,7 @@ fun BrowserScreen(
                                 leadingIcon = { Icon(Icons.Outlined.CreateNewFolder, null, tint = palette.accent) },
                                 onClick = {
                                     showFabMenu = false
-                                    createDialogState = state.activePane to true
+                                    createDialogState = effectiveActivePaneId to true
                                 },
                             )
                             DropdownMenuItem(
@@ -284,7 +307,7 @@ fun BrowserScreen(
                                 leadingIcon = { Icon(Icons.AutoMirrored.Outlined.NoteAdd, null, tint = palette.accent) },
                                 onClick = {
                                     showFabMenu = false
-                                    createDialogState = state.activePane to false
+                                    createDialogState = effectiveActivePaneId to false
                                 },
                             )
                         }
@@ -294,22 +317,26 @@ fun BrowserScreen(
         },
     ) { innerPadding ->
         val share: (List<FileEntry>) -> Unit = { entries ->
-            val uris = entries.mapNotNull { viewModel.resolveShareableUri(it.reference) }
-            if (uris.isNotEmpty()) {
-                val shareIntent = if (uris.size == 1) {
-                    Intent(Intent.ACTION_SEND).apply {
-                        type = entries.first().mimeType ?: "*/*"
-                        putExtra(Intent.EXTRA_STREAM, uris.first())
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                } else {
-                    Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                        type = "*/*"
-                        putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
+            coroutineScope.launch {
+                val uris = withContext(Dispatchers.IO) {
+                    entries.mapNotNull { viewModel.resolveShareableUri(it.reference) }
                 }
-                runCatching { context.startActivity(Intent.createChooser(shareIntent, "Share via")) }
+                if (uris.isNotEmpty()) {
+                    val shareIntent = if (uris.size == 1) {
+                        Intent(Intent.ACTION_SEND).apply {
+                            type = entries.first().mimeType ?: "*/*"
+                            putExtra(Intent.EXTRA_STREAM, uris.first())
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                    } else {
+                        Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                            type = "*/*"
+                            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                    }
+                    runCatching { context.startActivity(Intent.createChooser(shareIntent, "Share via")) }
+                }
             }
         }
         Column(
@@ -317,18 +344,18 @@ fun BrowserScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            if (activePane.hasSelection) {
+            if (selectedEntries.isNotEmpty()) {
                 SelectionActionBar(
                     selected = selectedEntries,
                     showDualPaneActions = showDualPane,
-                    onClear = { viewModel.clearSelection(state.activePane) },
-                    onSelectAll = { viewModel.selectAll(state.activePane) },
-                    onCopy = { viewModel.copyToClipboard(state.activePane, selectedEntries) },
-                    onCut = { viewModel.cutToClipboard(state.activePane, selectedEntries) },
-                    onCopyOtherPane = { viewModel.transferSelectionToOtherPane(state.activePane, move = false) },
-                    onMoveOtherPane = { viewModel.transferSelectionToOtherPane(state.activePane, move = true) },
+                    onClear = { viewModel.clearSelection(effectiveActivePaneId) },
+                    onSelectAll = { viewModel.selectAll(effectiveActivePaneId) },
+                    onCopy = { viewModel.copyToClipboard(effectiveActivePaneId, selectedEntries) },
+                    onCut = { viewModel.cutToClipboard(effectiveActivePaneId, selectedEntries) },
+                    onCopyOtherPane = { viewModel.transferSelectionToOtherPane(effectiveActivePaneId, move = false) },
+                    onMoveOtherPane = { viewModel.transferSelectionToOtherPane(effectiveActivePaneId, move = true) },
                     onRename = {
-                        selectedEntries.singleOrNull()?.let { renameDialogState = state.activePane to it }
+                        selectedEntries.singleOrNull()?.let { renameDialogState = effectiveActivePaneId to it }
                     },
                     onProperties = {
                         selectedEntries.singleOrNull()?.let(viewModel::inspectProperties)
@@ -338,12 +365,12 @@ fun BrowserScreen(
                     },
                     isFavorite = selectedEntries.singleOrNull()?.reference?.stableKey in state.favoriteKeys,
                     onShare = { share(selectedEntries) },
-                    onDelete = { pendingTrash = state.activePane to selectedEntries },
+                    onDelete = { pendingTrash = effectiveActivePaneId to selectedEntries },
                     onSend = {
                         onSend(selectedEntries)
-                        viewModel.clearSelection(state.activePane)
+                        viewModel.clearSelection(effectiveActivePaneId)
                     },
-                    tools = fileTools(state.activePane),
+                    tools = fileTools(effectiveActivePaneId),
                 )
             } else if (isSearchActive) {
                 BrowserSearchBar(
@@ -351,7 +378,7 @@ fun BrowserScreen(
                     query = activePane.folderFilter.query,
                     recentSearches = state.recentSearches,
                     onOpenDrawer = onOpenDrawer,
-                    onQueryChange = { viewModel.updateFolderQuery(state.activePane, it) },
+                    onQueryChange = { viewModel.updateFolderQuery(effectiveActivePaneId, it) },
                     onSubmit = { viewModel.recordSearch(activePane.folderFilter.query) },
                     onClose = closeSearch,
                 )
@@ -364,7 +391,7 @@ fun BrowserScreen(
                     isWideScreen = isWideScreen,
                     dualPaneEnabled = showDualPane,
                     onOpenDrawer = onOpenDrawer,
-                    onNavigateUp = { viewModel.navigateUp(state.activePane) },
+                    onNavigateUp = { viewModel.navigateUp(effectiveActivePaneId) },
                     onOpenSearch = { isSearchActive = true },
                     onOpenSort = { showSortDialog = true },
                     onToggleViewMode = {
@@ -374,7 +401,7 @@ fun BrowserScreen(
                 )
             }
 
-            if (isSearchActive && activePane.folderFilter.isActive && !activePane.hasSelection) {
+            if (isSearchActive && activePane.folderFilter.isActive && selectedEntries.isEmpty()) {
                 SearchStatusLine(
                     matchCount = activePane.visibleEntries.size,
                     isSearching = activePane.isNestedSearching,
@@ -383,7 +410,7 @@ fun BrowserScreen(
             }
 
             activePane.listingCappedAt?.let { cap ->
-                if (!activePane.hasSelection) ListingCappedLine(cap)
+                if (selectedEntries.isEmpty()) ListingCappedLine(cap)
             }
 
             if (activePane.isNestedSearching) {
@@ -545,13 +572,6 @@ fun BrowserScreen(
         FilePropertiesDialog(
             metadata = meta,
             onDismiss = viewModel::dismissProperties,
-        )
-    }
-
-    state.pendingConflict?.let { conflict ->
-        ConflictResolutionDialog(
-            prompt = conflict,
-            onResolve = viewModel::resolveConflict,
         )
     }
 
@@ -881,6 +901,7 @@ private fun BrowserPaneContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(if (isActive) palette.surfacePrimary else palette.surfaceSecondary)
+                    .clickable(onClick = onFocusPane)
                     .padding(horizontal = AetherSpacing.sm, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -916,28 +937,49 @@ private fun BrowserPaneContent(
         val scrollMemory = remember { mutableMapOf<String, Pair<Int, Int>>() }
         var dragBaseSelection by remember { mutableStateOf(emptySet<String>()) }
         var dragAnchorKey by remember { mutableStateOf<String?>(null) }
+        var dragDeselecting by remember { mutableStateOf(false) }
         val onDragSelectStart: (String) -> Unit = { key ->
             onFocusPane()
             dragBaseSelection = pane.selectedKeys
             dragAnchorKey = key
-            onSetSelection(pane.selectedKeys + key)
+            dragDeselecting = key in pane.selectedKeys
+            onSetSelection(if (dragDeselecting) pane.selectedKeys - key else pane.selectedKeys + key)
         }
         val onDragSelectExtend: (String) -> Unit = { key ->
             dragAnchorKey?.let { anchor ->
-                onSetSelection(dragBaseSelection + keysBetween(pane.visibleEntries, anchor, key))
+                val range = keysBetween(pane.visibleEntries, anchor, key)
+                onSetSelection(if (dragDeselecting) dragBaseSelection - range else dragBaseSelection + range)
+            }
+        }
+
+        val focusableStateBox: @Composable (@Composable () -> Unit) -> Unit = { content ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onFocusPane,
+                    ),
+            ) {
+                content()
             }
         }
 
         when {
-            pane.isLoading && pane.visibleEntries.isEmpty() -> AetherLoadingState(message = "Reading folder...")
-            pane.isPermissionError && !canBrowseLocalDirectly -> AetherEmptyState(
-                title = "Storage access is off",
-                subtitle = "Aether Files needs All Files Access to show this folder.",
-                icon = Icons.Outlined.Lock,
-                actionLabel = "Turn On",
-                onActionClick = onGrantPermission,
-            )
-            pane.isPermissionError && canBrowseLocalDirectly -> {
+            pane.isLoading && pane.visibleEntries.isEmpty() -> focusableStateBox {
+                AetherLoadingState(message = "Reading folder...")
+            }
+            pane.isPermissionError && !canBrowseLocalDirectly -> focusableStateBox {
+                AetherEmptyState(
+                    title = "Storage access is off",
+                    subtitle = "Aether Files needs All Files Access to show this folder.",
+                    icon = Icons.Outlined.Lock,
+                    actionLabel = "Turn On",
+                    onActionClick = onGrantPermission,
+                )
+            }
+            pane.isPermissionError && canBrowseLocalDirectly -> focusableStateBox {
                 AetherEmptyState(
                     title = "Protected system folder",
                     subtitle = "Android restricts direct access to system app folders such as Android/data.",
@@ -946,19 +988,23 @@ private fun BrowserPaneContent(
                     onActionClick = if (pane.canNavigateUp) onNavigateUp else null,
                 )
             }
-            pane.errorMessage != null -> AetherErrorState(
-                title = "Unable to open folder",
-                message = pane.errorMessage,
-                onRetry = onRetry,
-            )
-            pane.visibleEntries.isEmpty() -> AetherEmptyState(
-                title = if (pane.folderFilter.isActive) "No matching items" else "This folder is empty",
-                subtitle = if (pane.folderFilter.isActive) {
-                    "Try adjusting your search or filter criteria."
-                } else {
-                    "Create a new folder or file, or open the left menu to switch storage."
-                },
-            )
+            pane.errorMessage != null -> focusableStateBox {
+                AetherErrorState(
+                    title = "Unable to open folder",
+                    message = pane.errorMessage,
+                    onRetry = onRetry,
+                )
+            }
+            pane.visibleEntries.isEmpty() -> focusableStateBox {
+                AetherEmptyState(
+                    title = if (pane.folderFilter.isActive) "No matching items" else "This folder is empty",
+                    subtitle = if (pane.folderFilter.isActive) {
+                        "Try adjusting your search or filter criteria."
+                    } else {
+                        "Create a new folder or file, or open the left menu to switch storage."
+                    },
+                )
+            }
             viewMode == ViewMode.LIST -> {
                 val listState = remember(folderKey) {
                     val (index, offset) = scrollMemory[folderKey] ?: (0 to 0)
@@ -1037,6 +1083,7 @@ private fun BrowserPaneContent(
                         FileGridTile(
                             entry = entry,
                             isSelected = entry.reference.stableKey in pane.selectedKeys,
+                            isFavorite = entry.reference.stableKey in favoriteKeys,
                             onClick = {
                                 onFocusPane()
                                 onEntryClick(entry)
@@ -1045,6 +1092,7 @@ private fun BrowserPaneContent(
                                 onFocusPane()
                                 onEntryLongClick(entry)
                             },
+                            actions = actions,
                         )
                     }
                 }
@@ -1070,6 +1118,7 @@ private class EntryActions(
 private class FileTools(
     val isArchive: (FileEntry) -> Boolean,
     val pdfLocked: suspend (FileEntry) -> Boolean?,
+    val canWriteOutput: Boolean,
     val compress: (List<FileEntry>) -> Unit,
     val extract: (List<FileEntry>) -> Unit,
     val mergePdfs: (List<FileEntry>) -> Unit,
@@ -1084,7 +1133,7 @@ private fun FileToolItems(entries: List<FileEntry>, tools: FileTools, close: () 
     val pdfLocked by produceState(initialValue = emptyMap<String, Boolean>(), pdfs) {
         value = buildMap { pdfs.forEach { pdf -> tools.pdfLocked(pdf)?.let { put(pdf.reference.stableKey, it) } } }
     }
-    fileToolsFor(entries, tools.isArchive, pdfLocked).forEach { tool ->
+    fileToolsFor(entries, tools.isArchive, pdfLocked, canWriteOutput = tools.canWriteOutput).forEach { tool ->
         val (label, icon) = when (tool) {
             FileTool.EXTRACT -> "Extract" to Icons.Outlined.Unarchive
             FileTool.COMPRESS -> "Compress to ZIP" to Icons.Outlined.FolderZip
@@ -1118,6 +1167,81 @@ private fun keysBetween(entries: List<FileEntry>, fromKey: String, toKey: String
 }
 
 @Composable
+private fun EntryOverflowMenu(
+    entry: FileEntry,
+    isFavorite: Boolean,
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    actions: EntryActions,
+) {
+    val palette = AetherTheme.palette
+    val menuAction: ((FileEntry) -> Unit) -> () -> Unit = { action ->
+        {
+            onDismiss()
+            action(entry)
+        }
+    }
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        containerColor = palette.surfaceElevated,
+    ) {
+        DropdownMenuItem(
+            text = { Text("Copy") },
+            leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
+            onClick = menuAction(actions.copy),
+        )
+        if (entry.capabilities.canDelete) {
+            DropdownMenuItem(
+                text = { Text("Cut / Move") },
+                leadingIcon = { Icon(Icons.Outlined.ContentCut, null) },
+                onClick = menuAction(actions.cut),
+            )
+        }
+        if (entry.reference.hasFilePath) {
+            DropdownMenuItem(
+                text = { Text("Send to nearby device") },
+                leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Send, null) },
+                onClick = menuAction(actions.send),
+            )
+        }
+        if (entry.capabilities.canRename) {
+            DropdownMenuItem(
+                text = { Text("Rename") },
+                leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, null) },
+                onClick = menuAction(actions.rename),
+            )
+        }
+        if (!entry.isDirectory) {
+            DropdownMenuItem(
+                text = { Text("Share") },
+                leadingIcon = { Icon(Icons.Outlined.Share, null) },
+                onClick = menuAction(actions.share),
+            )
+        }
+        DropdownMenuItem(
+            text = { Text(if (isFavorite) "Remove Favorite" else "Add to Favorites") },
+            leadingIcon = { Icon(if (isFavorite) Icons.Outlined.Star else Icons.Outlined.StarOutline, null) },
+            onClick = menuAction(actions.toggleFavorite),
+        )
+        DropdownMenuItem(
+            text = { Text("Properties") },
+            leadingIcon = { Icon(Icons.Outlined.Info, null) },
+            onClick = menuAction(actions.properties),
+        )
+        // Placed above async FileToolItems so late-arriving PDF lock checks never shift Delete under a tap.
+        if (entry.capabilities.canDelete) {
+            DropdownMenuItem(
+                text = { Text("Delete", color = palette.destructive) },
+                leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null, tint = palette.destructive) },
+                onClick = menuAction(actions.delete),
+            )
+        }
+        FileToolItems(listOf(entry), actions.tools, close = onDismiss)
+    }
+}
+
+@Composable
 private fun FileListRow(
     entry: FileEntry,
     isSelected: Boolean,
@@ -1128,12 +1252,6 @@ private fun FileListRow(
 ) {
     val palette = AetherTheme.palette
     var menuExpanded by remember { mutableStateOf(false) }
-    val menuAction: ((FileEntry) -> Unit) -> () -> Unit = { action ->
-        {
-            menuExpanded = false
-            action(entry)
-        }
-    }
     val detail = if (entry.isDirectory) {
         entry.childCount?.let { FileFormatters.count(it, "item") } ?: "Folder"
     } else {
@@ -1166,63 +1284,13 @@ private fun FileListRow(
         trailing = {
             Box {
                 AetherIconButton(Icons.Outlined.MoreVert, "Actions for ${entry.name}", { menuExpanded = true }, tint = palette.inkSecondary)
-                DropdownMenu(
+                EntryOverflowMenu(
+                    entry = entry,
+                    isFavorite = isFavorite,
                     expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                    containerColor = palette.surfaceElevated,
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Copy") },
-                        leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
-                        onClick = menuAction(actions.copy),
-                    )
-                    if (entry.capabilities.canDelete) {
-                        DropdownMenuItem(
-                            text = { Text("Cut / Move") },
-                            leadingIcon = { Icon(Icons.Outlined.ContentCut, null) },
-                            onClick = menuAction(actions.cut),
-                        )
-                    }
-                    if (entry.reference.hasFilePath) {
-                        DropdownMenuItem(
-                            text = { Text("Send to nearby device") },
-                            leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Send, null) },
-                            onClick = menuAction(actions.send),
-                        )
-                    }
-                    if (entry.capabilities.canRename) {
-                        DropdownMenuItem(
-                            text = { Text("Rename") },
-                            leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, null) },
-                            onClick = menuAction(actions.rename),
-                        )
-                    }
-                    if (!entry.isDirectory) {
-                        DropdownMenuItem(
-                            text = { Text("Share") },
-                            leadingIcon = { Icon(Icons.Outlined.Share, null) },
-                            onClick = menuAction(actions.share),
-                        )
-                    }
-                    FileToolItems(listOf(entry), actions.tools, close = { menuExpanded = false })
-                    DropdownMenuItem(
-                        text = { Text(if (isFavorite) "Remove Favorite" else "Add to Favorites") },
-                        leadingIcon = { Icon(if (isFavorite) Icons.Outlined.Star else Icons.Outlined.StarOutline, null) },
-                        onClick = menuAction(actions.toggleFavorite),
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Properties") },
-                        leadingIcon = { Icon(Icons.Outlined.Info, null) },
-                        onClick = menuAction(actions.properties),
-                    )
-                    if (entry.capabilities.canDelete) {
-                        DropdownMenuItem(
-                            text = { Text("Delete", color = palette.destructive) },
-                            leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null, tint = palette.destructive) },
-                            onClick = menuAction(actions.delete),
-                        )
-                    }
-                }
+                    onDismiss = { menuExpanded = false },
+                    actions = actions,
+                )
             }
         },
     )
@@ -1232,11 +1300,14 @@ private fun FileListRow(
 private fun FileGridTile(
     entry: FileEntry,
     isSelected: Boolean,
+    isFavorite: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    actions: EntryActions,
 ) {
     val palette = AetherTheme.palette
     val select = onLongClick
+    var menuExpanded by remember { mutableStateOf(false) }
     Surface(
         shape = AetherShapes.small,
         color = if (isSelected) palette.accentSubtle else palette.surfacePrimary,
@@ -1257,13 +1328,39 @@ private fun FileGridTile(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 AetherFileThumbnail(entry, entry.localFilePath)
-                if (isSelected) {
-                    Icon(
-                        imageVector = Icons.Outlined.CheckCircle,
-                        contentDescription = "Selected",
-                        tint = palette.accent,
-                        modifier = Modifier.size(20.dp),
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isFavorite) {
+                        Icon(
+                            imageVector = Icons.Outlined.Star,
+                            contentDescription = "Favorite",
+                            tint = palette.warmAccent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                    if (isSelected) {
+                        Icon(
+                            imageVector = Icons.Outlined.CheckCircle,
+                            contentDescription = "Selected",
+                            tint = palette.accent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    } else {
+                        Box {
+                            AetherIconButton(
+                                icon = Icons.Outlined.MoreVert,
+                                contentDescription = "Actions for ${entry.name}",
+                                onClick = { menuExpanded = true },
+                                tint = palette.inkSecondary,
+                            )
+                            EntryOverflowMenu(
+                                entry = entry,
+                                isFavorite = isFavorite,
+                                expanded = menuExpanded,
+                                onDismiss = { menuExpanded = false },
+                                actions = actions,
+                            )
+                        }
+                    }
                 }
             }
             Text(
@@ -1282,6 +1379,7 @@ private fun FileGridTile(
                 style = MaterialTheme.typography.labelSmall,
                 color = palette.inkSecondary,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

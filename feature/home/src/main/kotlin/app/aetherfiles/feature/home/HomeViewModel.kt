@@ -14,16 +14,22 @@ import app.aetherfiles.core.model.OperationProgress
 import app.aetherfiles.core.model.PermissionState
 import app.aetherfiles.core.model.StorageLocation
 import app.aetherfiles.core.model.StorageReference
+import app.aetherfiles.core.model.runSuspendCatching
+import app.aetherfiles.core.nearby.NearbyController
+import app.aetherfiles.core.nearby.NearbyState
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.storage.StorageRegistry
 import app.aetherfiles.core.storage.local.LocalStorageProvider
 import app.aetherfiles.core.storage.permissions.PermissionCoordinator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
@@ -38,6 +44,7 @@ data class HomeUiState(
     val recentFiles: List<FileEntry> = emptyList(),
     val favorites: List<FavoriteLocation> = emptyList(),
     val activeOperations: List<OperationProgress> = emptyList(),
+    val nearbyState: NearbyState = NearbyState(),
     val clipboard: FileClipboard? = null,
     val permissionState: PermissionState? = null,
     val statusBanner: String? = null,
@@ -45,10 +52,12 @@ data class HomeUiState(
     val updateDismissed: Boolean = false,
 )
 
+@OptIn(FlowPreview::class)
 @HiltViewModel
 class HomeViewModel @Inject constructor(
     private val storageRegistry: StorageRegistry,
     private val operationEngine: FileOperationEngine,
+    private val nearbyController: NearbyController,
     private val permissionCoordinator: PermissionCoordinator,
     private val updateManager: AppUpdateManager,
     private val changeNotifier: FileChangeNotifier,
@@ -58,8 +67,13 @@ class HomeViewModel @Inject constructor(
     private val _recentFiles = MutableStateFlow<List<FileEntry>>(emptyList())
     private val _isLoading = MutableStateFlow(true)
     private val _statusBanner = MutableStateFlow<String?>(null)
+    private var refreshJob: Job? = null
 
-    private val recentFiles = combine(storageRegistry.observeRecentFiles(), _recentFiles, changeNotifier.changes.onStart { emit(FileChange(emptySet())) }) { opened, newest, _ ->
+    private val recentFiles = combine(
+        storageRegistry.observeRecentFiles(),
+        _recentFiles,
+        changeNotifier.changes.onStart { emit(FileChange(emptySet())) },
+    ) { opened, newest, _ ->
         opened.filter { it.reference.providerId != LocalStorageProvider.PROVIDER_ID || File(it.reference.id).exists() }
             .ifEmpty { newest }
     }.flowOn(Dispatchers.IO)
@@ -72,14 +86,23 @@ class HomeViewModel @Inject constructor(
         combine(_isLoading, _locations, recentFiles, _statusBanner) { loading, locs, recents, banner ->
             Quad(loading, locs, recents, banner)
         },
-        combine(storageRegistry.observeFavorites(), operationEngine.activeOperations, operationEngine.clipboard) { favs, ops, clip ->
-            Triple(favs, ops, clip)
+        combine(
+            storageRegistry.observeFavorites(),
+            operationEngine.activeOperations,
+            operationEngine.clipboard,
+            nearbyController.state,
+        ) { favs, ops, clip, nearby ->
+            Quad(favs, ops, clip, nearby)
         },
         permissionCoordinator.state,
         updatePair,
     ) { base, opsGroup, perms, (uState, dismissedVer) ->
         val primary = base.second.firstOrNull { it.isPrimary } ?: base.second.firstOrNull()
-        val offerVersion = (uState as? AppUpdateState.Available)?.info?.version
+        val offerVersion = when (uState) {
+            is AppUpdateState.Available -> uState.info.version
+            is AppUpdateState.Error -> uState.retryInfo?.version
+            else -> null
+        }
         HomeUiState(
             isLoading = base.first,
             storageLocations = base.second,
@@ -88,6 +111,7 @@ class HomeViewModel @Inject constructor(
             favorites = opsGroup.first,
             activeOperations = opsGroup.second,
             clipboard = opsGroup.third,
+            nearbyState = opsGroup.fourth,
             permissionState = perms,
             statusBanner = base.fourth,
             updateState = uState,
@@ -102,16 +126,19 @@ class HomeViewModel @Inject constructor(
     init {
         refresh()
         viewModelScope.launch {
-            changeNotifier.changes.collect { refresh(silent = true) }
+            changeNotifier.changes
+                .debounce(CHANGE_DEBOUNCE_MS)
+                .collect { refresh(silent = true) }
         }
     }
 
     fun refresh(silent: Boolean = false) {
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             if (!silent) _isLoading.value = true
             permissionCoordinator.refresh()
-            _locations.value = runCatching { storageRegistry.listAllLocations() }.getOrDefault(emptyList())
-            _recentFiles.value = runCatching { storageRegistry.mediaStoreProvider.queryRecentFiles(5) }
+            _locations.value = runSuspendCatching { storageRegistry.listAllLocations() }.getOrDefault(emptyList())
+            _recentFiles.value = runSuspendCatching { storageRegistry.mediaStoreProvider.queryRecentFiles(5) }
                 .getOrDefault(emptyList())
             _isLoading.value = false
         }
@@ -135,4 +162,8 @@ class HomeViewModel @Inject constructor(
     fun runtimeMediaPermissions() = permissionCoordinator.runtimeMediaPermissionsToRequest()
 
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    private companion object {
+        const val CHANGE_DEBOUNCE_MS = 250L
+    }
 }

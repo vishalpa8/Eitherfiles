@@ -9,6 +9,8 @@ internal class DecodedText(val text: String, val charset: Charset, val bom: Byte
 
 internal object TextDecoding {
     private val UTF8_BOM = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+    private val UTF32LE_BOM = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x00, 0x00)
+    private val UTF32BE_BOM = byteArrayOf(0x00, 0x00, 0xFE.toByte(), 0xFF.toByte())
     private val UTF16LE_BOM = byteArrayOf(0xFF.toByte(), 0xFE.toByte())
     private val UTF16BE_BOM = byteArrayOf(0xFE.toByte(), 0xFF.toByte())
     private const val SNIFF_BYTES = 4096
@@ -22,7 +24,11 @@ internal object TextDecoding {
         val start = bom.size
         var end = length
         if (truncated) {
-            end = if (charset == Charsets.UTF_8) utf8SafeEnd(bytes, start, end) else utf16SafeEnd(bytes, start, end, charset)
+            end = when (charset) {
+                Charsets.UTF_8 -> utf8SafeEnd(bytes, start, end)
+                Charsets.UTF_32LE, Charsets.UTF_32BE -> end - (end - start) % 4
+                else -> utf16SafeEnd(bytes, start, end, charset)
+            }
         }
         val count = (end - start).coerceAtLeast(0)
         val text = charset.newDecoder()
@@ -45,6 +51,8 @@ internal object TextDecoding {
         fun startsWith(prefix: ByteArray) = length >= prefix.size && prefix.indices.all { bytes[it] == prefix[it] }
         return when {
             startsWith(UTF8_BOM) -> Charsets.UTF_8 to UTF8_BOM
+            startsWith(UTF32LE_BOM) -> Charsets.UTF_32LE to UTF32LE_BOM
+            startsWith(UTF32BE_BOM) -> Charsets.UTF_32BE to UTF32BE_BOM
             startsWith(UTF16LE_BOM) -> Charsets.UTF_16LE to UTF16LE_BOM
             startsWith(UTF16BE_BOM) -> Charsets.UTF_16BE to UTF16BE_BOM
             else -> sniffUtf16(bytes, length) to ByteArray(0)

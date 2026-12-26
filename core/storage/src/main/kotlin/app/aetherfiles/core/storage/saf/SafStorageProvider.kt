@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
+import android.webkit.MimeTypeMap
 import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
 import app.aetherfiles.core.database.dao.SafGrantDao
@@ -19,6 +20,7 @@ import app.aetherfiles.core.model.StorageLocation
 import app.aetherfiles.core.model.StorageProvider
 import app.aetherfiles.core.model.StorageProviderType
 import app.aetherfiles.core.model.StorageReference
+import app.aetherfiles.core.model.runSuspendCatching
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -42,7 +44,7 @@ class SafStorageProvider @Inject constructor(
     override val providerType: StorageProviderType = StorageProviderType.SAF
 
     suspend fun registerTreeGrant(treeUri: Uri): Result<StorageLocation> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             runCatching {
                 context.contentResolver.takePersistableUriPermission(treeUri, flags)
@@ -79,9 +81,9 @@ class SafStorageProvider @Inject constructor(
     }
 
     override suspend fun listLocations(): List<StorageLocation> = withContext(Dispatchers.IO) {
-        val persistedSet = context.contentResolver.persistedUriPermissions
-            .map { it.uri.toString() }
-            .toSet()
+        val persistedSet = runCatching {
+            context.contentResolver.persistedUriPermissions.map { it.uri.toString() }.toSet()
+        }.getOrNull() ?: return@withContext emptyList()
 
         val saved = safGrantDao.getAll()
         val locations = mutableListOf<StorageLocation>()
@@ -91,12 +93,16 @@ class SafStorageProvider @Inject constructor(
                 safGrantDao.deleteByUri(grant.treeUri)
                 continue
             }
-            val uri = grant.treeUri.toUri()
-            val rootDoc = DocumentFile.fromTreeUri(context, uri)
-            // An unmounted SD card or USB drive is unreadable for now only; the grant still holds,
-            // so keep it and show the folder again once the volume is back.
-            if (rootDoc == null || !rootDoc.exists() || !rootDoc.canRead()) continue
-            locations += toStorageLocation(uri, rootDoc, grant.label)
+            // Isolate per-grant resolution so one crashed/uninstalled document provider never hides all others.
+            runCatching {
+                val uri = grant.treeUri.toUri()
+                val rootDoc = DocumentFile.fromTreeUri(context, uri)
+                // An unmounted SD card or USB drive is unreadable for now only; the grant still holds,
+                // so keep it and show the folder again once the volume is back.
+                if (rootDoc != null && rootDoc.exists() && rootDoc.canRead()) {
+                    locations += toStorageLocation(uri, rootDoc, grant.label)
+                }
+            }
         }
         locations
     }
@@ -201,9 +207,10 @@ class SafStorageProvider @Inject constructor(
 
     override suspend fun resolveChild(parent: StorageReference, name: String): StorageReference? =
         withContext(Dispatchers.IO) {
+            val validated = FileFormatters.checkFileName(name).getOrNull() ?: return@withContext null
             val parentDoc = resolveDocument(parent) ?: return@withContext null
-            val childUri = runCatching { findChildUri(parentDoc.uri, name) }.getOrNull() ?: return@withContext null
-            encodeReference(extractTreeUri(parent.id), childUri, "${parent.displayPath}/$name")
+            val childUri = runCatching { findChildUri(parentDoc.uri, validated) }.getOrNull() ?: return@withContext null
+            encodeReference(extractTreeUri(parent.id), childUri, "${parent.displayPath}/$validated")
         }
 
     /**
@@ -211,7 +218,7 @@ class SafStorageProvider @Inject constructor(
      * child's name separately, which is thousands of round trips in a large folder.
      */
     private fun findChildUri(parentUri: Uri, name: String): Uri? {
-        externalStorageChild(parentUri, name)?.let { return it.getOrNull() }
+        externalStorageChild(parentUri, name)?.let { return it.getOrThrow() }
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
             parentUri,
             DocumentsContract.getDocumentId(parentUri),
@@ -242,12 +249,26 @@ class SafStorageProvider @Inject constructor(
         if (':' !in parentId) return null
         val childId = if (parentId.endsWith(':')) "$parentId$name" else "$parentId/$name"
         val childUri = DocumentsContract.buildDocumentUriUsingTree(parentUri, childId)
-        return Result.success(
-            runCatching {
-                context.contentResolver.query(childUri, arrayOf(Document.COLUMN_DOCUMENT_ID), null, null, null)
-                    ?.use { if (it.moveToFirst()) childUri else null }
-            }.getOrNull(),
-        )
+        return try {
+            val resolved = context.contentResolver.query(childUri, arrayOf(Document.COLUMN_DOCUMENT_ID), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val returnedId = cursor.getString(0)
+                        if (!returnedId.isNullOrEmpty()) {
+                            DocumentsContract.buildDocumentUriUsingTree(parentUri, returnedId)
+                        } else {
+                            childUri
+                        }
+                    } else {
+                        null
+                    }
+                }
+            Result.success(resolved)
+        } catch (sec: SecurityException) {
+            Result.failure(sec)
+        } catch (_: Exception) {
+            Result.success(null)
+        }
     }
 
     override suspend fun createDirectory(parent: StorageReference, name: String): Result<FileEntry> =
@@ -274,7 +295,11 @@ class SafStorageProvider @Inject constructor(
             val validated = FileFormatters.checkFileName(name).getOrThrow()
             val parentDoc = resolveDocument(parent)
                 ?: throw SecurityException("Parent SAF folder is no longer accessible.")
-            val created = parentDoc.createFile(mimeType, validated)
+            if (findChildUri(parentDoc.uri, validated) != null) {
+                throw IOException("A file named '$validated' already exists.")
+            }
+            val effectiveMime = inferMimeType(validated, mimeType)
+            val created = parentDoc.createFile(effectiveMime, validated)
                 ?: throw IOException("Storage provider failed to create file '$validated'.")
             // Providers may add an extension for the MIME type, but "name (1)" means the name was taken.
             val actual = created.name
@@ -286,6 +311,15 @@ class SafStorageProvider @Inject constructor(
         }
     }
 
+    private fun inferMimeType(name: String, requested: String): String {
+        if (requested.isNotBlank() && requested != "application/octet-stream") return requested
+        val ext = FileFormatters.extractExtension(name, isDirectory = false)
+        if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
+        }
+        return requested.ifBlank { "application/octet-stream" }
+    }
+
     override suspend fun rename(reference: StorageReference, newName: String): Result<FileEntry> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -293,7 +327,12 @@ class SafStorageProvider @Inject constructor(
                 val doc = resolveDocument(reference)
                     ?: throw SecurityException("Document is no longer accessible.")
                 val oldName = doc.name
-                if (oldName == validated) return@runCatching toFileEntry(doc, extractTreeUri(reference.id), parent = null)
+                val parentPath = reference.displayPath.substringBeforeLast('/', missingDelimiterValue = "")
+                if (oldName == validated) {
+                    val entry = toFileEntry(doc, extractTreeUri(reference.id), parent = null)
+                    val displayPath = if (parentPath.isEmpty()) entry.name else "$parentPath/${entry.name}"
+                    return@runCatching entry.copy(reference = entry.reference.copy(displayPath = displayPath))
+                }
                 if (!doc.renameTo(validated)) {
                     throw IOException("Storage provider declined rename to '$validated'.")
                 }
@@ -304,7 +343,6 @@ class SafStorageProvider @Inject constructor(
                     throw IOException("An item named '$validated' already exists.")
                 }
                 val entry = toFileEntry(doc, extractTreeUri(reference.id), parent = null)
-                val parentPath = reference.displayPath.substringBeforeLast('/', missingDelimiterValue = "")
                 val displayPath = if (parentPath.isEmpty()) entry.name else "$parentPath/${entry.name}"
                 entry.copy(reference = entry.reference.copy(displayPath = displayPath))
             }
@@ -354,10 +392,17 @@ class SafStorageProvider @Inject constructor(
         }
     }
 
-    private fun isEmptyDocument(uri: Uri): Boolean =
-        context.contentResolver.query(uri, arrayOf(Document.COLUMN_SIZE), null, null, null)?.use { c ->
-            c.moveToFirst() && !c.isNull(0) && c.getLong(0) == 0L
-        } == true
+    private fun isEmptyDocument(uri: Uri): Boolean {
+        val fromQuery = runCatching {
+            context.contentResolver.query(uri, arrayOf(Document.COLUMN_SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) == 0L else null
+            }
+        }.getOrNull()
+        if (fromQuery != null) return fromQuery
+        return runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length == 0L }
+        }.getOrNull() == true
+    }
 
     override suspend fun capabilitiesOf(reference: StorageReference): FileCapabilities =
         withContext(Dispatchers.IO) {
@@ -443,8 +488,14 @@ class SafStorageProvider @Inject constructor(
 
     private fun resolveDocument(reference: StorageReference): DocumentFile? {
         val docUri = extractDocumentUri(reference.id)
-        return DocumentFile.fromTreeUri(context, docUri)
-            ?: DocumentFile.fromSingleUri(context, docUri)
+        return runCatching { DocumentFile.fromTreeUri(context, docUri) }.getOrNull()
+            ?: runCatching { DocumentFile.fromSingleUri(context, docUri) }.getOrNull()
+    }
+
+    fun rootReferenceFor(treeUri: String, label: String): StorageReference {
+        val docUri = runCatching { DocumentFile.fromTreeUri(context, treeUri.toUri())?.uri }.getOrNull()
+            ?: treeUri.toUri()
+        return encodeReference(treeUri, docUri, label)
     }
 
     private fun encodeReference(treeUri: String, docUri: Uri, displayPath: String): StorageReference =

@@ -48,14 +48,14 @@ data class FileIndexEntity(
 
         /**
          * The [syncedMtimeMs] to record for a folder whose mtime was [mtimeMs] before it was listed
-         * at [listedAtMs]. A change right after a listing can keep the same coarse mtime, so a folder
-         * modified too recently is recorded as unsynced.
+         * at [listedAtMs]. A change right after a listing can keep the same coarse mtime, and a
+         * future-dated mtime can't be trusted to have settled, so both are recorded as unsynced.
          */
         fun syncedMtime(mtimeMs: Long, listedAtMs: Long): Long =
-            if (listedAtMs - mtimeMs >= SETTLE_MS) mtimeMs else UNSYNCED
+            if (mtimeMs > 0L && listedAtMs - mtimeMs >= SETTLE_MS) mtimeMs else UNSYNCED
 
         fun isListingCurrent(syncedMtimeMs: Long, mtimeMs: Long): Boolean =
-            syncedMtimeMs != UNSYNCED && syncedMtimeMs == mtimeMs
+            syncedMtimeMs > 0L && syncedMtimeMs == mtimeMs
     }
 }
 

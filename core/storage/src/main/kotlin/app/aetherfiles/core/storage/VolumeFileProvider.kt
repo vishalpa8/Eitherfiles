@@ -9,9 +9,9 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import app.aetherfiles.core.model.FileFormatters
 import java.io.File
 import java.io.FileNotFoundException
-import java.util.Locale
 
 /**
  * Read-only access to files on SD cards and USB drives for "Open with" and Share. FileProvider's
@@ -43,8 +43,13 @@ class VolumeFileProvider : ContentProvider() {
     }
 
     override fun getType(uri: Uri): String {
-        val extension = fileFor(uri)?.extension?.lowercase(Locale.ROOT).orEmpty()
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
+        val name = fileFor(uri)?.name ?: return "application/octet-stream"
+        val extension = FileFormatters.extractExtension(name, isDirectory = false)
+        return if (extension.isEmpty()) {
+            "application/octet-stream"
+        } else {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
+        }
     }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
@@ -61,13 +66,22 @@ class VolumeFileProvider : ContentProvider() {
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int =
         throw UnsupportedOperationException()
 
+    private fun fileFor(uri: Uri): File? {
+        val path = uri.path ?: return null
+        val file = runCatching { File(path).canonicalFile }.getOrNull() ?: return null
+        val pkg = context?.packageName
+        if (pkg != null && isOwnAppDataPath(file.path, pkg)) return null
+        return file.takeIf { it.path.startsWith(VOLUMES_ROOT) && it.isFile }
+    }
+
     companion object {
         private const val AUTHORITY_SUFFIX = ".volumefiles"
         private const val VOLUMES_ROOT = "/storage/"
 
         fun uriFor(context: Context, file: File): Uri? {
             val canonical = runCatching { file.canonicalFile }.getOrNull() ?: return null
-            if (!canonical.path.startsWith(VOLUMES_ROOT)) return null
+            if (!canonical.path.startsWith(VOLUMES_ROOT) || !canonical.isFile) return null
+            if (isOwnAppDataPath(canonical.path, context.packageName)) return null
             return Uri.Builder()
                 .scheme("content")
                 .authority(context.packageName + AUTHORITY_SUFFIX)
@@ -75,10 +89,9 @@ class VolumeFileProvider : ContentProvider() {
                 .build()
         }
 
-        private fun fileFor(uri: Uri): File? {
-            val path = uri.path ?: return null
-            val file = runCatching { File(path).canonicalFile }.getOrNull() ?: return null
-            return file.takeIf { it.path.startsWith(VOLUMES_ROOT) && it.isFile }
+        private fun isOwnAppDataPath(canonicalPath: String, packageName: String): Boolean {
+            val marker = "/Android/data/$packageName"
+            return canonicalPath.contains("$marker/") || canonicalPath.endsWith(marker)
         }
     }
 }

@@ -31,9 +31,6 @@ import app.aetherfiles.core.designsystem.components.AetherTextButton
 import app.aetherfiles.core.designsystem.components.AetherTextField
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
-import app.aetherfiles.core.model.ConflictDecision
-import app.aetherfiles.core.model.ConflictPrompt
-import app.aetherfiles.core.model.ConflictResolution
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.FileMetadata
@@ -103,11 +100,17 @@ internal fun ToolOutputDialog(
     var name by remember { mutableStateOf(defaultName) }
     var password by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
-    val nameError = remember(name) {
-        if (name.isBlank()) null else FileFormatters.validateFileName(name.trim()).exceptionOrNull()?.message
+    var submitted by remember { mutableStateOf(false) }
+    val trimmed = name.trim()
+    val nameError = remember(trimmed, extension) {
+        when {
+            trimmed.isEmpty() -> null
+            trimmed.equals(".$extension", ignoreCase = true) -> "Enter a file name before .$extension."
+            else -> FileFormatters.validateFileName(trimmed).exceptionOrNull()?.message
+        }
     }
     val mismatch = confirmPassword.isNotEmpty() && password != confirmPassword
-    val canConfirm = name.isNotBlank() && nameError == null && (password.isEmpty() || password == confirmPassword)
+    val canConfirm = !submitted && trimmed.isNotEmpty() && nameError == null && (password.isEmpty() || password == confirmPassword)
 
     AetherDialog(
         onDismissRequest = onDismiss,
@@ -121,7 +124,14 @@ internal fun ToolOutputDialog(
                     isError = nameError != null,
                     supportingText = nameError,
                 )
-                AetherPasswordField(value = password, onValueChange = { password = it }, label = "Password (optional)")
+                AetherPasswordField(
+                    value = password,
+                    onValueChange = {
+                        password = it
+                        if (it.isEmpty()) confirmPassword = ""
+                    },
+                    label = "Password (optional)",
+                )
                 if (password.isNotEmpty()) {
                     AetherPasswordField(
                         value = confirmPassword,
@@ -136,7 +146,12 @@ internal fun ToolOutputDialog(
         confirmButton = {
             AetherButton(
                 enabled = canConfirm,
-                onClick = { onConfirm(name.trim(), password.takeIf { it.isNotEmpty() }) },
+                onClick = {
+                    if (!submitted) {
+                        submitted = true
+                        onConfirm(trimmed, password.takeIf { it.isNotEmpty() })
+                    }
+                },
             ) { Text(confirmLabel) }
         },
         dismissButton = { AetherCancelButton(onClick = onDismiss) },
@@ -156,13 +171,24 @@ private fun NameDialog(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
+    var submitted by remember { mutableStateOf(false) }
     AetherDialog(
         onDismissRequest = onDismiss,
         title = { Text(title, color = AetherTheme.palette.inkPrimary) },
         text = {
             AetherTextField(value = name, onValueChange = onNameChange, label = label, isError = error != null, supportingText = error)
         },
-        confirmButton = { AetherButton(enabled = canConfirm, onClick = onConfirm) { Text(confirmLabel) } },
+        confirmButton = {
+            AetherButton(
+                enabled = canConfirm && !submitted,
+                onClick = {
+                    if (!submitted) {
+                        submitted = true
+                        onConfirm()
+                    }
+                },
+            ) { Text(confirmLabel) }
+        },
         dismissButton = { AetherCancelButton(onClick = onDismiss) },
     )
 }
@@ -282,76 +308,6 @@ private fun PropertyRow(label: String, value: String) {
         Text(text = label, style = MaterialTheme.typography.labelSmall, color = palette.inkMuted)
         Text(text = value, style = MaterialTheme.typography.bodySmall, color = palette.inkPrimary)
     }
-}
-
-@Composable
-internal fun ConflictResolutionDialog(
-    prompt: ConflictPrompt,
-    onResolve: (ConflictDecision) -> Unit,
-) {
-    val palette = AetherTheme.palette
-    var applyToAll by remember(prompt.operationId, prompt.sourceEntry.name) { mutableStateOf(false) }
-    var customName by remember(prompt.operationId, prompt.sourceEntry.name) {
-        mutableStateOf(prompt.sourceEntry.name)
-    }
-    val customNameError = remember(customName) {
-        if (customName.isBlank()) null else FileFormatters.validateFileName(customName).exceptionOrNull()?.message
-    }
-    val decide: (ConflictResolution) -> Unit = { onResolve(ConflictDecision(it, applyToAll = applyToAll)) }
-
-    AetherDialog(
-        onDismissRequest = { onResolve(ConflictDecision(ConflictResolution.SKIP)) },
-        title = { Text("Item already exists", color = palette.inkPrimary) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
-                Text(
-                    text = "\"${prompt.sourceEntry.name}\" already exists in the destination folder.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = palette.inkPrimary,
-                )
-                Text(
-                    text = "Source: ${FileFormatters.formatBytes(prompt.sourceEntry.sizeBytes)} · " +
-                        "Existing: ${FileFormatters.formatBytes(prompt.existingTarget.sizeBytes)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.inkSecondary,
-                )
-                AetherTextField(
-                    value = customName,
-                    onValueChange = { customName = it },
-                    label = "Custom name (optional)",
-                    isError = customNameError != null,
-                    supportingText = customNameError,
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = applyToAll, onCheckedChange = { applyToAll = it })
-                    Text("Apply to remaining conflicts", style = MaterialTheme.typography.bodySmall, color = palette.inkPrimary)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
-                    AetherButton(modifier = Modifier.weight(1f), onClick = { decide(ConflictResolution.KEEP_BOTH) }) {
-                        Text("Keep both")
-                    }
-                    AetherOutlinedButton(modifier = Modifier.weight(1f), onClick = { decide(ConflictResolution.SKIP) }) {
-                        Text("Skip", color = palette.inkPrimary)
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
-                    AetherOutlinedButton(
-                        modifier = Modifier.weight(1f),
-                        enabled = customName.isNotBlank() && customName.trim() != prompt.sourceEntry.name && customNameError == null,
-                        onClick = {
-                            onResolve(ConflictDecision(resolution = ConflictResolution.RENAME, customName = customName.trim()))
-                        },
-                    ) { Text("Rename", color = palette.accent) }
-                    AetherButton(
-                        modifier = Modifier.weight(1f),
-                        colors = AetherButtonDefaults.destructiveColors(),
-                        onClick = { decide(ConflictResolution.REPLACE) },
-                    ) { Text("Replace") }
-                }
-            }
-        },
-        confirmButton = {},
-    )
 }
 
 @Composable

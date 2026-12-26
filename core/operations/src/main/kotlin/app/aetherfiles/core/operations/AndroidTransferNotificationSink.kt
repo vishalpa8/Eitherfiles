@@ -30,10 +30,13 @@ class AndroidTransferNotificationSink @Inject constructor(
     @ApplicationContext private val context: Context,
 ) : TransferNotificationSink {
 
-    private val lastNotifiedMs = ConcurrentHashMap<String, Long>()
+    private val stateLock = Any()
+    private val lastNotifiedMonoMs = HashMap<String, Long>()
+    private val lastStatus = HashMap<String, OperationStatus>()
+    private val terminalIds = LinkedHashSet<String>()
 
     // Hashing operation ids into a small range let two transfers share (and overwrite) one notification.
-    private val notificationIds = ConcurrentHashMap<String, Int>()
+    private val notificationIds = HashMap<String, Int>()
     private val nextNotificationId = AtomicInteger(FIRST_NOTIFICATION_ID)
 
     private val openAppIntent: PendingIntent? by lazy {
@@ -63,11 +66,22 @@ class AndroidTransferNotificationSink @Inject constructor(
     }
 
     override fun onProgress(progress: OperationProgress) {
+        if (isInstantType(progress.type)) return
         if (!canPostNotifications()) return
-        val now = System.currentTimeMillis()
-        val prev = lastNotifiedMs[progress.operationId] ?: 0L
-        if (now - prev < NOTIFY_THROTTLE_MS && progress.status == OperationStatus.RUNNING) return
-        lastNotifiedMs[progress.operationId] = now
+        val notifId = synchronized(stateLock) {
+            if (progress.operationId in terminalIds) return
+            val now = System.nanoTime() / 1_000_000L
+            val prevMs = lastNotifiedMonoMs[progress.operationId]
+            val prevStatus = lastStatus[progress.operationId]
+            if (prevMs != null && prevStatus == progress.status && progress.status == OperationStatus.RUNNING &&
+                now - prevMs < NOTIFY_THROTTLE_MS
+            ) {
+                return
+            }
+            lastNotifiedMonoMs[progress.operationId] = now
+            lastStatus[progress.operationId] = progress.status
+            notificationIdForLocked(progress.operationId)
+        }
 
         val pct = (progress.fraction * 100).toInt().coerceIn(0, 100)
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
@@ -81,21 +95,31 @@ class AndroidTransferNotificationSink @Inject constructor(
             .setContentIntent(openAppIntent)
             .build()
 
-        notifySafely(notificationIdFor(progress.operationId), notification)
+        notifySafely(notifId, notification)
     }
 
     override fun onFinished(record: OperationJournalRecord) {
-        lastNotifiedMs.remove(record.id)
-        // A finished rename or new folder is already visible on screen; a notification for each is noise.
-        val instant = record.type == OperationType.RENAME || record.type == OperationType.CREATE_FOLDER ||
-            record.type == OperationType.CREATE_FILE
+        val instant = isInstantType(record.type)
         if (record.status == OperationStatus.CANCELLED || (instant && record.status == OperationStatus.COMPLETED) ||
             !canPostNotifications()
         ) {
             onRemoved(record.id)
             return
         }
-        val notifId = notificationIdFor(record.id)
+        val notifId = synchronized(stateLock) {
+            lastNotifiedMonoMs.remove(record.id)
+            lastStatus.remove(record.id)
+            if (record.status != OperationStatus.PAUSED) {
+                markTerminalLocked(record.id)
+            } else {
+                terminalIds.remove(record.id)
+            }
+            val id = notificationIdForLocked(record.id)
+            // Forgotten once final, so a later onRemoved never takes the outcome notification away. A paused
+            // job keeps its id: resuming replaces the "Paused" notification and cancelling removes it.
+            if (record.status != OperationStatus.PAUSED) notificationIds.remove(record.id)
+            id
+        }
 
         val subtitle = when (record.status) {
             OperationStatus.COMPLETED -> "Completed (${record.completedItems}/${record.totalItems} items)"
@@ -122,14 +146,30 @@ class AndroidTransferNotificationSink @Inject constructor(
             .build()
 
         notifySafely(notifId, notification)
-        // Forgotten once final, so a later onRemoved never takes the outcome notification away. A paused
-        // job keeps its id: resuming replaces the "Paused" notification and cancelling removes it.
-        if (record.status != OperationStatus.PAUSED) notificationIds.remove(record.id)
     }
 
     override fun onRemoved(operationId: String) {
-        lastNotifiedMs.remove(operationId)
-        notificationIds.remove(operationId)?.let { NotificationManagerCompat.from(context).cancel(it) }
+        val removedId = synchronized(stateLock) {
+            lastNotifiedMonoMs.remove(operationId)
+            lastStatus.remove(operationId)
+            markTerminalLocked(operationId)
+            notificationIds.remove(operationId)
+        }
+        removedId?.let { NotificationManagerCompat.from(context).cancel(it) }
+    }
+
+    private fun isInstantType(type: OperationType): Boolean =
+        type == OperationType.RENAME || type == OperationType.CREATE_FOLDER || type == OperationType.CREATE_FILE
+
+    private fun markTerminalLocked(operationId: String) {
+        terminalIds.add(operationId)
+        if (terminalIds.size > MAX_TERMINAL_IDS) {
+            val it = terminalIds.iterator()
+            if (it.hasNext()) {
+                it.next()
+                it.remove()
+            }
+        }
     }
 
     private fun notifySafely(id: Int, notification: android.app.Notification) {
@@ -168,8 +208,8 @@ class AndroidTransferNotificationSink @Inject constructor(
         return NotificationManagerCompat.from(context).areNotificationsEnabled()
     }
 
-    private fun notificationIdFor(operationId: String): Int =
-        notificationIds.computeIfAbsent(operationId) {
+    private fun notificationIdForLocked(operationId: String): Int =
+        notificationIds.getOrPut(operationId) {
             nextNotificationId.getAndUpdate { if (it >= LAST_NOTIFICATION_ID) FIRST_NOTIFICATION_ID else it + 1 }
         }
 
@@ -178,5 +218,6 @@ class AndroidTransferNotificationSink @Inject constructor(
         private const val NOTIFY_THROTTLE_MS = 500L
         private const val FIRST_NOTIFICATION_ID = 40_000
         private const val LAST_NOTIFICATION_ID = 79_999
+        private const val MAX_TERMINAL_IDS = 512
     }
 }
