@@ -1,20 +1,31 @@
 package app.aetherfiles.feature.viewer
 
 import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
@@ -31,7 +42,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -41,9 +51,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -53,6 +65,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
@@ -69,6 +82,7 @@ import app.aetherfiles.core.designsystem.components.AetherErrorState
 import app.aetherfiles.core.designsystem.components.AetherIconButton
 import app.aetherfiles.core.designsystem.components.AetherPasswordField
 import app.aetherfiles.core.designsystem.components.AetherProgressBar
+import app.aetherfiles.core.designsystem.components.AetherSystemBarsHidden
 import app.aetherfiles.core.designsystem.components.AetherTextField
 import app.aetherfiles.core.designsystem.components.AetherTopBar
 import app.aetherfiles.core.designsystem.theme.AetherShapes
@@ -85,6 +99,7 @@ import kotlin.math.roundToInt
 private const val ZOOM_SETTLE_MS = 250L
 private const val PREFETCH_PAGES = 2
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PdfViewerScreen(
     entry: FileEntry,
@@ -116,77 +131,38 @@ fun PdfViewerScreen(
 
     LaunchedEffect(state.message) {
         val msg = state.message ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
-        viewModel.dismissMessage()
+        try {
+            snackbarHostState.showSnackbar(msg)
+        } finally {
+            viewModel.dismissMessage()
+        }
     }
 
     val currentPage by remember {
         derivedStateOf { (listState.firstVisibleItemIndex + 1).coerceIn(1, state.pageCount.coerceAtLeast(1)) }
     }
 
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
-        containerColor = palette.canvas,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = {
-            AetherTopBar(
-                title = state.fileName.ifBlank { entry.name },
-                subtitle = if (state.pageCount > 0) "Page $currentPage of ${state.pageCount}" else null,
-                onBack = onBack,
-                actions = {
-                    if (!state.isLoading && state.error == null && !state.needsPassword) {
-                        AetherIconButton(
-                            if (state.isEncrypted) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
-                            if (state.isEncrypted) "Unlock PDF" else "Lock PDF",
-                            { showLockDialog = true },
-                        )
-                        Box {
-                            AetherIconButton(Icons.Outlined.MoreVert, "More PDF actions", { showMenu = true })
-                            DropdownMenu(
-                                expanded = showMenu,
-                                onDismissRequest = { showMenu = false },
-                                containerColor = palette.surfaceElevated,
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Extract pages") },
-                                    leadingIcon = { Icon(Icons.Outlined.ContentCut, null) },
-                                    onClick = {
-                                        showMenu = false
-                                        showSplitDialog = true
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Rotate 90°") },
-                                    leadingIcon = { Icon(Icons.AutoMirrored.Outlined.RotateRight, null) },
-                                    onClick = {
-                                        showMenu = false
-                                        viewModel.rotateAll(90)
-                                    },
-                                )
-                                if (state.pageCount > 1) {
-                                    DropdownMenuItem(
-                                        text = { Text("Reorder pages") },
-                                        leadingIcon = { Icon(Icons.Outlined.SwapVert, null) },
-                                        onClick = {
-                                            showMenu = false
-                                            showReorderDialog = true
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                },
-            )
-        },
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .background(palette.canvas),
-        ) {
-            if (state.isBusy || state.isLoading) AetherProgressBar(fraction = null, height = 3.dp)
+    val showingPages = !state.isLoading && !state.needsPassword && state.error == null && state.pageCount > 0
+    var chromeVisible by rememberSaveable { mutableStateOf(true) }
+    val anyPopupOpen = showMenu || showLockDialog || showSplitDialog || showReorderDialog
+    LaunchedEffect(chromeVisible, showingPages, anyPopupOpen) {
+        if (chromeVisible && showingPages && !anyPopupOpen) {
+            delay(CHROME_AUTO_HIDE_MS)
+            chromeVisible = false
+        }
+    }
+    AetherSystemBarsHidden(hidden = !(chromeVisible && showingPages))
+
+    val density = LocalDensity.current
+    var barContentHeightPx by remember { mutableIntStateOf(0) }
+    val statusBarTop = WindowInsets.statusBarsIgnoringVisibility.getTop(density)
+    val contentTop = with(density) { (barContentHeightPx + statusBarTop).toDp() }
+
+    Box(modifier = modifier.fillMaxSize().background(palette.canvas)) {
+        Column(modifier = Modifier.fillMaxSize().padding(top = if (showingPages) 0.dp else contentTop)) {
+            if (!showingPages) {
+                if (state.isBusy || state.isLoading) AetherProgressBar(fraction = null, height = 3.dp)
+            }
             when {
                 state.isLoading -> Unit
                 state.needsPassword -> {
@@ -208,7 +184,6 @@ fun PdfViewerScreen(
                     )
                 }
                 else -> {
-                    val density = LocalDensity.current
                     val containerWidthPx = LocalWindowInfo.current.containerSize.width
                     val widthPx = (containerWidthPx - with(density) { 24.dp.roundToPx() }).coerceAtLeast(320)
                     LaunchedEffect(listState, state.renderVersion, widthPx) {
@@ -223,6 +198,9 @@ fun PdfViewerScreen(
                         state = listState,
                         modifier = Modifier
                             .fillMaxSize()
+                            .pointerInput(Unit) {
+                                detectTapGestures(onTap = { chromeVisible = !chromeVisible })
+                            }
                             .pointerInput(widthPx) {
                                 detectTransformGestures { _, pan, zoomChange, _ ->
                                     val nextZoom = (zoom * zoomChange).coerceIn(1f, 3f)
@@ -231,7 +209,7 @@ fun PdfViewerScreen(
                                     panX = if (nextZoom > 1f) (panX + pan.x).coerceIn(-maxPanX, maxPanX) else 0f
                                 }
                             },
-                        contentPadding = PaddingValues(12.dp),
+                        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = contentTop + 12.dp, bottom = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         items(state.pageCount, key = { idx -> "${state.renderVersion}_$idx" }) { index ->
@@ -250,6 +228,41 @@ fun PdfViewerScreen(
                 }
             }
         }
+
+        AnimatedVisibility(
+            visible = chromeVisible || !showingPages,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopCenter),
+        ) {
+            Column(
+                modifier = Modifier
+                    .background(palette.surfacePrimary)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+            ) {
+                PdfTopBar(
+                    state = state,
+                    entry = entry,
+                    currentPage = currentPage,
+                    showMenu = showMenu,
+                    onShowMenu = { showMenu = it },
+                    onBack = onBack,
+                    onLock = { showLockDialog = true },
+                    onSplit = { showSplitDialog = true },
+                    onRotate = { viewModel.rotateAll(90) },
+                    onReorder = { showReorderDialog = true },
+                    modifier = Modifier.onSizeChanged { barContentHeightPx = it.height },
+                )
+                if (showingPages && state.isBusy) AetherProgressBar(fraction = null, height = 3.dp)
+            }
+        }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+        )
     }
 
     if (showLockDialog) {
@@ -290,6 +303,73 @@ fun PdfViewerScreen(
             },
         )
     }
+}
+
+@Composable
+private fun PdfTopBar(
+    state: PdfViewerUiState,
+    entry: FileEntry,
+    currentPage: Int,
+    showMenu: Boolean,
+    onShowMenu: (Boolean) -> Unit,
+    onBack: () -> Unit,
+    onLock: () -> Unit,
+    onSplit: () -> Unit,
+    onRotate: () -> Unit,
+    onReorder: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = AetherTheme.palette
+    AetherTopBar(
+        modifier = modifier,
+        title = state.fileName.ifBlank { entry.name },
+        subtitle = if (state.pageCount > 0) "Page $currentPage of ${state.pageCount}" else null,
+        onBack = onBack,
+        actions = {
+            if (!state.isLoading && state.error == null && !state.needsPassword) {
+                AetherIconButton(
+                    if (state.isEncrypted) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
+                    if (state.isEncrypted) "Unlock PDF" else "Lock PDF",
+                    onLock,
+                )
+                Box {
+                    AetherIconButton(Icons.Outlined.MoreVert, "More PDF actions", { onShowMenu(true) })
+                    DropdownMenu(
+                        expanded = showMenu,
+                        onDismissRequest = { onShowMenu(false) },
+                        containerColor = palette.surfaceElevated,
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Extract pages") },
+                            leadingIcon = { Icon(Icons.Outlined.ContentCut, null) },
+                            onClick = {
+                                onShowMenu(false)
+                                onSplit()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Rotate 90°") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Outlined.RotateRight, null) },
+                            onClick = {
+                                onShowMenu(false)
+                                onRotate()
+                            },
+                        )
+                        if (state.pageCount > 1) {
+                            DropdownMenuItem(
+                                text = { Text("Reorder pages") },
+                                leadingIcon = { Icon(Icons.Outlined.SwapVert, null) },
+                                onClick = {
+                                    onShowMenu(false)
+                                    onReorder()
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        },
+    )
 }
 
 @Composable

@@ -23,6 +23,7 @@ object AetherLayout {
     val MaxActionWidth = 480.dp
     val MaxCardWidth = 560.dp
     val MaxSheetWidth = 640.dp
+    val MaxDialogWidth = 560.dp
     val MaxContentWidth = 840.dp
 }
 

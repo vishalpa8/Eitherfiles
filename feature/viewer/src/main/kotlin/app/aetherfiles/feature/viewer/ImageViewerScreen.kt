@@ -1,6 +1,9 @@
 package app.aetherfiles.feature.viewer
 
 import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -9,15 +12,16 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -26,10 +30,12 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -42,6 +48,7 @@ import app.aetherfiles.core.designsystem.components.AetherCancelButton
 import app.aetherfiles.core.designsystem.components.AetherDialog
 import app.aetherfiles.core.designsystem.components.AetherErrorState
 import app.aetherfiles.core.designsystem.components.AetherIconButton
+import app.aetherfiles.core.designsystem.components.AetherSystemBarsHidden
 import app.aetherfiles.core.designsystem.components.AetherTopBar
 import app.aetherfiles.core.designsystem.components.decodeBoundedImage
 import app.aetherfiles.core.designsystem.components.peekCachedThumbnail
@@ -50,10 +57,12 @@ import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 
 private const val MAX_DECODE_SIDE_PX = 2048
+internal const val CHROME_AUTO_HIDE_MS = 3_000L
 
 private data class LoadedImage(
     val bitmap: Bitmap?,
@@ -84,28 +93,20 @@ fun ImageViewerScreen(
         }
     }
 
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
-        containerColor = palette.canvas,
-        topBar = {
-            val info = loaded
-            AetherTopBar(
-                title = entry.name,
-                subtitle = if (info != null && info.width > 0 && info.height > 0) {
-                    "${info.width} × ${info.height} · ${FileFormatters.formatBytes(entry.sizeBytes)}"
-                } else {
-                    FileFormatters.formatBytes(entry.sizeBytes)
-                },
-                onBack = onBack,
-                actions = { AetherIconButton(Icons.Outlined.Info, "Image info", { showExif = true }) },
-            )
-        },
-    ) { innerPadding ->
+    var chromeVisible by rememberSaveable { mutableStateOf(true) }
+    LaunchedEffect(chromeVisible, showExif) {
+        if (chromeVisible && !showExif) {
+            delay(CHROME_AUTO_HIDE_MS)
+            chromeVisible = false
+        }
+    }
+    AetherSystemBarsHidden(hidden = !chromeVisible)
+
+    val failed = loaded != null && loaded?.bitmap == null
+    Box(modifier = modifier.fillMaxSize().background(if (failed) palette.canvas else Color.Black)) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .background(palette.canvas)
                 .onSizeChanged { containerSize = it },
             contentAlignment = Alignment.Center,
         ) {
@@ -121,6 +122,7 @@ fun ImageViewerScreen(
                             .fillMaxSize()
                             .pointerInput(Unit) {
                                 detectTapGestures(
+                                    onTap = { chromeVisible = !chromeVisible },
                                     onDoubleTap = {
                                         if (scale > 1.05f) {
                                             scale = 1f
@@ -160,6 +162,27 @@ fun ImageViewerScreen(
                 }
             }
         }
+        AnimatedVisibility(
+            visible = chromeVisible || failed,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopCenter),
+        ) {
+            val info = loaded
+            AetherTopBar(
+                title = entry.name,
+                subtitle = if (info != null && info.width > 0 && info.height > 0) {
+                    "${info.width} × ${info.height} · ${FileFormatters.formatBytes(entry.sizeBytes)}"
+                } else {
+                    FileFormatters.formatBytes(entry.sizeBytes)
+                },
+                onBack = onBack,
+                actions = { AetherIconButton(Icons.Outlined.Info, "Image info", { showExif = true }) },
+                modifier = Modifier
+                    .background(palette.surfacePrimary)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+            )
+        }
     }
 
     val info = loaded
@@ -176,7 +199,6 @@ fun ImageViewerScreen(
             text = {
                 Column(
                     verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
                 ) {
                     rows.forEach { (label, value) ->
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AetherSpacing.md)) {
@@ -193,6 +215,7 @@ fun ImageViewerScreen(
                 }
             },
             confirmButton = { AetherCancelButton(onClick = { showExif = false }, label = "Close") },
+            asBottomSheet = true,
         )
     }
 }

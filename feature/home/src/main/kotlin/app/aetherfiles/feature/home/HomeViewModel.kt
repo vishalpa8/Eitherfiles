@@ -74,8 +74,15 @@ class HomeViewModel @Inject constructor(
         _recentFiles,
         changeNotifier.changes.onStart { emit(FileChange(emptySet())) },
     ) { opened, newest, _ ->
-        opened.filter { it.reference.providerId != LocalStorageProvider.PROVIDER_ID || File(it.reference.id).exists() }
-            .ifEmpty { newest }
+        opened.mapNotNull { entry ->
+            if (entry.reference.providerId != LocalStorageProvider.PROVIDER_ID) return@mapNotNull entry
+            val file = File(entry.reference.id)
+            when {
+                !file.exists() -> null
+                file.isFile -> entry.copy(sizeBytes = file.length(), lastModifiedEpochMs = file.lastModified())
+                else -> entry
+            }
+        }.ifEmpty { newest }
     }.flowOn(Dispatchers.IO)
 
     private val updatePair = combine(updateManager.state, updateManager.dismissedVersion) { state, dismissed ->

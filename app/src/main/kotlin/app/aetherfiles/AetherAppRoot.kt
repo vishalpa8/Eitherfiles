@@ -80,6 +80,7 @@ import app.aetherfiles.core.designsystem.components.AetherButton
 import app.aetherfiles.core.designsystem.components.AetherCancelButton
 import app.aetherfiles.core.designsystem.components.AetherConflictResolutionDialog
 import app.aetherfiles.core.designsystem.components.AetherDialog
+import app.aetherfiles.core.designsystem.components.AetherSystemBarsHidden
 import app.aetherfiles.core.designsystem.theme.AetherLayout
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
@@ -208,18 +209,30 @@ private fun ScopedRouteHost(
 
 /** A page inside the safe area, centred and no wider than [AetherLayout.MaxContentWidth] unless [fullWidth]. */
 @Composable
-private fun PageFrame(fullWidth: Boolean, content: @Composable () -> Unit) {
+private fun PageFrame(fullWidth: Boolean, edgeToEdge: Boolean = false, content: @Composable () -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(AetherTheme.palette.canvas)
-            .safeDrawingPadding(),
+            .then(if (edgeToEdge) Modifier else Modifier.safeDrawingPadding()),
         contentAlignment = Alignment.TopCenter,
     ) {
         Box(modifier = if (fullWidth) Modifier.fillMaxSize() else Modifier.widthIn(max = AetherLayout.MaxContentWidth).fillMaxSize()) {
             content()
         }
     }
+}
+
+/** A viewer that keeps its toolbar but still takes the whole screen, like the image and PDF viewers. */
+@Composable
+private fun FullScreenPanel(content: @Composable () -> Unit) {
+    AetherSystemBarsHidden()
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(AetherTheme.palette.surfacePrimary)
+            .safeDrawingPadding(),
+    ) { content() }
 }
 
 private enum class TopBarTab(
@@ -303,13 +316,16 @@ fun AetherAppRoot(
         navigateTo(AppRoute.BROWSE)
     }
 
-    val openFile: (FileEntry) -> Unit = { entry ->
-        if (ViewerRouter.classify(entry) != ViewerKind.EXTERNAL) {
-            navViewModel.recordRecentOpen(entry)
-            viewedEntry = entry
-            navigateTo(AppRoute.VIEWER)
-        } else {
-            onOpenFileExternal(entry)
+    val openFile: (FileEntry) -> Unit = { picked ->
+        scope.launch {
+            val entry = navViewModel.resolveForViewer(picked)
+            if (ViewerRouter.classify(entry) != ViewerKind.EXTERNAL) {
+                navViewModel.recordRecentOpen(entry)
+                viewedEntry = entry
+                navigateTo(AppRoute.VIEWER)
+            } else {
+                onOpenFileExternal(picked)
+            }
         }
     }
 
@@ -525,7 +541,10 @@ fun AetherAppRoot(
             },
         ) {
             when {
-                currentRoute in fullScreenRoutes -> PageFrame(fullWidth = currentRoute == AppRoute.VIEWER) {
+                currentRoute in fullScreenRoutes -> PageFrame(
+                    fullWidth = currentRoute == AppRoute.VIEWER,
+                    edgeToEdge = currentRoute == AppRoute.VIEWER,
+                ) {
                     val routeKey = if (currentRoute == AppRoute.VIEWER) {
                         currentRoute to viewedEntry?.reference?.stableKey
                     } else {
@@ -552,15 +571,19 @@ fun AetherAppRoot(
                                 if (entry != null) {
                                     when (ViewerRouter.classify(entry)) {
                                         ViewerKind.PDF -> PdfViewerScreen(entry = entry, onBack = ::navigateBack)
-                                        ViewerKind.ARCHIVE -> ArchiveViewerScreen(
-                                            entry = entry,
-                                            onBack = ::navigateBack,
-                                            onOpenExtractedFolder = { folder ->
-                                                backStack.remove(AppRoute.VIEWER)
-                                                navigateToLocation(folder)
-                                            },
-                                        )
-                                        ViewerKind.TEXT -> TextViewerScreen(entry = entry, onBack = ::navigateBack)
+                                        ViewerKind.ARCHIVE -> FullScreenPanel {
+                                            ArchiveViewerScreen(
+                                                entry = entry,
+                                                onBack = ::navigateBack,
+                                                onOpenExtractedFolder = { folder ->
+                                                    backStack.remove(AppRoute.VIEWER)
+                                                    navigateToLocation(folder)
+                                                },
+                                            )
+                                        }
+                                        ViewerKind.TEXT -> FullScreenPanel {
+                                            TextViewerScreen(entry = entry, onBack = ::navigateBack)
+                                        }
                                         ViewerKind.IMAGE -> ImageViewerScreen(entry = entry, onBack = ::navigateBack)
                                         ViewerKind.EXTERNAL -> Unit
                                     }

@@ -69,8 +69,11 @@ fun StorageAnalyzerScreen(
 
     LaunchedEffect(state.message) {
         val msg = state.message ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
-        viewModel.dismissMessage()
+        try {
+            snackbarHostState.showSnackbar(msg)
+        } finally {
+            viewModel.dismissMessage()
+        }
     }
 
     val folderTitle = state.currentPath?.takeIf { state.canGoUp }?.let { File(it).name }

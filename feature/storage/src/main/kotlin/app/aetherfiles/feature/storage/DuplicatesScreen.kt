@@ -65,8 +65,11 @@ fun DuplicatesScreen(
 
     LaunchedEffect(state.message) {
         val msg = state.message ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
-        viewModel.dismissMessage()
+        try {
+            snackbarHostState.showSnackbar(msg)
+        } finally {
+            viewModel.dismissMessage()
+        }
     }
 
     val subtitle = when {

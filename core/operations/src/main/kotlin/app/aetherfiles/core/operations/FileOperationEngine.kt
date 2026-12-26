@@ -1807,18 +1807,50 @@ class FileOperationEngine(
     /**
      * Moves a finished temp file to [name] without ever replacing what is there: when another job or
      * app took the name in the meantime, the file is published as `name (n)` instead.
+     *
+     * POSIX `rename(2)` overwrites an existing target, and Java's `Files.move` without
+     * `REPLACE_EXISTING` only does a non-atomic existence check before calling `rename(2)`. We
+     * serialize publishes in-process and prefer `Files.createLink` (atomic `EEXIST` in the kernel)
+     * whenever the filesystem supports hard links, falling back to a guarded move on FAT32/FUSE.
      */
     private fun publishWithoutOverwrite(tempFile: File, dstDir: File, name: String, isDirectory: Boolean): java.nio.file.Path {
-        var candidate = name
+        val tempPath = tempFile.toPath()
         val dot = if (isDirectory) -1 else name.lastIndexOf('.')
         val stem = if (dot > 0) name.substring(0, dot) else name
         val ext = if (dot > 0) name.substring(dot) else ""
-        var counter = 0
-        while (true) {
-            try {
-                // No options: the move checks for an existing target and refuses to replace it.
-                return Files.move(tempFile.toPath(), File(dstDir, candidate).toPath())
-            } catch (_: java.nio.file.FileAlreadyExistsException) {
+        synchronized(PUBLISH_LOCK) {
+            var candidate = name
+            var counter = 0
+            var canHardLink = !isDirectory
+            while (true) {
+                val targetPath = File(dstDir, candidate).toPath()
+                if (canHardLink) {
+                    try {
+                        Files.createLink(targetPath, tempPath)
+                        runCatching { Files.deleteIfExists(tempPath) }
+                        return targetPath
+                    } catch (_: java.nio.file.FileAlreadyExistsException) {
+                        // Taken; advance to the next numbered name below.
+                    } catch (_: UnsupportedOperationException) {
+                        canHardLink = false
+                        continue
+                    } catch (_: SecurityException) {
+                        canHardLink = false
+                        continue
+                    } catch (_: IOException) {
+                        // FAT32 / FUSE / sdcardfs reject link(2); fall back to the locked move.
+                        canHardLink = false
+                        continue
+                    }
+                } else {
+                    if (!Files.exists(targetPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        try {
+                            return Files.move(tempPath, targetPath)
+                        } catch (_: java.nio.file.FileAlreadyExistsException) {
+                            // Another process claimed this name; advance below.
+                        }
+                    }
+                }
                 counter++
                 if (counter > MAX_PUBLISH_ATTEMPTS) throw IOException("Couldn't find a free name for '$name'.")
                 candidate = FileFormatters.numberedName(stem, counter, ext)
@@ -2353,5 +2385,6 @@ class FileOperationEngine(
         const val MAX_PUBLISH_ATTEMPTS = 10_000
         const val TEMP_REF_PREFIX = "ref:"
         const val FINISHED_HISTORY_RETENTION_MS = 30L * 24 * 60 * 60 * 1000
+        val PUBLISH_LOCK = Any()
     }
 }

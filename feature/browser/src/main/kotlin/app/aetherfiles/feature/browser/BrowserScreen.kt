@@ -207,8 +207,11 @@ fun BrowserScreen(
 
     LaunchedEffect(state.snackbarMessage) {
         val msg = state.snackbarMessage ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
-        viewModel.clearSnackbar()
+        try {
+            snackbarHostState.showSnackbar(msg)
+        } finally {
+            viewModel.clearSnackbar(msg)
+        }
     }
 
     val selectedEntries = remember(activePane.visibleEntries, activePane.selectedKeys) { activePane.selectedEntries }

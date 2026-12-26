@@ -1056,8 +1056,14 @@ class BrowserViewModel @Inject constructor(
 
     fun runtimeMediaPermissions() = permissionCoordinator.runtimeMediaPermissionsToRequest()
 
-    fun clearSnackbar() {
-        _uiState.update { it.copy(snackbarMessage = null) }
+    fun clearSnackbar(expected: String? = null) {
+        _uiState.update { state ->
+            if (expected == null || state.snackbarMessage == expected) {
+                state.copy(snackbarMessage = null)
+            } else {
+                state
+            }
+        }
     }
 
     private suspend fun loadLocationsAndInitialDirectoryLocked(initialTarget: StorageReference?) {

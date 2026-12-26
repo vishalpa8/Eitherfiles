@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <application>
+        <!-- Google's code scanner starts through this invisible screen, in a task of its
+             own. It must not stay in the recent apps list as a second Aether Files window.
+             It must NOT be noHistory: the scanner opens on top of it and returns the scanned
+             code to it, and noHistory closes it the moment something opens on top, so the
+             code was lost and scanning never worked. -->
+        <activity
+            android:name="com.google.mlkit.vision.codescanner.internal.GmsBarcodeScanningDelegateActivity"
+            android:excludeFromRecents="true"
+            android:autoRemoveFromRecents="true"
+            tools:node="merge" />
+    </application>
+</manifest>

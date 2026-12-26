@@ -111,8 +111,11 @@ fun TextViewerScreen(
 
     LaunchedEffect(state.message) {
         val msg = state.message ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
-        viewModel.dismissMessage()
+        try {
+            snackbarHostState.showSnackbar(msg)
+        } finally {
+            viewModel.dismissMessage()
+        }
     }
 
     Scaffold(
@@ -134,7 +137,7 @@ fun TextViewerScreen(
                 AetherTopBar(
                     title = state.fileName.ifBlank { entry.name },
                     subtitle = buildString {
-                        append(FileFormatters.formatBytes(entry.sizeBytes))
+                        append(FileFormatters.formatBytes(state.sizeBytes ?: entry.sizeBytes))
                         if (state.isTruncated) append(" · Showing first 2 MB")
                         if (state.isDirty) append(" · Unsaved")
                     },

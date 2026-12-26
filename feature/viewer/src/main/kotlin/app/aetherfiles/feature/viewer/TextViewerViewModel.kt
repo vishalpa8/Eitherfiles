@@ -36,6 +36,7 @@ data class TextViewerUiState(
     val isEditing: Boolean = false,
     val isSaving: Boolean = false,
     val isDirty: Boolean = false,
+    val sizeBytes: Long? = null,
     val error: String? = null,
     val message: String? = null,
 ) {
@@ -116,6 +117,7 @@ class TextViewerViewModel @Inject constructor(
                         prettyJson = formattedJson,
                         usePrettyJson = formattedJson != null,
                         isTruncated = truncated,
+                        sizeBytes = stamp.first,
                         isLoading = false,
                         error = null,
                     )
@@ -208,6 +210,7 @@ class TextViewerViewModel @Inject constructor(
                     it.copy(
                         prettyJson = formattedJson ?: it.prettyJson,
                         isSaving = false,
+                        sizeBytes = newStamp.first,
                         isDirty = stillDirty,
                         isEditing = if (stillDirty) it.isEditing else false,
                         message = "Saved ${file.name}.",

@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
@@ -205,7 +204,6 @@ internal fun SortDialog(
         title = { Text("Sort order", color = palette.inkPrimary) },
         text = {
             Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
             ) {
                 Text("Sort by", style = MaterialTheme.typography.titleSmall, color = palette.inkSecondary)
@@ -248,6 +246,7 @@ internal fun SortDialog(
             }
         },
         confirmButton = { AetherButton(onClick = onDismiss) { Text("Done") } },
+        asBottomSheet = true,
     )
 }
 
@@ -270,7 +269,6 @@ internal fun FilePropertiesDialog(
         },
         text = {
             Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
             ) {
                 PropertyRow("Type", if (entry.isDirectory) "Folder" else (entry.mimeType ?: entry.category.label))
@@ -298,6 +296,7 @@ internal fun FilePropertiesDialog(
         confirmButton = {
             AetherTextButton(onClick = onDismiss) { Text("Close", color = palette.accent) }
         },
+        asBottomSheet = true,
     )
 }
 

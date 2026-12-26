@@ -8,19 +8,25 @@ import app.aetherfiles.core.model.ConflictDecision
 import app.aetherfiles.core.model.ConflictPrompt
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.StorageLocation
+import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.model.runSuspendCatching
 import app.aetherfiles.core.nearby.NearbyController
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.operations.RecycleBinManager
 import app.aetherfiles.core.storage.StorageRegistry
+import app.aetherfiles.core.storage.local.LocalStorageProvider
+import app.aetherfiles.core.storage.mediastore.MediaStoreStorageProvider
 import app.aetherfiles.core.storage.permissions.PermissionCoordinator
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import javax.inject.Inject
 
 data class DrawerUiState(
@@ -97,6 +103,18 @@ class AppNavigationViewModel @Inject constructor(
 
     fun recordRecentOpen(entry: FileEntry) {
         viewModelScope.launch { storageRegistry.recordRecentAccess(entry) }
+    }
+
+    /** Media-library items point at a readable file on disk; the built-in viewers need that file. */
+    suspend fun resolveForViewer(entry: FileEntry): FileEntry {
+        if (entry.isDirectory || entry.reference.providerId != MediaStoreStorageProvider.PROVIDER_ID) return entry
+        val path = runSuspendCatching { storageRegistry.localPathOf(entry.reference) }.getOrNull() ?: return entry
+        val readable = withContext(Dispatchers.IO) { File(path).canRead() }
+        if (!readable) return entry
+        return entry.copy(
+            reference = StorageReference(LocalStorageProvider.PROVIDER_ID, path, path),
+            parentReference = File(path).parent?.let { StorageReference(LocalStorageProvider.PROVIDER_ID, it, it) },
+        )
     }
 
     fun resolveConflict(decision: ConflictDecision) {

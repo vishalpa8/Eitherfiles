@@ -22,11 +22,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.annotation.RequiresApi
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.scale
+import androidx.core.net.toUri
 import app.aetherfiles.core.designsystem.theme.AetherSizes
 import app.aetherfiles.core.model.FileCategory
 import app.aetherfiles.core.model.FileEntry
@@ -48,6 +51,14 @@ fun AetherFileThumbnail(
     modifier: Modifier = Modifier,
     size: Dp = AetherSizes.Thumbnail,
 ) {
+    val mediaUri = entry.reference.id
+    if (filePath == null && !entry.isDirectory && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+        mediaUri.startsWith("content://media/") &&
+        (entry.category == FileCategory.IMAGES || entry.category == FileCategory.VIDEOS)
+    ) {
+        MediaUriThumbnail(entry, mediaUri, modifier, size)
+        return
+    }
     AetherFileThumbnail(
         filePath = filePath,
         category = entry.category,
@@ -118,6 +129,54 @@ fun AetherFileThumbnail(
         AetherFileIconBadge(
             category = category,
             isDirectory = isDirectory,
+            modifier = modifier,
+            size = size,
+        )
+    }
+}
+
+/** Media-library items have no path to read, so their preview comes from the system's own thumbnailer. */
+@RequiresApi(Build.VERSION_CODES.Q)
+@Composable
+private fun MediaUriThumbnail(entry: FileEntry, uri: String, modifier: Modifier, size: Dp) {
+    val context = LocalContext.current
+    val targetPx = with(LocalDensity.current) { size.roundToPx() }.coerceAtLeast(1)
+    val cacheKey = ThumbnailCache.key(uri, targetPx)
+    val cached = ThumbnailCache.get(cacheKey)?.takeIf { it.lastModified == entry.lastModifiedEpochMs }
+    val bitmap by produceState(initialValue = cached?.bitmap, cacheKey, entry.lastModifiedEpochMs) {
+        if (cached != null) return@produceState
+        value = withContext(thumbnailDispatcher) {
+            val signal = CancellationSignal()
+            val handle = currentCoroutineContext().job.invokeOnCompletion {
+                if (it is CancellationException) signal.cancel()
+            }
+            try {
+                val loaded = runCatching {
+                    context.contentResolver.loadThumbnail(uri.toUri(), Size(targetPx, targetPx), signal)
+                }.getOrNull()
+                if (!signal.isCanceled) {
+                    ThumbnailCache.put(cacheKey, CachedThumbnail(loaded, entry.lastModifiedEpochMs, entry.sizeBytes))
+                }
+                loaded
+            } finally {
+                handle.dispose()
+            }
+        }
+    }
+    val loaded = bitmap
+    if (loaded != null && !loaded.isRecycled) {
+        Image(
+            bitmap = loaded.asImageBitmap(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+                .size(size)
+                .clip(RoundedCornerShape(size * 0.28f)),
+        )
+    } else {
+        AetherFileIconBadge(
+            category = entry.category,
+            isDirectory = false,
             modifier = modifier,
             size = size,
         )

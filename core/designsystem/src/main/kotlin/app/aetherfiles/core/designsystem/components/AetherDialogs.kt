@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -24,6 +26,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
@@ -37,6 +40,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import app.aetherfiles.core.designsystem.theme.AetherLayout
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
@@ -46,8 +51,9 @@ import app.aetherfiles.core.model.ConflictResolution
 import app.aetherfiles.core.model.FileFormatters
 
 /**
- * The app's popup: the same slots as Material's AlertDialog, shown as a sheet at the bottom of the
- * screen so every prompt sits within thumb reach.
+ * The app's popup: the same slots as Material's AlertDialog, shown centred on screen. Pass
+ * [asBottomSheet] for pickers and detail panels (sort order, properties) that belong at the bottom.
+ * [text] must not scroll by itself; the popup already scrolls its whole body.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -60,37 +66,90 @@ fun AetherDialog(
     title: (@Composable () -> Unit)? = null,
     text: (@Composable () -> Unit)? = null,
     containerColor: Color = AetherTheme.palette.surfaceElevated,
+    asBottomSheet: Boolean = false,
 ) {
-    ModalBottomSheet(
-        onDismissRequest = onDismissRequest,
-        sheetState = rememberBottomSheetState(SheetValue.Hidden, setOf(SheetValue.Hidden, SheetValue.Expanded)),
-        sheetMaxWidth = AetherLayout.MaxSheetWidth,
-        containerColor = containerColor,
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-        dragHandle = { SheetHandle() },
-        modifier = modifier,
-    ) {
-        // Chips, checkboxes and switches keep a usable touch box without Material's 48dp padding.
-        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 36.dp) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .imePadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(start = AetherSpacing.md, end = AetherSpacing.md, bottom = AetherSpacing.sm),
-                verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
+    if (asBottomSheet) {
+        ModalBottomSheet(
+            onDismissRequest = onDismissRequest,
+            sheetState = rememberBottomSheetState(SheetValue.Hidden, setOf(SheetValue.Hidden, SheetValue.Expanded)),
+            sheetMaxWidth = AetherLayout.MaxSheetWidth,
+            containerColor = containerColor,
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+            dragHandle = { SheetHandle() },
+            modifier = modifier,
+        ) {
+            DialogBody(
+                confirmButton = confirmButton,
+                dismissButton = dismissButton,
+                icon = icon,
+                title = title,
+                text = text,
+                modifier = Modifier.imePadding(),
+                contentPadding = PaddingValues(start = AetherSpacing.md, end = AetherSpacing.md, bottom = AetherSpacing.sm),
+            )
+        }
+    } else {
+        Dialog(
+            onDismissRequest = onDismissRequest,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = containerColor,
+                shadowElevation = 6.dp,
+                modifier = modifier
+                    .padding(horizontal = AetherSpacing.lg, vertical = AetherSpacing.lg)
+                    .widthIn(max = AetherLayout.MaxDialogWidth)
+                    .fillMaxWidth(),
             ) {
-                icon?.let { Box(modifier = Modifier.align(Alignment.CenterHorizontally)) { it() } }
-                title?.let { ProvideTextStyle(MaterialTheme.typography.titleMedium) { it() } }
-                text?.let { ProvideTextStyle(MaterialTheme.typography.bodyMedium) { it() } }
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = AetherSpacing.xxs),
-                    horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs, Alignment.End),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    dismissButton?.invoke()
-                    confirmButton()
-                }
+                DialogBody(
+                    confirmButton = confirmButton,
+                    dismissButton = dismissButton,
+                    icon = icon,
+                    title = title,
+                    text = text,
+                    modifier = Modifier,
+                    contentPadding = PaddingValues(
+                        start = AetherSpacing.lg,
+                        end = AetherSpacing.md,
+                        top = AetherSpacing.lg,
+                        bottom = AetherSpacing.md,
+                    ),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DialogBody(
+    confirmButton: @Composable () -> Unit,
+    dismissButton: (@Composable () -> Unit)?,
+    icon: (@Composable () -> Unit)?,
+    title: (@Composable () -> Unit)?,
+    text: (@Composable () -> Unit)?,
+    modifier: Modifier,
+    contentPadding: PaddingValues,
+) {
+    // Chips, checkboxes and switches keep a usable touch box without Material's 48dp padding.
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 36.dp) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(contentPadding),
+            verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
+        ) {
+            icon?.let { Box(modifier = Modifier.align(Alignment.CenterHorizontally)) { it() } }
+            title?.let { ProvideTextStyle(MaterialTheme.typography.titleMedium) { it() } }
+            text?.let { ProvideTextStyle(MaterialTheme.typography.bodyMedium) { it() } }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = AetherSpacing.xxs),
+                horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                dismissButton?.invoke()
+                confirmButton()
             }
         }
     }
