@@ -14,12 +14,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -38,13 +37,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aetherfiles.core.designsystem.components.AetherButton
-import app.aetherfiles.core.designsystem.components.AetherCard
 import app.aetherfiles.core.designsystem.components.AetherConfirmTrashDialog
 import app.aetherfiles.core.designsystem.components.AetherEmptyState
 import app.aetherfiles.core.designsystem.components.AetherFileThumbnail
 import app.aetherfiles.core.designsystem.components.AetherIconButton
 import app.aetherfiles.core.designsystem.components.AetherTopBar
 import app.aetherfiles.core.designsystem.theme.AetherLayout
+import app.aetherfiles.core.designsystem.theme.AetherShapes
 import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 import app.aetherfiles.core.indexing.DuplicateGroup
@@ -138,13 +137,18 @@ fun DuplicatesScreen(
                         contentPadding = PaddingValues(horizontal = AetherSpacing.md, vertical = AetherSpacing.sm),
                         verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs),
                     ) {
-                        items(state.groups, key = { g -> g.files.first().reference.id }) { group ->
-                            DuplicateGroupCard(
-                                group = group,
-                                selectedPaths = state.selectedPaths,
-                                onToggle = { path -> viewModel.toggle(group, path) },
-                                onOpen = onOpenFile,
-                            )
+                        // One item per file: a group can hold thousands of copies, too tall for a single item.
+                        state.groups.forEach { group ->
+                            item(key = "h_" + group.files.first().reference.id) { DuplicateGroupHeader(group) }
+                            itemsIndexed(group.files, key = { _, file -> "f_" + file.reference.id }) { index, file ->
+                                DuplicateFileRow(
+                                    file = file,
+                                    isOriginal = index == 0,
+                                    isSelected = file.reference.id in state.selectedPaths,
+                                    onToggle = { viewModel.toggle(group, file.reference.id) },
+                                    onOpen = onOpenFile,
+                                )
+                            }
                         }
                         if (state.isScanning) {
                             item(key = "scanning") {
@@ -176,54 +180,55 @@ fun DuplicatesScreen(
 }
 
 @Composable
-private fun DuplicateGroupCard(
-    group: DuplicateGroup,
-    selectedPaths: Set<String>,
-    onToggle: (String) -> Unit,
+private fun DuplicateGroupHeader(group: DuplicateGroup) {
+    Text(
+        text = "${group.files.size} copies · ${FileFormatters.formatBytes(group.sizeBytes)} each",
+        style = MaterialTheme.typography.labelMedium,
+        color = AetherTheme.palette.inkSecondary,
+        modifier = Modifier.padding(start = AetherSpacing.xs, top = AetherSpacing.sm),
+    )
+}
+
+@Composable
+private fun DuplicateFileRow(
+    file: FileEntry,
+    isOriginal: Boolean,
+    isSelected: Boolean,
+    onToggle: () -> Unit,
     onOpen: (FileEntry) -> Unit,
 ) {
     val palette = AetherTheme.palette
-    AetherCard(contentPadding = PaddingValues(vertical = AetherSpacing.xs)) {
-        Text(
-            text = "${group.files.size} copies · ${FileFormatters.formatBytes(group.sizeBytes)} each",
-            style = MaterialTheme.typography.labelMedium,
-            color = palette.inkSecondary,
-            modifier = Modifier.padding(horizontal = AetherSpacing.md, vertical = AetherSpacing.xxs),
-        )
-        group.files.forEachIndexed { index, file ->
-            if (index > 0) HorizontalDivider(color = palette.borderSubtle)
-            val path = file.reference.id
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onOpen(file) }
-                    .padding(start = AetherSpacing.md, end = AetherSpacing.xs, top = AetherSpacing.xs, bottom = AetherSpacing.xs),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                AetherFileThumbnail(file, path)
-                Spacer(modifier = Modifier.width(AetherSpacing.sm))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = file.name,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.inkPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = listOfNotNull(
-                            file.parentReference?.id?.substringAfterLast('/'),
-                            FileFormatters.formatTimestamp(file.lastModifiedEpochMs),
-                            "Original".takeIf { index == 0 },
-                        ).joinToString(" · "),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.inkSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Checkbox(checked = path in selectedPaths, onCheckedChange = { onToggle(path) })
+    Surface(color = palette.surfacePrimary, shape = AetherShapes.small, modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onOpen(file) }
+                .padding(start = AetherSpacing.md, end = AetherSpacing.xs, top = AetherSpacing.xs, bottom = AetherSpacing.xs),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AetherFileThumbnail(file, file.reference.id)
+            Spacer(modifier = Modifier.width(AetherSpacing.sm))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = file.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = listOfNotNull(
+                        file.parentReference?.id?.substringAfterLast('/'),
+                        FileFormatters.formatTimestamp(file.lastModifiedEpochMs),
+                        "Original".takeIf { isOriginal },
+                    ).joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
+            Checkbox(checked = isSelected, onCheckedChange = { onToggle() })
         }
     }
 }

@@ -124,6 +124,8 @@ class TextViewerViewModel @Inject constructor() : ViewModel() {
     private fun readOnlyReason(): String? = when {
         _uiState.value.isLoading -> "Wait until the file finishes loading."
         _uiState.value.isTruncated -> "Large truncated files are read-only."
+        !_uiState.value.isEditing && _uiState.value.content.length > MAX_EDIT_CHARS ->
+            "Files this large open read-only so the editor stays responsive."
         !isExact -> "This file has characters that can't be saved back exactly, so it's read-only."
         else -> null
     }
@@ -211,5 +213,8 @@ class TextViewerViewModel @Inject constructor() : ViewModel() {
 
     companion object {
         private const val MAX_READ_BYTES = 2 * 1024 * 1024
+
+        /** One text field lays out its whole text on every keystroke, so bigger files would stall typing. */
+        private const val MAX_EDIT_CHARS = 256 * 1024
     }
 }

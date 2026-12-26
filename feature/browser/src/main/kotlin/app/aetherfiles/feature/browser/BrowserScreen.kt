@@ -188,6 +188,7 @@ fun BrowserScreen(
     }
 
     val activePane = state.pane(state.activePane)
+    val selectedEntries = remember(activePane.visibleEntries, activePane.selectedKeys) { activePane.selectedEntries }
     val canBrowseLocal = state.permissionState?.canBrowseLocalDirectly == true
 
     val closeSearch: () -> Unit = {
@@ -318,28 +319,28 @@ fun BrowserScreen(
         ) {
             if (activePane.hasSelection) {
                 SelectionActionBar(
-                    selected = activePane.selectedEntries,
+                    selected = selectedEntries,
                     showDualPaneActions = showDualPane,
                     onClear = { viewModel.clearSelection(state.activePane) },
                     onSelectAll = { viewModel.selectAll(state.activePane) },
-                    onCopy = { viewModel.copyToClipboard(state.activePane, activePane.selectedEntries) },
-                    onCut = { viewModel.cutToClipboard(state.activePane, activePane.selectedEntries) },
+                    onCopy = { viewModel.copyToClipboard(state.activePane, selectedEntries) },
+                    onCut = { viewModel.cutToClipboard(state.activePane, selectedEntries) },
                     onCopyOtherPane = { viewModel.transferSelectionToOtherPane(state.activePane, move = false) },
                     onMoveOtherPane = { viewModel.transferSelectionToOtherPane(state.activePane, move = true) },
                     onRename = {
-                        activePane.selectedEntries.singleOrNull()?.let { renameDialogState = state.activePane to it }
+                        selectedEntries.singleOrNull()?.let { renameDialogState = state.activePane to it }
                     },
                     onProperties = {
-                        activePane.selectedEntries.singleOrNull()?.let(viewModel::inspectProperties)
+                        selectedEntries.singleOrNull()?.let(viewModel::inspectProperties)
                     },
                     onFavorite = {
-                        activePane.selectedEntries.singleOrNull()?.let(viewModel::toggleFavorite)
+                        selectedEntries.singleOrNull()?.let(viewModel::toggleFavorite)
                     },
-                    isFavorite = activePane.selectedEntries.singleOrNull()?.reference?.stableKey in state.favoriteKeys,
-                    onShare = { share(activePane.selectedEntries) },
-                    onDelete = { pendingTrash = state.activePane to activePane.selectedEntries },
+                    isFavorite = selectedEntries.singleOrNull()?.reference?.stableKey in state.favoriteKeys,
+                    onShare = { share(selectedEntries) },
+                    onDelete = { pendingTrash = state.activePane to selectedEntries },
                     onSend = {
-                        onSend(activePane.selectedEntries)
+                        onSend(selectedEntries)
                         viewModel.clearSelection(state.activePane)
                     },
                     tools = fileTools(state.activePane),

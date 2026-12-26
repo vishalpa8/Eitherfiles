@@ -14,6 +14,7 @@ import androidx.core.content.ContextCompat
 import app.aetherfiles.core.model.OperationJournalRecord
 import app.aetherfiles.core.model.OperationProgress
 import app.aetherfiles.core.model.OperationStatus
+import app.aetherfiles.core.model.OperationType
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -85,14 +86,16 @@ class AndroidTransferNotificationSink @Inject constructor(
 
     override fun onFinished(record: OperationJournalRecord) {
         lastNotifiedMs.remove(record.id)
-        if (!canPostNotifications()) return
-
-        val notifId = notificationIdFor(record.id)
-        if (record.status == OperationStatus.CANCELLED) {
-            NotificationManagerCompat.from(context).cancel(notifId)
-            notificationIds.remove(record.id)
+        // A finished rename or new folder is already visible on screen; a notification for each is noise.
+        val instant = record.type == OperationType.RENAME || record.type == OperationType.CREATE_FOLDER ||
+            record.type == OperationType.CREATE_FILE
+        if (record.status == OperationStatus.CANCELLED || (instant && record.status == OperationStatus.COMPLETED) ||
+            !canPostNotifications()
+        ) {
+            onRemoved(record.id)
             return
         }
+        val notifId = notificationIdFor(record.id)
 
         val subtitle = when (record.status) {
             OperationStatus.COMPLETED -> "Completed (${record.completedItems}/${record.totalItems} items)"
@@ -119,6 +122,14 @@ class AndroidTransferNotificationSink @Inject constructor(
             .build()
 
         notifySafely(notifId, notification)
+        // Forgotten once final, so a later onRemoved never takes the outcome notification away. A paused
+        // job keeps its id: resuming replaces the "Paused" notification and cancelling removes it.
+        if (record.status != OperationStatus.PAUSED) notificationIds.remove(record.id)
+    }
+
+    override fun onRemoved(operationId: String) {
+        lastNotifiedMs.remove(operationId)
+        notificationIds.remove(operationId)?.let { NotificationManagerCompat.from(context).cancel(it) }
     }
 
     private fun notifySafely(id: Int, notification: android.app.Notification) {

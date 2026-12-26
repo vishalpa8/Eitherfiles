@@ -23,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -90,6 +91,26 @@ class AndroidLocalRootDiscoverer @Inject constructor(
                         isRemovable = volume.isRemovable,
                     )
                 }
+            }
+        } else {
+            // StorageVolume.getDirectory() is Android 11+. Before that, each volume's app folder
+            // (".../Android/data/<package>/files") is the public way to find where the volume is mounted.
+            context.getExternalFilesDirs(null).drop(1).forEachIndexed { index, appDir ->
+                if (appDir == null || Environment.getExternalStorageState(appDir) != Environment.MEDIA_MOUNTED) return@forEachIndexed
+                val rootPath = appDir.absolutePath.substringBefore("/Android/data/", missingDelimiterValue = "")
+                if (rootPath.isEmpty()) return@forEachIndexed
+                val dir = File(rootPath)
+                val canonical = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+                if (!dir.isDirectory || !seenPaths.add(canonical)) return@forEachIndexed
+                val removable = runCatching { Environment.isExternalStorageRemovable(appDir) }.getOrDefault(true)
+                roots += LocalRootInfo(
+                    id = "local_vol_${dir.name}",
+                    label = if (removable) "External Drive" else "Storage ${index + 2}",
+                    subtitle = "External storage · ${dir.name}",
+                    directory = dir,
+                    isPrimary = false,
+                    isRemovable = removable,
+                )
             }
         }
 
@@ -247,7 +268,7 @@ class LocalStorageProvider @Inject constructor(
 
     override suspend fun resolveChild(parent: StorageReference, name: String): StorageReference? =
         withContext(Dispatchers.IO) {
-            val validated = FileFormatters.validateFileName(name).getOrNull() ?: return@withContext null
+            val validated = FileFormatters.checkFileName(name).getOrNull() ?: return@withContext null
             val child = File(File(parent.id), validated)
             referenceFor(child)
         }
@@ -255,7 +276,7 @@ class LocalStorageProvider @Inject constructor(
     override suspend fun createDirectory(parent: StorageReference, name: String): Result<FileEntry> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val validated = FileFormatters.validateFileName(name).getOrThrow()
+                val validated = FileFormatters.checkFileName(name).getOrThrow()
                 val parentDir = File(parent.id)
                 if (!parentDir.exists() || !parentDir.isDirectory) {
                     throw IOException("Parent directory does not exist: ${parentDir.path}")
@@ -273,7 +294,7 @@ class LocalStorageProvider @Inject constructor(
         mimeType: String,
     ): Result<FileEntry> = withContext(Dispatchers.IO) {
         runCatching {
-            val validated = FileFormatters.validateFileName(name).getOrThrow()
+            val validated = FileFormatters.checkFileName(name).getOrThrow()
             val parentDir = File(parent.id)
             if (!parentDir.exists() || !parentDir.isDirectory) {
                 throw IOException("Parent directory does not exist: ${parentDir.path}")
@@ -288,7 +309,7 @@ class LocalStorageProvider @Inject constructor(
     override suspend fun rename(reference: StorageReference, newName: String): Result<FileEntry> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val validated = FileFormatters.validateFileName(newName).getOrThrow()
+                val validated = FileFormatters.checkFileName(newName).getOrThrow()
                 val source = File(reference.id)
                 if (!source.exists()) throw IOException("Source does not exist: ${source.path}")
                 val parent = source.parentFile ?: throw IOException("Cannot rename root directory.")
@@ -321,7 +342,7 @@ class LocalStorageProvider @Inject constructor(
     override suspend fun delete(reference: StorageReference): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val target = File(reference.id)
-            if (!target.exists()) return@runCatching
+            if (!target.exists() && !Files.isSymbolicLink(target.toPath())) return@runCatching
             deleteRecursivelySafe(target)
         }
     }
@@ -380,7 +401,7 @@ class LocalStorageProvider @Inject constructor(
         replace: Boolean,
     ): Result<FileEntry>? = withContext(Dispatchers.IO) {
         if (source.providerId != providerId || targetParent.providerId != providerId) return@withContext null
-        val validated = FileFormatters.validateFileName(targetName).getOrNull() ?: return@withContext null
+        val validated = FileFormatters.checkFileName(targetName).getOrNull() ?: return@withContext null
         val srcFile = File(source.id)
         val dstParent = File(targetParent.id)
         val dstFile = File(dstParent, validated)
@@ -470,7 +491,9 @@ class LocalStorageProvider @Inject constructor(
         return dstPath == srcPath || dstPath.startsWith(srcPath)
     }
 
-    private fun deleteRecursivelySafe(file: File) {
+    /** Checks for cancellation per item, so stopping the delete of a huge tree takes effect at once. */
+    private suspend fun deleteRecursivelySafe(file: File) {
+        currentCoroutineContext().ensureActive()
         val path = file.toPath()
         // Never traverse through symlinks when deleting directories.
         if (file.isDirectory && !runCatching { Files.isSymbolicLink(path) }.getOrDefault(false)) {

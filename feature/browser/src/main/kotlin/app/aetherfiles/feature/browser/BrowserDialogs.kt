@@ -294,6 +294,9 @@ internal fun ConflictResolutionDialog(
     var customName by remember(prompt.operationId, prompt.sourceEntry.name) {
         mutableStateOf(prompt.sourceEntry.name)
     }
+    val customNameError = remember(customName) {
+        if (customName.isBlank()) null else FileFormatters.validateFileName(customName).exceptionOrNull()?.message
+    }
     val decide: (ConflictResolution) -> Unit = { onResolve(ConflictDecision(it, applyToAll = applyToAll)) }
 
     AetherDialog(
@@ -312,7 +315,13 @@ internal fun ConflictResolutionDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkSecondary,
                 )
-                AetherTextField(value = customName, onValueChange = { customName = it }, label = "Custom name (optional)")
+                AetherTextField(
+                    value = customName,
+                    onValueChange = { customName = it },
+                    label = "Custom name (optional)",
+                    isError = customNameError != null,
+                    supportingText = customNameError,
+                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = applyToAll, onCheckedChange = { applyToAll = it })
                     Text("Apply to remaining conflicts", style = MaterialTheme.typography.bodySmall, color = palette.inkPrimary)
@@ -328,7 +337,7 @@ internal fun ConflictResolutionDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
                     AetherOutlinedButton(
                         modifier = Modifier.weight(1f),
-                        enabled = customName.isNotBlank() && customName != prompt.sourceEntry.name,
+                        enabled = customName.isNotBlank() && customName.trim() != prompt.sourceEntry.name && customNameError == null,
                         onClick = {
                             onResolve(ConflictDecision(resolution = ConflictResolution.RENAME, customName = customName.trim()))
                         },

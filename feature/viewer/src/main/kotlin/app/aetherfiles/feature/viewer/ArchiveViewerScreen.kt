@@ -172,7 +172,8 @@ fun ArchiveViewerScreen(
                         contentPadding = PaddingValues(horizontal = AetherSpacing.md, vertical = AetherSpacing.sm),
                         verticalArrangement = Arrangement.spacedBy(AetherSizes.ListGap),
                     ) {
-                        items(state.entries, key = { it.path + "_" + it.isDirectory }) { item ->
+                        // No keys: archives may list the same path more than once (tar -r, duplicate ZIP names).
+                        items(state.entries) { item ->
                             AetherListRow(
                                 title = item.path.ifBlank { item.name },
                                 subtitle = FileFormatters.formatBytes(item.uncompressedBytes)

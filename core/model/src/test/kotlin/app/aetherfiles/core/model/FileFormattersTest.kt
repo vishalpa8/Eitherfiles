@@ -98,6 +98,15 @@ class FileFormattersTest {
     }
 
     @Test
+    fun checkFileName_keepsNamesFromDiskExactly() {
+        assertEquals("a ", FileFormatters.checkFileName("a ").getOrThrow())
+        assertEquals(" lead.txt", FileFormatters.checkFileName(" lead.txt").getOrThrow())
+        assertTrue(FileFormatters.checkFileName("   ").isFailure)
+        assertTrue(FileFormatters.checkFileName("..").isFailure)
+        assertEquals("a", FileFormatters.validateFileName("a ").getOrThrow())
+    }
+
+    @Test
     fun validateFileName_measuresTheLimitInUtf8Bytes() {
         assertTrue(FileFormatters.validateFileName("a".repeat(255)).isSuccess)
         assertTrue(FileFormatters.validateFileName("a".repeat(256)).isFailure)

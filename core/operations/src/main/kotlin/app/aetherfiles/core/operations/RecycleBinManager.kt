@@ -24,10 +24,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -117,6 +120,9 @@ class RecycleBinManager(
 
     private val stagingIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
+    /** Held while a bin folder is created and registered, and while emptying picks folders to delete. */
+    private val binLayoutMutex = Mutex()
+
     private val _progress = MutableStateFlow<Map<String, RecycleProgress>>(emptyMap())
 
     /** Running Recycle Bin jobs keyed by job id; a job disappears once it finishes or fails. */
@@ -173,12 +179,14 @@ class RecycleBinManager(
                     if (isLocal && isInsideBin(File(entry.reference.id))) {
                         throw IOException("'${entry.name}' is part of the Recycle Bin.")
                     }
-                    if (!stagingContainer.mkdirs()) throw IOException("Unable to prepare the Recycle Bin for '${entry.name}'.")
-                    stagingIds += itemId
                     // Recorded before anything moves: a crash mid-move then leaves an entry that owns the
                     // payload, never an unclaimed bin folder that emptying the bin would delete.
-                    trashStore.upsert(item)
-                    registered = true
+                    binLayoutMutex.withLock {
+                        if (!stagingContainer.mkdirs()) throw IOException("Unable to prepare the Recycle Bin for '${entry.name}'.")
+                        stagingIds += itemId
+                        trashStore.upsert(item)
+                        registered = true
+                    }
                     val staged = stageIntoTrash(entry, payloadTarget, binRoot, tracker)
                     succeeded++
                     changeNotifier.notifyChanged(listOf(entry.parentReference))
@@ -323,10 +331,13 @@ class RecycleBinManager(
         // Items still being moved in stay: their files are only partly in the bin yet.
         val staging = stagingIds.toSet()
         val all = trashStore.getAll().filterNot { it.id in staging }
-        if (staging.isEmpty()) trashStore.deleteAll() else all.forEach { trashStore.deleteById(it.id) }
+        // By id, never "delete all": an item binned after the read above keeps its entry and files.
+        trashStore.deleteByIds(all.map { it.id })
         withProgress(UUID.randomUUID().toString(), RecycleProgress.Kind.DELETE, "Emptying Recycle Bin") { tracker ->
             tracker.addTotals(LocalMeasure(all.sumOf { it.sizeBytes.coerceAtLeast(0L) }, 0))
-            purgeContainers(all.map(::containerOf) + leftoverContainers(), tracker)
+            // Chosen and set aside under the lock, so a folder a new bin move is filling is never picked.
+            val aside = binLayoutMutex.withLock { setAside(all.map(::containerOf) + leftoverContainers()) }
+            deleteAside(aside, tracker)
         }
         all.size
     }
@@ -337,11 +348,13 @@ class RecycleBinManager(
      * Bin folders no entry points to: interrupted purges, or bins from a previous install. Skipped while
      * anything is moving in or out, since a move in progress owns a folder that has no entry yet.
      */
-    private fun leftoverContainers(): List<File> {
-        val busy = _progress.value.values.any { it.kind != RecycleProgress.Kind.DELETE }
+    private suspend fun leftoverContainers(): List<File> {
+        val busy = stagingIds.isNotEmpty() || _progress.value.values.any { it.kind != RecycleProgress.Kind.DELETE }
+        val owned = trashStore.getAll().mapTo(HashSet()) { containerOf(it).absolutePath }
         return trashRootProvider.allTrashRoots().flatMap { root ->
             root.listFiles().orEmpty().filter { child ->
-                child.name != ".nomedia" && (!busy || child.name.startsWith(PURGE_PREFIX))
+                child.name != ".nomedia" && child.absolutePath !in owned &&
+                    (!busy || child.name.startsWith(PURGE_PREFIX))
             }
         }
     }
@@ -350,12 +363,17 @@ class RecycleBinManager(
      * Renames each container aside first (instant, so nothing half-deleted is ever shown) and then
      * deletes the trees with several workers in parallel. Returns how many files were left behind.
      */
-    private suspend fun purgeContainers(containers: List<File>, tracker: ProgressTracker?): Int {
-        val aside = containers.distinct().filter { it.exists() }.map { container ->
+    private suspend fun purgeContainers(containers: List<File>, tracker: ProgressTracker?): Int =
+        deleteAside(setAside(containers), tracker)
+
+    private fun setAside(containers: List<File>): List<File> =
+        containers.distinct().filter { it.exists() }.map { container ->
             if (container.name.startsWith(PURGE_PREFIX)) return@map container
             val target = File(container.parentFile, PURGE_PREFIX + container.name)
             if (container.renameTo(target)) target else container
         }
+
+    private suspend fun deleteAside(aside: List<File>, tracker: ProgressTracker?): Int {
         val failed = AtomicInteger(0)
         coroutineScope {
             aside.forEach { launch(deleteDispatcher) { deleteTreeParallel(it, tracker, failed) } }
@@ -478,7 +496,11 @@ class RecycleBinManager(
             if (runCatching { Files.delete(source.toPath()) }.isSuccess) removal.removed++ else if (source.exists()) removal.left++
             return
         }
-        if (!copy.exists() || (copy.isFile && copy.length() != source.length())) {
+        // Newer than the copy's stamped time means it was written during the copy. (Where the stamp
+        // couldn't be set, the copy's own time is later still, so an unchanged file still goes.)
+        val changed = copy.isFile && !isSymlink(source) &&
+            (copy.length() != source.length() || source.lastModified() > copy.lastModified() + MTIME_TOLERANCE_MS)
+        if (!copy.exists() && !isSymlink(copy) || changed) {
             removal.left++
             return
         }
@@ -517,7 +539,7 @@ class RecycleBinManager(
 
     /** A provider-supplied name used as a local file name; anything that could leave the folder is refused. */
     private fun safeChildName(name: String): String? =
-        FileFormatters.validateFileName(name).getOrNull()?.takeIf { it == name }
+        FileFormatters.checkFileName(name).getOrNull()
 
     private fun ensureFreeSpace(dir: File, neededBytes: Long, purpose: String) {
         if (neededBytes <= 0L) return
@@ -540,7 +562,11 @@ class RecycleBinManager(
     }
 
     private suspend fun copyLocalRecursive(source: File, destination: File, tracker: ProgressTracker) {
-        if (source.isDirectory) {
+        if (isSymlink(source)) {
+            // The link itself, not what it points to: a folder link back up the tree would never end.
+            Files.copy(source.toPath(), destination.toPath(), LinkOption.NOFOLLOW_LINKS)
+            tracker.addItems(1)
+        } else if (source.isDirectory) {
             if (!destination.exists() && !destination.mkdirs()) {
                 throw IOException("Unable to create staging directory: ${destination.path}")
             }
@@ -548,11 +574,14 @@ class RecycleBinManager(
                 copyLocalRecursive(child, File(destination, child.name), tracker)
             }
         } else {
+            val modifiedBefore = source.lastModified()
             // Synced: the original is deleted as soon as the tree is copied.
             val copied = copier.copyLocalResumable(source, destination, startOffset = 0L, onBytesDelta = tracker::addBytes)
             if (copied != source.length()) {
                 throw IOException("Incomplete copy while staging '${source.name}'.")
             }
+            // Kept on the copy, so removing the original can tell whether it changed during the copy.
+            if (modifiedBefore > 0L) destination.setLastModified(modifiedBefore)
             tracker.addItems(1)
         }
     }
@@ -595,6 +624,9 @@ class RecycleBinManager(
         mimeType: String?,
         tracker: ProgressTracker,
     ): StorageReference {
+        if (isSymlink(localSource) && localSource.isDirectory) {
+            throw IOException("'${localSource.name}' is a link to a folder, which can't be restored to this location.")
+        }
         if (localSource.isDirectory) {
             val createdDir = dstProvider.createDirectory(dstParent, targetName).getOrThrow()
             localSource.listFiles()?.forEach { child ->
@@ -701,5 +733,8 @@ class RecycleBinManager(
         const val PURGE_PREFIX = ".purge-"
         const val DELETE_BATCH = 64
         const val DELETE_WORKERS = 8
+
+        /** FAT-formatted cards store modified times in 2-second steps. */
+        const val MTIME_TOLERANCE_MS = 2_000L
     }
 }

@@ -146,6 +146,8 @@ data class OperationResult(
     val createdReferences: List<StorageReference> = emptyList(),
     val verifiedChecksums: Map<String, String> = emptyMap(),
     val message: String? = null,
+    /** Every failure; [failedItems] may list only the first of them. */
+    val failedCount: Int = failedItems.size,
 )
 
 data class OperationJournalRecord(

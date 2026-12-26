@@ -52,7 +52,8 @@ class StorageRegistry @Inject constructor(
 
     suspend fun listAllLocations(): List<StorageLocation> {
         val local = localProvider.listLocations()
-        pruneDisconnectedDeviceData(local, emptyList())
+        // SAF trees are read here too: an empty list would mean "none mounted" and drop every SAF favorite.
+        pruneDisconnectedDeviceData(local, activeSafLocations = null)
         return local
     }
 
@@ -70,13 +71,15 @@ class StorageRegistry @Inject constructor(
             .map { it.rootReference.id.substringBefore("||") }
             .toSet()
 
+        // Only the volume decides. Whether the item itself exists can't: without the storage permission
+        // (just reinstalled, or revoked) every file reads as missing, and all favorites would go.
         fun isLocationMounted(providerId: String, referenceId: String): Boolean = when (providerId) {
             LocalStorageProvider.PROVIDER_ID -> {
-                val file = File(referenceId)
-                val canonical = runCatching { file.canonicalPath }.getOrDefault(referenceId)
-                localRoots.any { root ->
+                val canonical = runCatching { File(referenceId).canonicalPath }.getOrDefault(referenceId)
+                // No roots at all means discovery failed, not that every volume was removed.
+                localRoots.isEmpty() || localRoots.any { root ->
                     canonical == root || canonical.startsWith("$root${File.separator}")
-                } && file.exists()
+                }
             }
             SafStorageProvider.PROVIDER_ID -> {
                 val tree = referenceId.substringBefore("||")
@@ -95,12 +98,13 @@ class StorageRegistry @Inject constructor(
                 recentAccessDao.deleteByKey(recent.stableKey)
             }
         }
+        // Keys are StorageReference.stableKey values: "providerId::id".
         preferencesRepository.pruneFolderFiltersNotMatching { folderKey ->
-            val sepIdx = folderKey.indexOf(':')
+            val sepIdx = folderKey.indexOf("::")
             if (sepIdx <= 0) true
             else {
                 val providerId = folderKey.substring(0, sepIdx)
-                val refId = folderKey.substring(sepIdx + 1)
+                val refId = folderKey.substring(sepIdx + 2)
                 isLocationMounted(providerId, refId)
             }
         }

@@ -389,9 +389,13 @@ Read in part: `FileOperationEngine.kt` (lines 1–130 + outline of all functions
 
 Read line by line: `FileOperationEngine.kt`, `BufferedStreamCopier.kt`, `RecycleBinManager.kt`, `OperationJournalStore.kt`, `LocalStorageProvider.kt`, `SafStorageProvider.kt`, `MediaStoreStorageProvider.kt` (listing), `StorageRegistry.kt` (sharing), `LocalSearchEngine.kt`, `BrowserViewModel.kt` (listing, paste, tools), `BrowserScreen.kt` (FAB, selection bar), `TextViewerViewModel.kt`, `TextContent.kt`, `PdfViewerViewModel.kt`, `ArchiveViewerViewModel.kt`, `PdfEngine.kt`, `ArchiveEngine.kt` (extract and compress paths), `DuplicateFinder.kt`, `DuplicatesViewModel.kt`, `TransfersViewModel.kt`, `TransfersScreen.kt`, `RecycleBinViewModel.kt`, `FileIndexer.kt` (outline), `AetherAppRoot.kt` (state).
 
+### Second round (line by line, every in-scope file)
+
+Read in full: every Kotlin source file in `:core:operations`, `:core:storage`, `:core:model`, `:core:database`, `:core:indexing`, `:core:pdf`, `:core:archive`, `:core:nearby` (plus the Rust engine `core/nearby/rust/src/lib.rs` and `Cargo.toml`), `:core:designsystem`, every `:feature:*` module, the app shell (`AetherApplication`, `MainActivity`, `AppNavigationViewModel`, `AetherAppRoot`), all Gradle build files, `gradle.properties`, `libs.versions.toml`, all manifests, `proguard-rules.pro`, `ci.yml` and `release.yml`.
+
 ### Not reviewed line by line
 
-`release.yml`, `.github/actions/setup-build/action.yml`, `tools/*.ps1`, the Rust Nearby engine (`core/nearby/rust`), the analyzer screens, and the design system. Nearby was reviewed at the Android boundary (service, NFC, tap ticket) only.
+`.github/actions/setup-build/action.yml`, `tools/*.ps1`, and the self-updater (`AppUpdater`, out of scope by your decision).
 
 ---
 
@@ -457,6 +461,47 @@ Manual test data: generate only under `/sdcard/AetherAuditTestData/` and use the
 | L13 (FileProvider width) | Narrowed to shared storage (F17). |
 | L16 (store-restricted permissions) | Not changed: matters only for a future Play / Galaxy Store release; check the official policy pages then. |
 | L22 (CI builds debug only) | Not changed; release/R8 build verified locally for this commit. |
+
+### 6.5 Second round: line-by-line findings and fixes
+
+Found by reading every in-scope file in full after the first fix commit (`a3253db`), and fixed in the commit that adds this section. **CONFIRMED** means reproduced or checked against a built artifact; **CODE-PROVEN** means the failure follows directly from the code cited. Verified locally after the fixes: `:core:model:test testDebugUnitTest lintDebug assembleDebug` green (132 tests, 0 failures) and `:app:assembleRelease` (R8) green.
+
+| # | Label | What was wrong | Fix | Manual test |
+|---|---|---|---|---|
+| F31 | CODE-PROVEN | `FileOperationEngine.pumpQueue` took a task off the queue and registered its job only afterwards. A Cancel in between found neither and the job ran anyway; a Cancel of a Resume not yet queued was lost. | Job registered under the queue lock; a set of operations cancelled before start is dropped when reached; a job cancelled before it starts still frees its slot and clears its journal. | Queue 5 copies with concurrency 1, cancel the 3rd quickly: it never runs, no leftover entry. |
+| F32 | CODE-PROVEN | Progress totals came from a pre-count capped at 25 000 items, so a big tree sat at 100% for most of the job (and "done" could exceed "total"). | The count continues in the background and raises the totals; totals are never below what is done. Pre-count is depth-first (one listing per level in memory) and cancellable. | Copy a folder with 200 000 files: bar keeps moving to the end. |
+| F33 | CODE-PROVEN | Each job kept every failure, created reference, checksum, and a full journal record per file in memory: millions of files meant heap growth until OOM. | Lists keep the first 1 000 entries plus a true `failedCount`; the journal map keeps only row id, retry count and checksum. | Copy 1 000 000 small files: memory stays flat (Android Studio profiler). |
+| F34 | CODE-PROVEN | Empty Recycle Bin called `deleteAll()`: an item binned during emptying lost its entry, then its folder was purged as a "leftover". Bin folder creation could race with the purge's choice of folders. | Delete by id (chunked by 500 for SQLite's argument limit); one mutex covers creating a bin folder and choosing folders to purge; folders owned by an entry are never leftovers. | Start emptying a large bin and delete another file at the same time: the new item stays in the bin with its file. |
+| F35 | CODE-PROVEN | Moving a folder into the bin across volumes followed folder links (endless copy for a link to a parent) and deleted an original that changed during its copy when the length matched. | Links copied as links; the copy keeps the original's modified time and an original newer than that is left in place; restoring a folder link to a non-local place is refused with a message. | Bin a folder from the SD card while another app appends to a file inside it: that file stays in place. |
+| F36 | CODE-PROVEN | `StorageRegistry.listAllLocations` passed "no SAF trees mounted", which deleted every SAF favorite and recent; local favorites were deleted whenever the file couldn't be read (e.g. storage permission not yet granted after a reinstall); folder-filter keys were split at `:` instead of `::`. | SAF trees are read before pruning; only a missing volume removes local items; empty root discovery prunes nothing; keys split at `::`. | Add favorites from internal storage and a SAF folder, revoke All files access, reopen: favorites still there after granting again. |
+| F37 | CODE-PROVEN | SAF child lookup listed the whole folder per lookup, so copying N files into an SD-card folder cost N² rows; `createFile` silently accepted a provider-chosen "name (1)". | One direct document query for Android's external-storage provider; any other name than the requested one (or it plus an added extension) is deleted and reported as taken. | Copy 5 000 files into an empty SD-card folder: speed doesn't drop as it fills. |
+| F38 | CODE-PROVEN | Deleting a huge tree ignored Cancel until finished; deleting a broken link reported success without removing it. | Cancellation checked per item; broken links are deleted. | Delete a folder with 500 000 files permanently and cancel: stops at once. |
+| F39 | CODE-PROVEN | SD cards and USB drives were not listed before Android 11 (`StorageVolume.getDirectory` is API 30+). | Volumes found through each volume's app folder (`getExternalFilesDirs`) on Android 8–10. | On an Android 8–10 phone with an SD card: the card is listed. |
+| F40 | CODE-PROVEN | Every name went through a trimming validator, including names read from disk: a file named `"a "` resolved to `"a"`, a different file, and copies/moves of it were created as `"a"`; the Recycle Bin refused such names outright. | `checkFileName` validates names from disk exactly; only typed names (`validateFileName`, and rename/new folder/new file in the engine) are trimmed. | Create `"a "` and `"a"` (via adb), copy `"a "`: the copy has the trailing space and `"a"` is untouched. |
+| F41 | CODE-PROVEN | A damaged settings file (DataStore) made every read throw, crashing the app on every launch. | `ReplaceFileCorruptionHandler` resets settings instead. | — |
+| F42 | CODE-PROVEN | A notification for every rename / new folder; jobs cancelled while queued left their notification; a final notification could be removed by later clean-up. | Instant operations post nothing; `onRemoved` clears ended jobs; finished jobs forget their notification id. | Rename 10 files: no notifications. Cancel a queued copy: its notification goes. |
+| F43 | CODE-PROVEN | Archive limits of 50 000 entries, 4 GB total and 100:1 refused real archives (photo backups, large video zips). A full disk mid-extract showed "damaged" (7z: "wrong password"). | Limits 1 000 000 entries, no size cap, 1 000:1 above 64 MB; the real guard is a 256 MB free-space reserve checked every 32 MB, which stops with "not enough free space" and removes the partial file. ENOSPC is classified as out of space everywhere. | Unit tests: highly compressible archive extracts; extraction stops before filling storage. Extract a 6 GB zip to a nearly full card: clear message, no partial file. |
+| F44 | CODE-PROVEN | `PdfEngine.imagesToPdf` let raw exceptions through instead of the mapped messages. | Mapped through `failure()` like the other PDF tools. | — |
+| F45 | CODE-PROVEN | The browser's listing cache held up to N listings of any size: a few 200 000-item folders could exhaust the heap. | Budget of 100 000 cached items in total; bigger listings are not cached. | Open several huge folders in turn: no OOM. |
+| F46 | CODE-PROVEN | The selection list was rebuilt from the whole folder for every use in every recomposition of the selection bar. | Computed once per change with `remember`; empty selection costs nothing. | Select one file in a 100 000-item folder: no lag. |
+| F47 | CODE-PROVEN | The conflict dialog's custom name was not validated (empty, `/`, too long, or the same name). | Validated with the same rules as rename; Rename disabled until valid. | Paste a clash, choose a name with `/`: error shown, button disabled. |
+| F48 | CONFIRMED | Archive viewer keyed rows by path; archives may contain the same path twice (`tar -r`, duplicate ZIP names), and Compose `LazyColumn` throws on duplicate keys: crash on open. | Rows not keyed. Every other keyed list in the app was checked for unique keys. | Open a tar with a duplicated entry (`tar -rf a.tar f`): it lists. |
+| F49 | CODE-PROVEN | Editing a large text file in a `TextField` could freeze the UI (ANR); Back left the editor and dropped unsaved changes without asking. | Files over 256 K characters open read-only; Back closes search, then edit mode, then asks "Discard changes?". | Edit, press Back: dialog. Open a 1 MB log: read-only notice. |
+| F50 | CODE-PROVEN | NFC tap-to-pair read the ticket in a loop with no size limit: a card answering forever grew memory and never ended. | Stops after 16 KB. | — |
+| F51 | CODE-PROVEN | Thumbnails of extreme aspect ratios (panoramas in grid cover crop, receipt-strip PDFs) were decoded at full long side: OOM risk. | Long side capped at 8× the thumbnail size in both decoders and the PDF renderer. | Grid view of a folder with a 30 000 × 1 000 panorama: no crash. |
+| F52 | CODE-PROVEN | Duplicates screen drew each group as one list item containing every copy. A file with thousands of copies made one item taller than Compose constraints allow (262 143 px): crash, and every row composed at once. | Each copy is its own lazy item under a group header. | Duplicate one 200 KB file 5 000 times under `AetherAuditTestData`, scan: the list scrolls smoothly. |
+| F53 | CONFIRMED | The APK shipped other libraries for x86 (and, in single-ABI builds, armeabi-v7a/x86_64) but `libaether_nearby.so` only for the ABIs the Rust engine was built for. On such devices the app installed and Nearby crashed with `UnsatisfiedLinkError`. Checked by listing `lib/` in the built APKs. | APK ABIs follow `aether.abis` (`gradle.properties`), the same list the Rust engine is built for; mismatched devices can't install instead of crashing. | — |
+
+### 6.6 Known limits (SUSPECTED, not changed)
+
+Each of these is only a problem at extreme sizes, and fixing it would change behaviour or protocol. They are noted so you can watch for them during manual testing.
+
+| Where | Risk |
+|---|---|
+| `NearbyController.savedFiles()` (`NearbyController.kt:309`) | Walks the whole receive folder into a set after each batch; slow and memory-heavy if that folder holds hundreds of thousands of files. |
+| Rust `walk()` (`lib.rs:463`) | Builds the full file list of what is being sent in native memory before sending; sending millions of files at once uses memory in proportion. |
+| `ArchiveEngine.collectForZip` (`ArchiveEngine.kt:255`) | Lists every file to compress in memory first; compressing millions of files at once uses memory in proportion. |
+| `AppPreferencesRepository.saveFolderFilter` (`AppPreferencesRepository.kt:102`) | Never called (dead code); the per-folder filter feature it belongs to is not wired up. |
 
 ---
 

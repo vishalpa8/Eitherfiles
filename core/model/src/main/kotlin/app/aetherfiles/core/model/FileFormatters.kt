@@ -98,23 +98,26 @@ object FileFormatters {
         }
     }
 
+    /** Validates a name the user typed: surrounding spaces are dropped, then [checkFileName] applies. */
+    fun validateFileName(raw: String): Result<String> = checkFileName(raw.trim())
+
     /**
-     * Validates a single filename segment and rejects traversal or separator characters.
+     * Validates a single filename segment exactly as given and rejects traversal or separator
+     * characters. Names read from disk go through this one: "a " is a real name there, not "a".
      */
-    fun validateFileName(raw: String): Result<String> {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return Result.failure(IllegalArgumentException("Name cannot be empty."))
-        if (trimmed == "." || trimmed == "..") {
+    fun checkFileName(name: String): Result<String> {
+        if (name.isBlank()) return Result.failure(IllegalArgumentException("Name cannot be empty."))
+        if (name == "." || name == "..") {
             return Result.failure(IllegalArgumentException("Name cannot be '.' or '..'."))
         }
-        if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\u0000')) {
+        if (name.contains('/') || name.contains('\\') || name.contains('\u0000')) {
             return Result.failure(IllegalArgumentException("Name contains invalid path characters."))
         }
         // Android file systems cap a name at 255 bytes of UTF-8, so emoji and CJK names hit it well before 255 characters.
-        if (trimmed.toByteArray(Charsets.UTF_8).size > MAX_NAME_BYTES) {
+        if (name.toByteArray(Charsets.UTF_8).size > MAX_NAME_BYTES) {
             return Result.failure(IllegalArgumentException("Name is too long. Use a shorter name."))
         }
-        return Result.success(trimmed)
+        return Result.success(name)
     }
 
     const val MAX_NAME_BYTES = 255

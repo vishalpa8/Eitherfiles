@@ -114,6 +114,9 @@ interface TrashDao {
     @Query("DELETE FROM trash_items WHERE id = :id")
     suspend fun deleteById(id: String)
 
+    @Query("DELETE FROM trash_items WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>)
+
     @Query("DELETE FROM trash_items")
     suspend fun deleteAll()
 }

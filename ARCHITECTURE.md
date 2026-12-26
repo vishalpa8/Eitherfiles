@@ -119,7 +119,7 @@
 - [x] Storage Analyzer "By type" opens each category's files (largest first) straight from the index.
 
 ### Phase 4 — Productivity Tools (Completed)
-- [x] `:core:archive` — Multi-format archive engine (ZIP/ZIP64/AES-256 via Zip4j; 7Z/TAR/TAR.GZ/TAR.BZ2/TAR.XZ/TAR.ZST/GZIP/BZIP2/XZ/ZSTD via Commons Compress, XZ & Zstd-JNI) with canonical Zip Slip containment and archive bomb guards (entry count, max total bytes, expansion ratio).
+- [x] `:core:archive` — Multi-format archive engine (ZIP/ZIP64/AES-256 via Zip4j; 7Z/TAR/TAR.GZ/TAR.BZ2/TAR.XZ/TAR.ZST/GZIP/BZIP2/XZ/ZSTD via Commons Compress, XZ & Zstd-JNI) with canonical Zip Slip containment and archive bomb guards (entry count, expansion ratio, and a free-space reserve that stops extraction before the storage fills).
 - [x] `:core:pdf` — Streamed, temp-file-backed PdfBox-Android toolkit: AES-256 Lock & Unlock (atomic in-place replace or collision-safe copy), Merge PDFs, Split/Extract pages, Rotate, Reorder, and Images-to-PDF.
 - [x] `:feature:viewer` — Clean built-in viewers for PDFs (`PdfRenderer` + zoom + Lock/Unlock + page tools), Archives (entry inspection + Extract here / to folder + password prompt), Text/Code/Markdown/JSON (pretty JSON, inline find, bounded read, edit & atomic save), and Images (zoom + EXIF metadata). Contextually integrated across Browser menus and file open routing.
 

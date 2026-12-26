@@ -159,20 +159,27 @@ class ArchiveEngine @Inject constructor() {
             onProgress = onProgress,
         )
 
-        val count = when (format) {
-            ArchiveFormat.ZIP -> extractZip(archiveFile, password, guard)
-            ArchiveFormat.SEVEN_Z -> extractSevenZ(archiveFile, password, guard)
-            ArchiveFormat.TAR,
-            ArchiveFormat.TAR_GZ,
-            ArchiveFormat.TAR_BZ2,
-            ArchiveFormat.TAR_XZ,
-            ArchiveFormat.TAR_ZST,
-            -> extractTar(archiveFile, format, guard)
-            ArchiveFormat.GZIP,
-            ArchiveFormat.BZIP2,
-            ArchiveFormat.XZ,
-            ArchiveFormat.ZSTD,
-            -> extractSingleStream(archiveFile, format, guard)
+        val count = try {
+            when (format) {
+                ArchiveFormat.ZIP -> extractZip(archiveFile, password, guard)
+                ArchiveFormat.SEVEN_Z -> extractSevenZ(archiveFile, password, guard)
+                ArchiveFormat.TAR,
+                ArchiveFormat.TAR_GZ,
+                ArchiveFormat.TAR_BZ2,
+                ArchiveFormat.TAR_XZ,
+                ArchiveFormat.TAR_ZST,
+                -> extractTar(archiveFile, format, guard)
+                ArchiveFormat.GZIP,
+                ArchiveFormat.BZIP2,
+                ArchiveFormat.XZ,
+                ArchiveFormat.ZSTD,
+                -> extractSingleStream(archiveFile, format, guard)
+            }
+        } catch (e: Exception) {
+            if (e !is ArchiveException.OutOfSpace && e !is CancellationException && e.isOutOfSpace()) {
+                throw ArchiveException.OutOfSpace(cause = e)
+            }
+            throw e
         }
         guard.reportProgress(force = true)
         count
@@ -551,6 +558,7 @@ class ArchiveEngine @Inject constructor() {
     ): ArchiveException {
         val mentionsPassword = e is PasswordRequiredException || e.message?.contains("password", ignoreCase = true) == true
         return when {
+            e.isOutOfSpace() -> ArchiveException.OutOfSpace(cause = e)
             mentionsPassword && password.isNullOrEmpty() -> ArchiveException.PasswordRequired()
             mentionsPassword -> ArchiveException.WrongPassword()
             encryptedContent && !password.isNullOrEmpty() && e is IOException -> ArchiveException.WrongPassword()
@@ -649,6 +657,12 @@ class ArchiveEngine @Inject constructor() {
         return 1
     }
 
+    private fun Throwable.isOutOfSpace(): Boolean =
+        generateSequence(this) { it.cause }.take(8).any { t ->
+            val msg = t.message.orEmpty()
+            msg.contains("ENOSPC") || msg.contains("No space left", ignoreCase = true)
+        }
+
     private fun mapZipException(e: ZipException): ArchiveException = when (e.type) {
         ZipException.Type.WRONG_PASSWORD -> ArchiveException.WrongPassword()
         ZipException.Type.UNKNOWN_COMPRESSION_METHOD -> ArchiveException.UnsupportedFormat(e.message ?: "Unsupported ZIP method")
@@ -704,6 +718,7 @@ class ArchiveEngine @Inject constructor() {
         private var processedEntries = 0
         private var totalEntries = 0
         private var totalBytesWritten = 0L
+        private var bytesAtSpaceCheck = 0L
 
         fun beginEntry(rawName: String, processedBefore: Int, total: Int) {
             entriesSeen++
@@ -795,6 +810,14 @@ class ArchiveEngine @Inject constructor() {
                                 )
                             }
                         }
+                        if (totalBytesWritten - bytesAtSpaceCheck >= SPACE_CHECK_INTERVAL_BYTES) {
+                            bytesAtSpaceCheck = totalBytesWritten
+                            // 0 means the free space couldn't be read; the write itself then reports a full disk.
+                            val free = runCatching { canonicalDest.usableSpace }.getOrDefault(0L)
+                            if (free in 1 until limits.minFreeBytes) {
+                                throw ArchiveException.OutOfSpace("Stopped extracting: the storage is almost full.")
+                            }
+                        }
                         output.write(buffer, 0, n)
                         reportProgress()
                     }
@@ -810,6 +833,7 @@ class ArchiveEngine @Inject constructor() {
         private const val STREAM_BUFFER = 64 * 1024
         private const val COPY_BUFFER = 256 * 1024
         private const val ZIP32_LIMIT = 0xFFFFFFFFL
+        private const val SPACE_CHECK_INTERVAL_BYTES = 32L * 1024 * 1024
         private const val DOS_EPOCH_MS = 315_532_800_000L
 
         private val PRECOMPRESSED_EXTENSIONS = setOf(

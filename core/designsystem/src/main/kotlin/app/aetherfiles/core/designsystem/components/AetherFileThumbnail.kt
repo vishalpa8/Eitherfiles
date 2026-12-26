@@ -123,9 +123,11 @@ fun decodeBoundedImage(file: File, targetPx: Int, cover: Boolean = false): Decod
         val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
             sourceWidth = info.size.width
             sourceHeight = info.size.height
-            val edge = if (cover) min(sourceWidth, sourceHeight) else max(sourceWidth, sourceHeight)
-            if (edge > targetPx) {
-                val scale = targetPx.toFloat() / edge
+            val longest = max(sourceWidth, sourceHeight)
+            val edge = if (cover) min(sourceWidth, sourceHeight) else longest
+            if (edge > targetPx || longest > targetPx * MAX_COVER_ASPECT) {
+                // Covering by the short side alone would decode a panorama almost at full size.
+                val scale = min(targetPx.toFloat() / edge, targetPx.toFloat() * MAX_COVER_ASPECT / longest)
                 decoder.setTargetSize(
                     (sourceWidth * scale).roundToInt().coerceAtLeast(1),
                     (sourceHeight * scale).roundToInt().coerceAtLeast(1),
@@ -145,6 +147,7 @@ fun decodeBoundedImage(file: File, targetPx: Int, cover: Boolean = false): Decod
             var sample = 1
             if (cover) {
                 while (min(w, h) / (sample * 2) >= targetPx) sample *= 2
+                while (max(w, h) / sample > targetPx * MAX_COVER_ASPECT) sample *= 2
             } else {
                 while (max(w, h) / sample > targetPx) sample *= 2
             }
@@ -157,6 +160,9 @@ fun decodeBoundedImage(file: File, targetPx: Int, cover: Boolean = false): Decod
 }
 
 private val thumbnailDispatcher = Dispatchers.IO.limitedParallelism(4)
+
+/** A preview's long side may be at most this many times its target size, whatever the source's shape. */
+private const val MAX_COVER_ASPECT = 8
 
 private class CachedThumbnail(val bitmap: Bitmap?, val lastModified: Long)
 
@@ -221,7 +227,10 @@ private fun renderPdfFirstPage(file: File, targetPx: Int): Bitmap? {
         PdfRenderer(pfd).use { renderer ->
             if (renderer.pageCount == 0) return null
             renderer.openPage(0).use { page ->
-                val scale = targetPx.toFloat() / min(page.width, page.height).coerceAtLeast(1)
+                val scale = min(
+                    targetPx.toFloat() / min(page.width, page.height).coerceAtLeast(1),
+                    targetPx.toFloat() * MAX_COVER_ASPECT / max(page.width, page.height).coerceAtLeast(1),
+                )
                 val width = (page.width * scale).roundToInt().coerceAtLeast(1)
                 val height = (page.height * scale).roundToInt().coerceAtLeast(1)
                 val bitmap = createBitmap(width, height)

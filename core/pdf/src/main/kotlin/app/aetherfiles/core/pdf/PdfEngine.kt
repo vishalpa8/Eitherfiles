@@ -380,27 +380,33 @@ class PdfEngine @Inject constructor(
     ): File = withContext(Dispatchers.IO) {
         ensureInit()
         if (images.isEmpty()) throw PdfException("Select at least one image.")
-        PDDocument(tempMem()).use { doc ->
-            var added = 0
-            for (imgFile in images) {
-                currentCoroutineContext().ensureActive()
-                val bitmap = decodeBoundedBitmap(imgFile, MAX_IMAGE_DIM) ?: continue
-                try {
-                    val pageRect = fitToA4OrAspect(bitmap.width, bitmap.height)
-                    val page = PDPage(pageRect)
-                    doc.addPage(page)
-                    val pdImage = JPEGFactory.createFromImage(doc, bitmap, 0.88f)
-                    PDPageContentStream(doc, page).use { stream ->
-                        stream.drawImage(pdImage, 0f, 0f, pageRect.width, pageRect.height)
+        try {
+            PDDocument(tempMem()).use { doc ->
+                var added = 0
+                for (imgFile in images) {
+                    currentCoroutineContext().ensureActive()
+                    val bitmap = decodeBoundedBitmap(imgFile, MAX_IMAGE_DIM) ?: continue
+                    try {
+                        val pageRect = fitToA4OrAspect(bitmap.width, bitmap.height)
+                        val page = PDPage(pageRect)
+                        doc.addPage(page)
+                        val pdImage = JPEGFactory.createFromImage(doc, bitmap, 0.88f)
+                        PDPageContentStream(doc, page).use { stream ->
+                            stream.drawImage(pdImage, 0f, 0f, pageRect.width, pageRect.height)
+                        }
+                        added++
+                    } finally {
+                        bitmap.recycle()
                     }
-                    added++
-                } finally {
-                    bitmap.recycle()
                 }
+                if (added == 0) throw PdfException("None of the selected images could be read.")
+                if (password != null) doc.protect(protection(password))
+                saveAtomically(destination) { part -> doc.save(part) }
             }
-            if (added == 0) throw PdfException("None of the selected images could be read.")
-            if (password != null) doc.protect(protection(password))
-            saveAtomically(destination) { part -> doc.save(part) }
+        } catch (e: PdfException) {
+            throw e
+        } catch (e: Exception) {
+            throw failure(e, "Couldn't create PDF")
         }
     }
 

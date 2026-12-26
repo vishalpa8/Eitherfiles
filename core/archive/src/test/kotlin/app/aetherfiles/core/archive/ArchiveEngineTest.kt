@@ -117,6 +117,38 @@ class ArchiveEngineTest {
     }
 
     @Test
+    fun `highly compressible archive extracts under default limits`() = runTest {
+        val zip = zerosZip("sparse.zip", 40)
+        val outDir = tempFolder.newFolder("sparse_out")
+        assertEquals(1, engine.extract(zip, outDir))
+        assertEquals(40L * 1024 * 1024, File(outDir, "zeros.bin").length())
+    }
+
+    @Test
+    fun `extraction stops before filling the storage and removes the partial file`() = runTest {
+        val zip = zerosZip("full.zip", 40)
+        val outDir = tempFolder.newFolder("full_out")
+        try {
+            engine.extract(zip, outDir, limits = ArchiveSecurityLimits(minFreeBytes = Long.MAX_VALUE))
+            fail("Expected OutOfSpace")
+        } catch (_: ArchiveException.OutOfSpace) {
+            // expected
+        }
+        assertFalse(File(outDir, "zeros.bin").exists())
+    }
+
+    private fun zerosZip(name: String, megabytes: Int): File {
+        val zip = File(tempFolder.root, name)
+        val chunk = ByteArray(1024 * 1024)
+        ZipOutputStream(zip.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("zeros.bin"))
+            repeat(megabytes) { zos.write(chunk) }
+            zos.closeEntry()
+        }
+        return zip
+    }
+
+    @Test
     fun `zip round trip is byte identical and readable by strict streaming readers`() = runTest {
         val srcDir = tempFolder.newFolder("bytes")
         val random = Random(42)

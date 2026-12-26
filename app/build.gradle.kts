@@ -49,6 +49,13 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // Same ABIs the Nearby engine is built for (core/nearby). Other libraries also ship x86 and
+        // more; without this filter the APK installs where libaether_nearby.so is missing and
+        // Nearby crashes on first use.
+        ndk {
+            abiFilters += providers.gradleProperty("aether.abis").orElse("arm64-v8a,armeabi-v7a,x86_64").get()
+                .split(',').map(String::trim).filter(String::isNotEmpty)
+        }
     }
 
     signingConfigs {

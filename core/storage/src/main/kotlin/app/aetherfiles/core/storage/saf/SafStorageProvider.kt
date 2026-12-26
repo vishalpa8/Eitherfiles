@@ -211,6 +211,7 @@ class SafStorageProvider @Inject constructor(
      * child's name separately, which is thousands of round trips in a large folder.
      */
     private fun findChildUri(parentUri: Uri, name: String): Uri? {
+        externalStorageChild(parentUri, name)?.let { return it.getOrNull() }
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
             parentUri,
             DocumentsContract.getDocumentId(parentUri),
@@ -229,10 +230,30 @@ class SafStorageProvider @Inject constructor(
         return null
     }
 
+    /**
+     * Android's own storage provider (SD cards, USB drives) names documents "root:relative/path", so a
+     * child is one direct query instead of a listing of the whole folder; copying thousands of files
+     * into one folder would otherwise read that folder once per file. Null for any other provider;
+     * otherwise the child's URI, or a null value when nothing has that name.
+     */
+    private fun externalStorageChild(parentUri: Uri, name: String): Result<Uri?>? {
+        if (parentUri.authority != EXTERNAL_STORAGE_AUTHORITY) return null
+        val parentId = runCatching { DocumentsContract.getDocumentId(parentUri) }.getOrNull() ?: return null
+        if (':' !in parentId) return null
+        val childId = if (parentId.endsWith(':')) "$parentId$name" else "$parentId/$name"
+        val childUri = DocumentsContract.buildDocumentUriUsingTree(parentUri, childId)
+        return Result.success(
+            runCatching {
+                context.contentResolver.query(childUri, arrayOf(Document.COLUMN_DOCUMENT_ID), null, null, null)
+                    ?.use { if (it.moveToFirst()) childUri else null }
+            }.getOrNull(),
+        )
+    }
+
     override suspend fun createDirectory(parent: StorageReference, name: String): Result<FileEntry> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val validated = FileFormatters.validateFileName(name).getOrThrow()
+                val validated = FileFormatters.checkFileName(name).getOrThrow()
                 val parentDoc = resolveDocument(parent)
                     ?: throw SecurityException("Parent SAF folder is no longer accessible.")
                 if (findChildUri(parentDoc.uri, validated) != null) {
@@ -250,11 +271,17 @@ class SafStorageProvider @Inject constructor(
         mimeType: String,
     ): Result<FileEntry> = withContext(Dispatchers.IO) {
         runCatching {
-            val validated = FileFormatters.validateFileName(name).getOrThrow()
+            val validated = FileFormatters.checkFileName(name).getOrThrow()
             val parentDoc = resolveDocument(parent)
                 ?: throw SecurityException("Parent SAF folder is no longer accessible.")
             val created = parentDoc.createFile(mimeType, validated)
                 ?: throw IOException("Storage provider failed to create file '$validated'.")
+            // Providers may add an extension for the MIME type, but "name (1)" means the name was taken.
+            val actual = created.name
+            if (actual != null && actual != validated && !actual.startsWith("$validated.")) {
+                created.delete()
+                throw IOException("A file named '$validated' already exists.")
+            }
             toFileEntry(created, extractTreeUri(parent.id), parent)
         }
     }
@@ -262,7 +289,7 @@ class SafStorageProvider @Inject constructor(
     override suspend fun rename(reference: StorageReference, newName: String): Result<FileEntry> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val validated = FileFormatters.validateFileName(newName).getOrThrow()
+                val validated = FileFormatters.checkFileName(newName).getOrThrow()
                 val doc = resolveDocument(reference)
                     ?: throw SecurityException("Document is no longer accessible.")
                 val oldName = doc.name
@@ -435,5 +462,6 @@ class SafStorageProvider @Inject constructor(
     companion object {
         const val PROVIDER_ID = "saf"
         private const val SEP = "||"
+        private const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents"
     }
 }

@@ -127,10 +127,10 @@ class ArchiveViewerViewModel @Inject constructor(
                         it.copy(isExtracting = false, extractProgressText = null, needsPassword = true, passwordError = "Incorrect password.")
                     }
                     else -> _uiState.update {
-                        val reason = if (err is ArchiveException.SecurityViolation) {
-                            "it isn't safe to open"
-                        } else {
-                            "it may be damaged or in an unsupported format"
+                        val reason = when (err) {
+                            is ArchiveException.OutOfSpace -> "there isn't enough free space"
+                            is ArchiveException.SecurityViolation -> "it isn't safe to open"
+                            else -> "it may be damaged or in an unsupported format"
                         }
                         it.copy(isExtracting = false, extractProgressText = null, message = "Couldn't extract ${file.name}: $reason.")
                     }

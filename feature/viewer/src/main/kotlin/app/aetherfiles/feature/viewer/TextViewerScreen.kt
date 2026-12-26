@@ -41,7 +41,10 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aetherfiles.core.designsystem.components.AetherBar
+import app.aetherfiles.core.designsystem.components.AetherButton
+import app.aetherfiles.core.designsystem.components.AetherCancelButton
 import app.aetherfiles.core.designsystem.components.AetherCompactSearchField
+import app.aetherfiles.core.designsystem.components.AetherDialog
 import app.aetherfiles.core.designsystem.components.AetherErrorState
 import app.aetherfiles.core.designsystem.components.AetherIconButton
 import app.aetherfiles.core.designsystem.components.AetherTopBar
@@ -68,12 +71,36 @@ fun TextViewerScreen(
     var showSearch by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
 
+    var confirmDiscard by remember { mutableStateOf(false) }
+
     val closeFind = {
         showSearch = false
         findQuery = ""
     }
-    BackHandler(enabled = showSearch || state.isEditing) {
-        if (showSearch) closeFind() else viewModel.setEditing(false)
+    val leave = { if (state.isDirty) confirmDiscard = true else onBack() }
+    BackHandler(enabled = showSearch || state.isEditing || state.isDirty) {
+        when {
+            showSearch -> closeFind()
+            state.isEditing -> viewModel.setEditing(false)
+            else -> leave()
+        }
+    }
+
+    if (confirmDiscard) {
+        AetherDialog(
+            onDismissRequest = { confirmDiscard = false },
+            title = { Text("Discard changes?", color = palette.inkPrimary) },
+            text = { Text("Your edits to ${state.fileName} haven't been saved.", color = palette.inkSecondary) },
+            confirmButton = {
+                AetherButton(
+                    onClick = {
+                        confirmDiscard = false
+                        onBack()
+                    },
+                ) { Text("Discard") }
+            },
+            dismissButton = { AetherCancelButton(onClick = { confirmDiscard = false }, label = "Keep editing") },
+        )
     }
 
     LaunchedEffect(entry.reference.id) {
@@ -109,7 +136,7 @@ fun TextViewerScreen(
                         if (state.isTruncated) append(" · Showing first 2 MB")
                         if (state.isDirty) append(" · Unsaved")
                     },
-                    onBack = onBack,
+                    onBack = leave,
                     actions = {
                         if (!state.isLoading && state.error == null) {
                             if (state.isEditing) {

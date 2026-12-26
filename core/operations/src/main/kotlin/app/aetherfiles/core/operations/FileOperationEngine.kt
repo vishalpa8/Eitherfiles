@@ -31,6 +31,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -122,6 +124,9 @@ class FileOperationEngine(
 
     /** Operations queued or running; a second Resume or Retry tap must not run the same journal twice. */
     private val scheduledIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Cancelled before they reached the queue; dropped instead of started when they get there. */
+    private val cancelledBeforeStart: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val pauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val conflictMutex = Mutex()
 
@@ -175,17 +180,22 @@ class FileOperationEngine(
         if (active != null) {
             active.cancel(CancellationException("Cancelled by user"))
         } else {
+            if (operationId in scheduledIds) cancelledBeforeStart += operationId
             // Cancel a queued or paused operation cleanly in the journal and clean up temp files.
             engineScope.launch {
                 val removedQueued = queueMutex.withLock {
                     pendingQueue.removeIf { it.operationId == operationId }
                 }
-                if (removedQueued) scheduledIds.remove(operationId)
+                if (removedQueued) {
+                    scheduledIds.remove(operationId)
+                    cancelledBeforeStart.remove(operationId)
+                }
                 val record = journalStore.getRecord(operationId)
                 if (removedQueued || record != null) {
                     cleanupTempFilesForOperation(operationId)
                     journalStore.deleteRecord(operationId)
                     _activeOperations.update { list -> list.filterNot { it.operationId == operationId } }
+                    notificationSink.onRemoved(operationId)
                 }
             }
         }
@@ -316,6 +326,7 @@ class FileOperationEngine(
             val allowed = record != null && if (isRetry) record.isRetryable else record.isResumable
             if (!allowed) {
                 scheduledIds.remove(operationId)
+                cancelledBeforeStart.remove(operationId)
                 return@launch
             }
             pauseFlags.remove(operationId)
@@ -378,35 +389,58 @@ class FileOperationEngine(
 
     private suspend fun pumpQueue() {
         val maxConcurrent = runCatching { maxConcurrencyProvider() }.getOrDefault(2).coerceIn(1, 4)
-        val toStart = mutableListOf<QueuedTask>()
+        val toStart = mutableListOf<Job>()
+        val dropped = mutableListOf<String>()
         queueMutex.withLock {
             while (runningCount < maxConcurrent && pendingQueue.isNotEmpty()) {
-                val next = pendingQueue.poll() ?: break
+                val task = pendingQueue.poll() ?: break
+                if (cancelledBeforeStart.remove(task.operationId)) {
+                    dropped += task.operationId
+                    continue
+                }
                 runningCount++
-                toStart += next
-            }
-        }
-        for (task in toStart) {
-            // Registered before it starts, so a job that finishes at once can't leave a stale entry behind.
-            val job = engineScope.launch(start = CoroutineStart.LAZY) {
-                try {
+                val started = AtomicBoolean(false)
+                // Registered while still under the queue lock: a Cancel that no longer finds the task
+                // in the queue always finds its job, instead of missing it and letting it run.
+                val job = engineScope.launch(start = CoroutineStart.LAZY) {
+                    started.set(true)
                     val result = task.runner()
                     task.onComplete?.invoke(result)
-                } finally {
-                    // A cancelled job must still free its slot, or the queue stops starting work.
-                    withContext(NonCancellable) {
+                }
+                activeJobs[task.operationId] = job
+                // Not a finally block: a job cancelled before it starts never runs its body, but must
+                // still free its slot, or the queue stops starting work.
+                job.invokeOnCompletion { cause ->
+                    // engineScope is never cancelled, so this cleanup always runs to the end.
+                    engineScope.launch {
+                        if (cause is CancellationException && !started.get()) discardCancelled(task.operationId)
+                        // Ended without a final record: its "Queued" or progress notification must not stay up.
+                        if (cause != null) notificationSink.onRemoved(task.operationId)
                         activeJobs.remove(task.operationId)
                         pauseFlags.remove(task.operationId)
                         scheduledIds.remove(task.operationId)
                         _activeOperations.update { list -> list.filterNot { it.operationId == task.operationId } }
                         queueMutex.withLock { runningCount = (runningCount - 1).coerceAtLeast(0) }
+                        pumpQueue()
                     }
-                    engineScope.launch { pumpQueue() }
                 }
+                toStart += job
             }
-            activeJobs[task.operationId] = job
-            job.start()
         }
+        for (operationId in dropped) {
+            discardCancelled(operationId)
+            scheduledIds.remove(operationId)
+            _activeOperations.update { list -> list.filterNot { it.operationId == operationId } }
+            notificationSink.onRemoved(operationId)
+        }
+        toStart.forEach { it.start() }
+    }
+
+    /** Clears the journal of an operation cancelled before it ran, as a Cancel of a paused one does. */
+    private suspend fun discardCancelled(operationId: String) {
+        if (journalStore.getRecord(operationId) == null) return
+        cleanupTempFilesForOperation(operationId)
+        journalStore.deleteRecord(operationId)
     }
 
     private suspend fun executeInternal(
@@ -555,7 +589,7 @@ class FileOperationEngine(
         val title = "Create folder \"${op.name}\""
         persistStart(operationId, OperationType.CREATE_FOLDER, OperationPriority.HIGH, ChecksumAlgorithm.NONE, ConflictResolution.ASK, title, op.name, op.parent, 1, 0L, now)
         val provider = providerLookup.providerFor(op.parent.providerId)
-        return provider.createDirectory(op.parent, op.name).fold(
+        return provider.createDirectory(op.parent, op.name.trim()).fold(
             onSuccess = { created ->
                 persistFinish(operationId, OperationStatus.COMPLETED, 1, 1, 0L, 0L, null)
                 OperationResult(operationId, OperationStatus.COMPLETED, 1, 0, emptyList(), listOf(created.reference))
@@ -576,7 +610,7 @@ class FileOperationEngine(
         val title = "Create file \"${op.name}\""
         persistStart(operationId, OperationType.CREATE_FILE, OperationPriority.HIGH, ChecksumAlgorithm.NONE, ConflictResolution.ASK, title, op.name, op.parent, 1, 0L, now)
         val provider = providerLookup.providerFor(op.parent.providerId)
-        return provider.createFile(op.parent, op.name, op.mimeType).fold(
+        return provider.createFile(op.parent, op.name.trim(), op.mimeType).fold(
             onSuccess = { created ->
                 persistFinish(operationId, OperationStatus.COMPLETED, 1, 1, 0L, 0L, null)
                 OperationResult(operationId, OperationStatus.COMPLETED, 1, 0, emptyList(), listOf(created.reference))
@@ -597,7 +631,7 @@ class FileOperationEngine(
         val title = "Rename \"${op.target.name}\" to \"${op.newName}\""
         persistStart(operationId, OperationType.RENAME, OperationPriority.HIGH, ChecksumAlgorithm.NONE, ConflictResolution.ASK, title, op.target.name, null, 1, 0L, now)
         val provider = providerLookup.providerFor(op.target.reference.providerId)
-        return provider.rename(op.target.reference, op.newName).fold(
+        return provider.rename(op.target.reference, op.newName.trim()).fold(
             onSuccess = { renamed ->
                 persistFinish(operationId, OperationStatus.COMPLETED, 1, 1, 0L, 0L, null)
                 OperationResult(operationId, OperationStatus.COMPLETED, 1, 0, emptyList(), listOf(renamed.reference))
@@ -754,7 +788,7 @@ class FileOperationEngine(
         )
 
         // Pre-register top-level sources in the item journal so process death at ANY point can recover them.
-        val journal = mutableMapOf<String, OperationItemRecord>()
+        val journal = mutableMapOf<String, JournalSlot>()
         if (existingItemsBySource.isEmpty()) {
             for (src in sources) {
                 val record = OperationItemRecord(
@@ -769,7 +803,7 @@ class FileOperationEngine(
                     sourceFingerprint = fingerprintOf(src),
                 )
                 val rowId = journalStore.upsertItem(record)
-                journal[src.reference.stableKey] = if (rowId > 0L) record.copy(rowId = rowId) else record
+                journal[src.reference.stableKey] = JournalSlot(rowId = rowId.coerceAtLeast(0L), retryCount = 0, verifiedChecksum = null)
             }
         }
 
@@ -795,6 +829,13 @@ class FileOperationEngine(
             completedBytes = initialCompletedBytes,
             pauseFlag = pauseFlag,
         )
+        // A tree bigger than the quick count is counted to the end alongside the copy, so the bar
+        // doesn't sit at 100% for most of a large job.
+        val fullCount = if (!estimate.truncated) null else engineScope.launch {
+            val full = estimateWork(sources, limit = Int.MAX_VALUE)
+            state.totalItems = maxOf(state.totalItems, initialCompletedItems + full.itemCount)
+            state.totalBytes = maxOf(state.totalBytes, initialCompletedBytes + full.totalBytes)
+        }
 
         try {
             for (source in sources) {
@@ -803,7 +844,7 @@ class FileOperationEngine(
                 val srcProvider = providerLookup.providerFor(source.reference.providerId)
                 if (source.isDirectory && isDescendant(srcProvider, source.reference, destinationDirectory)) {
                     val reason = "Cannot ${verb.lowercase()} '${source.name}' into itself or a subfolder."
-                    state.failures += OperationItemFailure(source.reference, source.name, reason)
+                    state.recordFailure(OperationItemFailure(source.reference, source.name, reason))
                     saveItemState(
                         state = state,
                         source = source,
@@ -844,6 +885,7 @@ class FileOperationEngine(
                 succeededCount = state.succeededItems,
                 skippedCount = state.skippedItems,
                 failedItems = state.failures,
+                failedCount = state.failureCount,
                 createdReferences = state.createdReferences,
                 verifiedChecksums = state.verifiedChecksums,
                 message = errMsg,
@@ -862,6 +904,7 @@ class FileOperationEngine(
                 succeededCount = state.succeededItems,
                 skippedCount = state.skippedItems,
                 failedItems = state.failures,
+                failedCount = state.failureCount,
                 createdReferences = state.createdReferences,
                 verifiedChecksums = state.verifiedChecksums,
                 message = "Paused by user",
@@ -880,6 +923,8 @@ class FileOperationEngine(
                 )
             }
             throw cancel
+        } finally {
+            fullCount?.cancel()
         }
     }
 
@@ -953,7 +998,7 @@ class FileOperationEngine(
         state.completedItems++
         state.succeededItems++
         state.completedBytes += source.sizeBytes
-        state.createdReferences += moved.reference
+        state.recordCreated(moved.reference)
         emitProgress(state, source.name)
         saveItemState(
             state = state,
@@ -1006,7 +1051,7 @@ class FileOperationEngine(
     )
 
     private suspend fun failMoveCleanup(state: TransferCounters, source: FileEntry, reason: String) {
-        state.failures += OperationItemFailure(source.reference, source.name, reason)
+        state.recordFailure(OperationItemFailure(source.reference, source.name, reason))
         saveItemState(
             state = state,
             source = source,
@@ -1037,7 +1082,7 @@ class FileOperationEngine(
             val targetSubDir = if (existingDirRef != null) {
                 if (dstProvider.stat(existingDirRef).getOrNull()?.entry?.isDirectory == false) {
                     val reason = "A file named '$resolvedTargetName' is already where the folder '${source.name}' would go."
-                    state.failures += OperationItemFailure(source.reference, source.name, reason)
+                    state.recordFailure(OperationItemFailure(source.reference, source.name, reason))
                     saveItemState(state, source, targetDirectory, 0L, OperationStatus.FAILED, errorMessage = reason)
                     return false
                 }
@@ -1046,7 +1091,7 @@ class FileOperationEngine(
                 val created = dstProvider.createDirectory(targetDirectory, resolvedTargetName)
                 if (created.isFailure) {
                     val reason = created.exceptionOrNull()?.message ?: "Failed to create folder '$resolvedTargetName'"
-                    state.failures += OperationItemFailure(source.reference, source.name, reason)
+                    state.recordFailure(OperationItemFailure(source.reference, source.name, reason))
                     return false
                 }
                 created.getOrThrow().reference
@@ -1081,20 +1126,20 @@ class FileOperationEngine(
         targetSubDir: StorageReference,
         state: TransferCounters,
     ): Boolean {
-        state.createdReferences += targetSubDir
+        state.recordCreated(targetSubDir)
         // A folder link pointing back up the tree would otherwise be walked (and copied) forever.
         val loopKey = (srcProvider as? LocalStorageProvider)
             ?.let { runCatching { File(source.reference.id).canonicalPath }.getOrNull() }
         if (loopKey != null && !state.openFolders.add(loopKey)) {
             val reason = "Skipped '${source.name}': it links back to a folder that is already being copied."
-            state.failures += OperationItemFailure(source.reference, source.name, reason)
+            state.recordFailure(OperationItemFailure(source.reference, source.name, reason))
             return false
         }
         try {
             val childrenResult = srcProvider.listChildren(source.reference, showHidden = true)
             if (childrenResult.isFailure) {
                 val reason = childrenResult.exceptionOrNull()?.message ?: "Cannot list '${source.name}'"
-                state.failures += OperationItemFailure(source.reference, source.name, reason)
+                state.recordFailure(OperationItemFailure(source.reference, source.name, reason))
                 return false
             }
 
@@ -1301,7 +1346,7 @@ class FileOperationEngine(
                     )
                 }
                 verifiedDigest = destDigest
-                state.verifiedChecksums[source.reference.stableKey] = destDigest
+                state.recordChecksum(source.reference.stableKey, destDigest)
             }
 
             // 3. Publish under the final name.
@@ -1332,7 +1377,7 @@ class FileOperationEngine(
             )
             state.completedItems++
             state.succeededItems++
-            state.createdReferences += publishedRef
+            state.recordCreated(publishedRef)
             emitProgress(state, source.name)
             saveItemState(
                 state = state,
@@ -1363,7 +1408,7 @@ class FileOperationEngine(
         } catch (error: Throwable) {
             runCatching { Files.deleteIfExists(tempFile.toPath()) }
             val reason = error.message ?: "Failed writing '${source.name}'"
-            state.failures += OperationItemFailure(source.reference, source.name, reason)
+            state.recordFailure(OperationItemFailure(source.reference, source.name, reason))
             saveItemState(
                 state = state,
                 source = source,
@@ -1454,7 +1499,7 @@ class FileOperationEngine(
                     throw IOException("${algorithm.label} checksum mismatch on destination for '${source.name}'.")
                 }
                 verifiedDigest = actualHex
-                state.verifiedChecksums[source.reference.stableKey] = actualHex
+                state.recordChecksum(source.reference.stableKey, actualHex)
             }
 
             // Publish: the old file goes only now that its replacement is complete.
@@ -1475,7 +1520,7 @@ class FileOperationEngine(
 
             state.completedItems++
             state.succeededItems++
-            state.createdReferences += published.reference
+            state.recordCreated(published.reference)
             emitProgress(state, source.name)
             saveItemState(
                 state = state,
@@ -1505,7 +1550,7 @@ class FileOperationEngine(
         } catch (error: Throwable) {
             createdRef?.let { runCatching { dstProvider.delete(it) } }
             val reason = error.message ?: "Failed transferring '${source.name}'"
-            state.failures += OperationItemFailure(source.reference, source.name, reason)
+            state.recordFailure(OperationItemFailure(source.reference, source.name, reason))
             saveItemState(
                 state = state,
                 source = source,
@@ -1702,7 +1747,7 @@ class FileOperationEngine(
         errorMessage: String? = null,
     ) {
         val key = source.reference.stableKey
-        val existing = state.journal[key] ?: state.resumeItems[key]
+        val existing = state.journal[key] ?: state.resumeItems[key]?.let { JournalSlot(it.rowId, it.retryCount, it.verifiedChecksum) }
         if (existing == null && key !in state.topLevelKeys && source.sizeBytes < JOURNAL_MIN_BYTES) return
         val record = OperationItemRecord(
             rowId = existing?.rowId ?: 0L,
@@ -1722,7 +1767,11 @@ class FileOperationEngine(
             updatedAtEpochMs = System.currentTimeMillis(),
         )
         val rowId = journalStore.upsertItem(record)
-        state.journal[key] = if (record.rowId == 0L && rowId > 0L) record.copy(rowId = rowId) else record
+        state.journal[key] = JournalSlot(
+            rowId = if (record.rowId == 0L && rowId > 0L) rowId else record.rowId,
+            retryCount = record.retryCount,
+            verifiedChecksum = record.verifiedChecksum,
+        )
     }
 
     /**
@@ -1761,7 +1810,7 @@ class FileOperationEngine(
             state.succeededItems++
             state.completedBytes += source.sizeBytes
         }
-        state.createdReferences += existing.reference
+        state.recordCreated(existing.reference)
         return existing.reference
     }
 
@@ -1808,12 +1857,14 @@ class FileOperationEngine(
         return false
     }
 
-    private suspend fun estimateWork(sources: List<FileEntry>): WorkEstimate {
+    private suspend fun estimateWork(sources: List<FileEntry>, limit: Int = MAX_PRECOUNT_ITEMS): WorkEstimate {
         var count = 0
         var bytes = 0L
-        val stack = ArrayDeque(sources)
-        while (stack.isNotEmpty() && count < MAX_PRECOUNT_ITEMS) {
-            val entry = stack.removeFirst()
+        // Depth first: the stack holds one folder's listing per level, not a whole level of the tree.
+        val stack = ArrayDeque(sources.asReversed())
+        while (stack.isNotEmpty() && count < limit) {
+            currentCoroutineContext().ensureActive()
+            val entry = stack.removeLast()
             count++
             if (entry.isDirectory) {
                 val provider = providerLookup.providerFor(entry.reference.providerId)
@@ -1823,7 +1874,7 @@ class FileOperationEngine(
                 bytes += entry.sizeBytes.coerceAtLeast(0L)
             }
         }
-        return WorkEstimate(itemCount = count, totalBytes = bytes)
+        return WorkEstimate(itemCount = count, totalBytes = bytes, truncated = stack.isNotEmpty())
     }
 
     private suspend fun persistStart(
@@ -1948,9 +1999,9 @@ class FileOperationEngine(
                 title = state.title,
                 currentItemName = currentName,
                 completedItems = state.completedItems,
-                totalItems = state.totalItems,
+                totalItems = maxOf(state.totalItems, state.completedItems),
                 completedBytes = state.completedBytes,
-                totalBytes = state.totalBytes,
+                totalBytes = maxOf(state.totalBytes, state.completedBytes),
                 bytesPerSecond = bps,
                 canPause = state.type == OperationType.COPY || state.type == OperationType.MOVE,
                 startedAtEpochMs = state.startedAtMs,
@@ -2034,6 +2085,14 @@ class FileOperationEngine(
     private data class WorkEstimate(
         val itemCount: Int,
         val totalBytes: Long,
+        val truncated: Boolean,
+    )
+
+    /** What a later write of the same journal row needs; the whole record would cost far more per file. */
+    private data class JournalSlot(
+        val rowId: Long,
+        val retryCount: Int,
+        val verifiedChecksum: String?,
     )
 
     private class TransferCounters(
@@ -2042,8 +2101,8 @@ class FileOperationEngine(
         val priority: OperationPriority,
         val checksumAlgorithm: ChecksumAlgorithm,
         val title: String,
-        val totalItems: Int,
-        val totalBytes: Long,
+        @Volatile var totalItems: Int,
+        @Volatile var totalBytes: Long,
         val startedAtMs: Long,
         var stickyConflict: ConflictResolution?,
         var completedItems: Int = 0,
@@ -2056,17 +2115,35 @@ class FileOperationEngine(
         val resuming: Boolean,
         val resumeItems: Map<String, OperationItemRecord>,
         val topLevelKeys: Set<String>,
-        val journal: MutableMap<String, OperationItemRecord>,
+        val journal: MutableMap<String, JournalSlot>,
         val bufferSize: Int,
         /** Canonical paths of the local folders being walked right now, to stop at folder links that loop. */
         val openFolders: MutableSet<String> = HashSet(),
         var lastEmitMs: Long = 0L,
-        val failures: MutableList<OperationItemFailure> = mutableListOf(),
-        val createdReferences: MutableList<StorageReference> = mutableListOf(),
-        val verifiedChecksums: MutableMap<String, String> = mutableMapOf(),
-    )
+    ) {
+        // A job over millions of files keeps only the first entries of each list, so they can't fill the heap.
+        val failures: MutableList<OperationItemFailure> = mutableListOf()
+        var failureCount: Int = 0
+            private set
+        val createdReferences: MutableList<StorageReference> = mutableListOf()
+        val verifiedChecksums: MutableMap<String, String> = mutableMapOf()
+
+        fun recordFailure(failure: OperationItemFailure) {
+            failureCount++
+            if (failures.size < MAX_REPORTED_ITEMS) failures += failure
+        }
+
+        fun recordCreated(reference: StorageReference) {
+            if (createdReferences.size < MAX_REPORTED_ITEMS) createdReferences += reference
+        }
+
+        fun recordChecksum(sourceKey: String, hex: String) {
+            if (verifiedChecksums.size < MAX_REPORTED_ITEMS) verifiedChecksums[sourceKey] = hex
+        }
+    }
 
     private companion object {
+        const val MAX_REPORTED_ITEMS = 1_000
         const val MAX_PRECOUNT_ITEMS = 25_000
         const val FAST_BUFFER_BYTES = 1024 * 1024
         const val MAX_CONCURRENT_JOBS = 4

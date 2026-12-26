@@ -92,7 +92,7 @@ data class BrowserPaneState(
 ) {
     val hasSelection: Boolean get() = selectedKeys.isNotEmpty()
     val selectedEntries: List<FileEntry>
-        get() = visibleEntries.filter { it.reference.stableKey in selectedKeys }
+        get() = if (selectedKeys.isEmpty()) emptyList() else visibleEntries.filter { it.reference.stableKey in selectedKeys }
     val canNavigateUp: Boolean get() = breadcrumbs.size > 1
 }
 
@@ -169,6 +169,23 @@ class BrowserViewModel @Inject constructor(
 
     private fun listingKey(directory: StorageReference, showHidden: Boolean) =
         "${directory.stableKey}|$showHidden"
+
+    /** Caches [entries], evicting the least recently used listings so the cache stays under an item budget. */
+    private fun cacheListing(key: String, entries: List<FileEntry>) {
+        if (entries.size > LISTING_CACHE_MAX_ITEMS) {
+            listingCache.remove(key)
+            return
+        }
+        listingCache[key] = entries
+        var total = listingCache.values.sumOf { it.size }
+        val eldest = listingCache.entries.iterator()
+        while (total > LISTING_CACHE_MAX_ITEMS && eldest.hasNext()) {
+            val next = eldest.next()
+            if (next.key == key) continue
+            total -= next.value.size
+            eldest.remove()
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -373,7 +390,7 @@ class BrowserViewModel @Inject constructor(
 
             childrenResult.fold(
                 onSuccess = { entries ->
-                    listingCache[cacheKey] = entries
+                    cacheListing(cacheKey, entries)
                     val state = _uiState.value
                     val visible = offMainIfLarge(entries.size) {
                         applyFilterAndSort(entries, targetFilter.toFilterSpec(state.showHiddenFiles), state.sortSpec)
@@ -603,7 +620,7 @@ class BrowserViewModel @Inject constructor(
                 val msg = when (result.status) {
                     OperationStatus.COMPLETED -> "Moved ${FileFormatters.count(result.succeededCount, "item")} to Recycle Bin."
                     OperationStatus.PARTIAL_FAILURE ->
-                        "Moved ${result.succeededCount} to Recycle Bin, failed ${result.failedItems.size}: ${result.message}"
+                        "Moved ${result.succeededCount} to Recycle Bin, failed ${result.failedCount}: ${result.message}"
                     else -> result.message ?: "Unable to move to Recycle Bin."
                 }
                 showMessage(msg)
@@ -682,7 +699,7 @@ class BrowserViewModel @Inject constructor(
                 val msg = when (result.status) {
                     OperationStatus.COMPLETED -> "$verb ${FileFormatters.count(result.succeededCount, "item")}."
                     OperationStatus.PARTIAL_FAILURE ->
-                        "$verb ${result.succeededCount}, failed ${result.failedItems.size}: ${result.message}"
+                        "$verb ${result.succeededCount}, failed ${result.failedCount}: ${result.message}"
                     OperationStatus.CANCELLED -> "Operation cancelled."
                     else -> result.message ?: "Transfer failed."
                 }
@@ -711,7 +728,7 @@ class BrowserViewModel @Inject constructor(
                 val msg = when (result.status) {
                     OperationStatus.COMPLETED -> "$verb ${FileFormatters.count(result.succeededCount, "item")} to the other pane."
                     OperationStatus.PARTIAL_FAILURE ->
-                        "$verb ${result.succeededCount}, failed ${result.failedItems.size}."
+                        "$verb ${result.succeededCount}, failed ${result.failedCount}."
                     else -> result.message ?: "Transfer failed."
                 }
                 showMessage(msg)
@@ -840,6 +857,7 @@ class BrowserViewModel @Inject constructor(
             var files = 0
             val failures = mutableListOf<String>()
             var unsafe = false
+            var outOfSpace = false
             for ((index, entry) in archives.withIndex()) {
                 _uiState.update { it.copy(toolBusyMessage = "Extracting ${entry.name}…") }
                 val archive = archiveFiles[index]
@@ -878,10 +896,15 @@ class BrowserViewModel @Inject constructor(
                 } else {
                     failures += entry.name
                     if (error is ArchiveException.SecurityViolation) unsafe = true
+                    if (error is ArchiveException.OutOfSpace) outOfSpace = true
                 }
             }
             _uiState.update { it.copy(toolBusyMessage = null) }
-            val reason = if (unsafe) "it isn't safe to open" else "it may be damaged or in an unsupported format"
+            val reason = when {
+                outOfSpace -> "there isn't enough free space"
+                unsafe -> "it isn't safe to open"
+                else -> "it may be damaged or in an unsupported format"
+            }
             showMessage(
                 when {
                     failures.isEmpty() && archives.size == 1 ->
@@ -1056,6 +1079,7 @@ class BrowserViewModel @Inject constructor(
 
     private companion object {
         const val LISTING_CACHE_SIZE = 40
+        const val LISTING_CACHE_MAX_ITEMS = 100_000
         const val INDEX_REFRESH_DELAY_MS = 2_000L
         const val BACKGROUND_SORT_MIN = 2_000
     }

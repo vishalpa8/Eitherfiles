@@ -51,11 +51,16 @@ data class ArchiveProgress(
     val totalBytes: Long = -1L,
 )
 
+/**
+ * What a bomb really threatens is a full disk, so extraction stops while [minFreeBytes] are still
+ * free. The other limits only catch archives no real backup or project produces.
+ */
 data class ArchiveSecurityLimits(
-    val maxEntries: Int = 50_000,
-    val maxTotalBytes: Long = 4L * 1024L * 1024L * 1024L,
-    val maxCompressionRatio: Double = 100.0,
-    val ratioCheckThresholdBytes: Long = 10L * 1024L * 1024L,
+    val maxEntries: Int = 1_000_000,
+    val maxTotalBytes: Long = Long.MAX_VALUE,
+    val maxCompressionRatio: Double = 1_000.0,
+    val ratioCheckThresholdBytes: Long = 64L * 1024L * 1024L,
+    val minFreeBytes: Long = 256L * 1024L * 1024L,
 )
 
 open class ArchiveException(message: String, cause: Throwable? = null) : Exception(message, cause) {
@@ -63,4 +68,6 @@ open class ArchiveException(message: String, cause: Throwable? = null) : Excepti
     class WrongPassword(message: String = "Incorrect password.") : ArchiveException(message)
     class SecurityViolation(message: String) : ArchiveException(message)
     class UnsupportedFormat(message: String) : ArchiveException(message)
+    class OutOfSpace(message: String = "There isn't enough free space.", cause: Throwable? = null) :
+        ArchiveException(message, cause)
 }

@@ -18,6 +18,7 @@ object TapToPair {
     private val AID = byteArrayOf(0xF0.toByte()) + "NEARVOLT".toByteArray()
     private val SELECT = byteArrayOf(0x00, 0xA4.toByte(), 0x04, 0x00, AID.size.toByte()) + AID + byteArrayOf(0x00)
     private const val READ_TIMEOUT_MS = 2_000
+    private const val MAX_TICKET_BYTES = 16 * 1024
     private const val FLAGS = NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or
         NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK or NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS
 
@@ -50,6 +51,8 @@ object TapToPair {
             val ticket = ByteArrayOutputStream()
             while (true) {
                 val offset = ticket.size()
+                // READ BINARY addresses 16 bits; a card that never stops answering must not grow this forever.
+                if (offset > MAX_TICKET_BYTES) return@use null
                 val response = iso.transceive(byteArrayOf(0x00, 0xB0.toByte(), (offset shr 8).toByte(), offset.toByte(), 0x00))
                 if (!ok(response) || response.size == 2) break
                 ticket.write(response, 0, response.size - 2)

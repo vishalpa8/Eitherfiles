@@ -33,6 +33,9 @@ class RegistryProviderLookup @Inject constructor(
 interface TransferNotificationSink {
     fun onProgress(progress: OperationProgress) = Unit
     fun onFinished(record: OperationJournalRecord) = Unit
+
+    /** The operation ended without a final record (cancelled while queued, or it crashed). */
+    fun onRemoved(operationId: String) = Unit
 }
 
 object NoOpTransferNotificationSink : TransferNotificationSink
@@ -195,6 +198,7 @@ interface TrashStore {
     suspend fun getExpired(nowEpochMs: Long): List<TrashItem>
     suspend fun upsert(item: TrashItem)
     suspend fun deleteById(id: String)
+    suspend fun deleteByIds(ids: List<String>) = ids.forEach { deleteById(it) }
     suspend fun deleteAll()
 }
 
@@ -240,6 +244,9 @@ class RoomTrashStore @Inject constructor(
     }
 
     override suspend fun deleteById(id: String) = dao.deleteById(id)
+
+    // Chunked: SQLite on older Android allows at most 999 bound arguments per statement.
+    override suspend fun deleteByIds(ids: List<String>) = ids.chunked(500).forEach { dao.deleteByIds(it) }
 
     override suspend fun deleteAll() = dao.deleteAll()
 }
