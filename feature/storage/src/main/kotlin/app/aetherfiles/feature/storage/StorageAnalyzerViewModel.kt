@@ -5,6 +5,9 @@ import androidx.lifecycle.viewModelScope
 import app.aetherfiles.core.database.preferences.AppPreferencesRepository
 import app.aetherfiles.core.indexing.AnalyzedVolume
 import app.aetherfiles.core.indexing.CategoryShare
+import app.aetherfiles.core.indexing.CleanupFinder
+import app.aetherfiles.core.indexing.CleanupGroup
+import app.aetherfiles.core.indexing.CleanupKind
 import app.aetherfiles.core.indexing.FileIndexer
 import app.aetherfiles.core.indexing.IndexState
 import app.aetherfiles.core.indexing.IndexedSearch
@@ -35,6 +38,7 @@ enum class AnalyzerTab(val label: String) {
     FOLDERS("Folders"),
     LARGEST("Largest files"),
     TYPES("By type"),
+    CLEANUP("Clean up"),
 }
 
 data class AnalyzerUiState(
@@ -51,6 +55,10 @@ data class AnalyzerUiState(
     /** The category opened from the By type tab, with its files. */
     val openCategory: FileCategory? = null,
     val categoryFiles: List<SizedEntry> = emptyList(),
+    val cleanupGroups: List<CleanupGroup> = emptyList(),
+    val isScanningCleanup: Boolean = false,
+    /** The group being cleared right now. */
+    val cleaning: CleanupKind? = null,
     val isLoading: Boolean = true,
     val message: String? = null,
 ) {
@@ -65,6 +73,7 @@ class StorageAnalyzerViewModel @Inject constructor(
     private val indexedSearch: IndexedSearch,
     private val operationEngine: FileOperationEngine,
     private val preferencesRepository: AppPreferencesRepository,
+    private val cleanupFinder: CleanupFinder,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(AnalyzerUiState())
@@ -74,6 +83,7 @@ class StorageAnalyzerViewModel @Inject constructor(
     private var reloadJob: Job? = null
     private var childrenJob: Job? = null
     private var categoryJob: Job? = null
+    private var cleanupJob: Job? = null
     private val deletingPaths = HashSet<String>()
 
     init {
@@ -118,6 +128,51 @@ class StorageAnalyzerViewModel @Inject constructor(
     fun selectTab(tab: AnalyzerTab) {
         categoryJob?.cancel()
         _uiState.update { it.copy(tab = tab, openCategory = null, categoryFiles = emptyList()) }
+        if (tab == AnalyzerTab.CLEANUP) scanCleanup()
+    }
+
+    /** Clears every item of one cleanup group in a single operation. */
+    fun cleanUp(kind: CleanupKind) {
+        val state = _uiState.value
+        val root = state.selectedVolume?.path ?: return
+        if (state.cleaning != null) return
+        val entries = state.cleanupGroups.firstOrNull { it.kind == kind }?.items?.map { it.entry }.orEmpty()
+        if (entries.isEmpty()) return
+        _uiState.update { it.copy(cleaning = kind) }
+        viewModelScope.launch {
+            val targets = cleanupFinder.stillClearable(kind, root, entries)
+            if (targets.isEmpty()) {
+                _uiState.update { it.copy(cleaning = null, message = "Nothing left to clear.") }
+                scanCleanup()
+                return@launch
+            }
+            val operation = if (kind.deletesPermanently) FileOperation.Delete(targets) else FileOperation.Trash(targets)
+            operationEngine.enqueue(operation) { result ->
+                viewModelScope.launch {
+                    val ok = result.status == OperationStatus.COMPLETED
+                    val done = if (kind.deletesPermanently) "Deleted" else "Moved to Recycle Bin:"
+                    _uiState.update {
+                        it.copy(
+                            cleaning = null,
+                            message = if (ok) "$done ${kind.title.lowercase()} (${targets.size})." else result.message ?: "Couldn't clear everything.",
+                        )
+                    }
+                    scanCleanup()
+                }
+            }
+        }
+    }
+
+    private fun scanCleanup() {
+        val root = _uiState.value.selectedVolume?.path ?: return
+        cleanupJob?.cancel()
+        _uiState.update { it.copy(isScanningCleanup = true) }
+        cleanupJob = viewModelScope.launch {
+            val groups = runSuspendCatching { cleanupFinder.scan(root) }.getOrDefault(emptyList())
+            _uiState.update {
+                if (it.selectedVolume?.path != root) it else it.copy(cleanupGroups = groups, isScanningCleanup = false)
+            }
+        }
     }
 
     fun openCategory(category: FileCategory) {
@@ -231,6 +286,7 @@ class StorageAnalyzerViewModel @Inject constructor(
                 else state.copy(largestFiles = largest, categories = categories)
             }
             _uiState.value.openCategory?.let(::openCategory)
+            if (_uiState.value.tab == AnalyzerTab.CLEANUP && _uiState.value.cleaning == null) scanCleanup()
         }
     }
 

@@ -16,6 +16,7 @@ import app.aetherfiles.core.model.FileCapabilities
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.FileMetadata
+import app.aetherfiles.core.model.RECYCLE_BIN_FOLDER_NAME
 import app.aetherfiles.core.model.StorageLocation
 import app.aetherfiles.core.model.StorageProvider
 import app.aetherfiles.core.model.StorageProviderType
@@ -150,7 +151,7 @@ class SafStorageProvider @Inject constructor(
             while (cursor.moveToNext()) {
                 val documentId = cursor.getString(0) ?: continue
                 val name = cursor.getString(1) ?: continue
-                if (!showHidden && name.startsWith('.')) continue
+                if (name == RECYCLE_BIN_FOLDER_NAME || (!showHidden && name.startsWith('.'))) continue
                 val rawType = cursor.getString(2)
                 val isDir = rawType == Document.MIME_TYPE_DIR
                 val mime = if (isDir) null else rawType

@@ -161,4 +161,21 @@ interface FileIndexDao {
         """,
     )
     suspend fun filesWithSizes(sizes: List<Long>, includeHidden: Boolean): List<FileIndexEntity>
+
+    @Query("SELECT * FROM file_index WHERE rootPath = :rootPath AND isDirectory != 0 AND isHidden = 0 AND parentPath != ''")
+    suspend fun visibleFolders(rootPath: String): List<FileIndexEntity>
+
+    /** Every folder that directly holds a file, hidden files included. */
+    @Query("SELECT DISTINCT parentPath FROM file_index WHERE rootPath = :rootPath AND isDirectory = 0")
+    suspend fun foldersWithFiles(rootPath: String): List<String>
+
+    @Query(
+        """
+        SELECT * FROM file_index
+        WHERE rootPath = :rootPath AND isDirectory = 0 AND isHidden = 0 AND sizeBytes = 0
+        ORDER BY modifiedEpochMs DESC
+        LIMIT :limit
+        """,
+    )
+    suspend fun emptyFiles(rootPath: String, limit: Int): List<FileIndexEntity>
 }

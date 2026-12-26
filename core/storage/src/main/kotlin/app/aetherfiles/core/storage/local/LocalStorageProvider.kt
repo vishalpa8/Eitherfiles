@@ -14,6 +14,7 @@ import app.aetherfiles.core.model.FileCapabilities
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.FileMetadata
+import app.aetherfiles.core.model.RECYCLE_BIN_FOLDER_NAME
 import app.aetherfiles.core.model.StorageLocation
 import app.aetherfiles.core.model.StorageProvider
 import app.aetherfiles.core.model.StorageProviderType
@@ -189,7 +190,7 @@ class LocalStorageProvider @Inject constructor(
             val names = dir.list()
                 ?: throw SecurityException("Cannot enumerate directory: ${dir.path}")
 
-            val visible = if (showHidden) names.asList() else names.filterNot { it.startsWith('.') }
+            val visible = names.filter { isListable(it, showHidden) }
             val parentWritable = dir.canWrite()
             val parentRef = referenceFor(dir)
             val entries = visible.mapBounded { toFileEntry(File(dir, it), parentWritable, parentRef) }
@@ -234,7 +235,11 @@ class LocalStorageProvider @Inject constructor(
     }
 
     private fun countChildren(dir: File, showHidden: Boolean): Int? =
-        runCatching { dir.list()?.count { showHidden || !it.startsWith('.') } }.getOrNull()
+        runCatching { dir.list()?.count { isListable(it, showHidden) } }.getOrNull()
+
+    /** The Recycle Bin folder is only ever reached through the Recycle Bin, even with hidden files shown. */
+    private fun isListable(name: String, showHidden: Boolean): Boolean =
+        name != RECYCLE_BIN_FOLDER_NAME && (showHidden || !name.startsWith('.'))
 
     /** Maps on a few IO threads when the list is long enough to benefit, stopping promptly on cancellation. */
     private suspend fun <T, R> List<T>.mapBounded(transform: (T) -> R): List<R> {

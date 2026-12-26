@@ -16,6 +16,7 @@ import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.FileMetadata
 import app.aetherfiles.core.model.MediaCategoryRoot
+import app.aetherfiles.core.model.RECYCLE_BIN_FOLDER_NAME
 import app.aetherfiles.core.model.StorageLocation
 import app.aetherfiles.core.model.StorageProvider
 import app.aetherfiles.core.model.StorageProviderType
@@ -323,6 +324,13 @@ class MediaStoreStorageProvider @Inject constructor(
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             clauses += "${MediaStore.MediaColumns.IS_TRASHED} = 0"
+        }
+        // Recycle Bin contents stay out of the media library views even with hidden files shown.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            clauses += "(${MediaStore.MediaColumns.RELATIVE_PATH} IS NULL OR ${MediaStore.MediaColumns.RELATIVE_PATH} NOT LIKE '$RECYCLE_BIN_FOLDER_NAME/%')"
+        } else {
+            @Suppress("DEPRECATION")
+            clauses += "(${MediaStore.MediaColumns.DATA} IS NULL OR ${MediaStore.MediaColumns.DATA} NOT LIKE '%/$RECYCLE_BIN_FOLDER_NAME/%')"
         }
         if (!showHidden) {
             clauses += "${MediaStore.MediaColumns.DISPLAY_NAME} NOT LIKE '.%'"
