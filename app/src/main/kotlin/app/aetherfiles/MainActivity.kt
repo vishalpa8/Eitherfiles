@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
@@ -17,6 +18,7 @@ import app.aetherfiles.core.model.AppUpdateManager
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.storage.StorageRegistry
 import app.aetherfiles.core.storage.permissions.PermissionCoordinator
+import app.aetherfiles.share.IncomingShareViewModel
 import app.aetherfiles.update.UpdatedReceiver
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +41,8 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var appUpdateManager: AppUpdateManager
 
+    private val incomingViewModel: IncomingShareViewModel by viewModels()
+
     override fun onResume() {
         super.onResume()
         UpdatedReceiver.dismiss(this)
@@ -51,6 +55,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
             appUpdateManager.checkForUpdate(silent = true)
+            incomingViewModel.handle(intent)
         }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(
@@ -72,9 +77,16 @@ class MainActivity : ComponentActivity() {
                     isWideScreen = isWideScreen,
                     appVersionName = BuildConfig.VERSION_NAME,
                     onOpenFileExternal = ::openFileExternally,
+                    onCloseApp = ::finish,
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        incomingViewModel.handle(intent)
     }
 
     private fun openFileExternally(entry: FileEntry) {

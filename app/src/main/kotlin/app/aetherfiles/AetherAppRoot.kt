@@ -3,6 +3,7 @@ package app.aetherfiles
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -105,6 +106,9 @@ import app.aetherfiles.feature.viewer.PdfViewerScreen
 import app.aetherfiles.feature.viewer.TextViewerScreen
 import app.aetherfiles.feature.viewer.ViewerKind
 import app.aetherfiles.feature.viewer.ViewerRouter
+import app.aetherfiles.share.IncomingShareDialog
+import app.aetherfiles.share.IncomingShareEvent
+import app.aetherfiles.share.IncomingShareViewModel
 import kotlinx.coroutines.launch
 
 private enum class AppRoute {
@@ -251,7 +255,9 @@ fun AetherAppRoot(
     isWideScreen: Boolean,
     appVersionName: String,
     onOpenFileExternal: (FileEntry) -> Unit,
+    onCloseApp: () -> Unit,
     navViewModel: AppNavigationViewModel = hiltViewModel(),
+    incomingViewModel: IncomingShareViewModel = hiltViewModel(),
 ) {
     val palette = AetherTheme.palette
     val context = LocalContext.current
@@ -268,6 +274,9 @@ fun AetherAppRoot(
     var viewedEntry by rememberSaveable(stateSaver = ViewedEntrySaver) { mutableStateOf<FileEntry?>(null) }
     var nearbyEntry by remember { mutableStateOf(NearbyEntry.VIEW) }
     var notificationPrompted by rememberSaveable { mutableStateOf(false) }
+    // Set while the viewer shows a file another app asked us to open; Back then returns to that app.
+    var closeOnViewerExit by rememberSaveable { mutableStateOf(false) }
+    val incomingState by incomingViewModel.state.collectAsStateWithLifecycle()
 
     fun navigateTo(route: AppRoute) {
         if (backStack.lastOrNull() == route) return
@@ -281,6 +290,11 @@ fun AetherAppRoot(
     }
 
     fun navigateBack() {
+        if (closeOnViewerExit && backStack.lastOrNull() == AppRoute.VIEWER) {
+            closeOnViewerExit = false
+            onCloseApp()
+            return
+        }
         if (backStack.size > 1) {
             backStack.removeAt(backStack.lastIndex)
         }
@@ -327,6 +341,37 @@ fun AetherAppRoot(
                 onOpenFileExternal(picked)
             }
         }
+    }
+
+    LaunchedEffect(currentRoute) {
+        if (currentRoute != AppRoute.VIEWER) closeOnViewerExit = false
+    }
+
+    LaunchedEffect(incomingViewModel) {
+        incomingViewModel.events.collect { event ->
+            when (event) {
+                is IncomingShareEvent.OpenViewer -> {
+                    if (event.closeAppOnExit) {
+                        backStack.clear()
+                        backStack.add(AppRoute.HOME)
+                    }
+                    viewedEntry = event.entry
+                    navigateTo(AppRoute.VIEWER)
+                    closeOnViewerExit = event.closeAppOnExit
+                }
+                is IncomingShareEvent.Message -> Toast.makeText(context, event.text, Toast.LENGTH_LONG).show()
+                is IncomingShareEvent.ShowFolder -> navigateToLocation(event.reference)
+            }
+        }
+    }
+
+    if (incomingState.items.isNotEmpty()) {
+        IncomingShareDialog(
+            state = incomingState,
+            onSave = incomingViewModel::saveToDownloads,
+            onOpen = incomingViewModel::openShared,
+            onDismiss = incomingViewModel::dismiss,
+        )
     }
 
     LifecycleResumeEffect(Unit) {
