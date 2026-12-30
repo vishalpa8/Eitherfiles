@@ -4,6 +4,11 @@ name: CI
 on:
   pull_request:
   workflow_call:
+    inputs:
+      apks:
+        description: Also build Debug and Release APKs (the release workflow builds its own signed one).
+        type: boolean
+        default: true
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -27,10 +32,12 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
 
+      # Pull requests have no inputs (and null == false in expressions), so they are matched by event.
       - name: Unit tests, Lint, Debug & Release (R8) APKs
         run: >-
-          ./gradlew :core:model:test testDebugUnitTest lintDebug assembleDebug assembleRelease --no-daemon --stacktrace
-          -Paether.abis=arm64-v8a
+          ./gradlew :core:model:test testDebugUnitTest lintDebug
+          ${{ (github.event_name == 'pull_request' || inputs.apks) && 'assembleDebug assembleRelease' || '' }}
+          --no-daemon --stacktrace -Paether.abis=arm64-v8a
 
       # The build regenerates the Room schema. Any difference means an entity changed without a
       # version bump, migration and committed schema, which would crash updated installs on launch.

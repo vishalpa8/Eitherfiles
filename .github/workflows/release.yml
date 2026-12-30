@@ -21,13 +21,19 @@ env:
   # this signature, or installed apps would refuse the update.
   RELEASE_CERT_SHA256: 105556de37e4c90c65ec5e138dd8ee9d6e7d323a639d06e3638c544bd27f727e
 
+# Tests and the signed build run side by side; nothing is published unless both pass.
 jobs:
   checks:
     uses: ./.github/workflows/ci.yml
+    with:
+      apks: false
 
   apk:
-    needs: checks
     runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.key.outputs.ready }}
+      version: ${{ steps.version.outputs.name }}
+      notes: ${{ steps.version.outputs.notes }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -131,14 +137,31 @@ jobs:
             '{version: $version, code: $code, notes: $notes, apks: {universal: {url: $url, sha256: $sha}}}' > dist/update.json
           cat dist/update.json
 
-      - name: Publish release
+      - uses: actions/upload-artifact@v7
         if: steps.key.outputs.ready == 'true'
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
+
+  publish:
+    needs: [checks, apk]
+    if: needs.apk.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.name }}
-          NOTES: ${{ steps.version.outputs.notes }}
+          VERSION: ${{ needs.apk.outputs.version }}
+          NOTES: ${{ needs.apk.outputs.notes }}
         run: >-
           gh release create "v$VERSION" dist/*
+          --repo "$GITHUB_REPOSITORY"
           --target "$GITHUB_SHA"
           --title "Aether Files $VERSION"
           --notes "$NOTES"
