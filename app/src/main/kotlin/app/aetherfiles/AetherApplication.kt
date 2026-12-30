@@ -9,6 +9,7 @@ import app.aetherfiles.core.operations.BackgroundWorkKeeper
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.operations.TrashCleanupWorker
 import app.aetherfiles.core.pdf.PdfEngine
+import app.aetherfiles.core.storage.mediastore.MediaIndexSync
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,12 +31,17 @@ class AetherApplication : Application() {
     @Inject
     lateinit var backgroundWorkKeeper: BackgroundWorkKeeper
 
+    @Inject
+    lateinit var mediaIndexSync: MediaIndexSync
+
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
         installCrashRecorder()
         backgroundWorkKeeper.start()
+        // Started before any operation can run so Gallery sees every move, copy and delete.
+        mediaIndexSync.start()
         // Inspect Room journal for any operations interrupted by process death or reboot.
         appScope.launch {
             runCatching { operationEngine.recoverInterruptedOperations() }

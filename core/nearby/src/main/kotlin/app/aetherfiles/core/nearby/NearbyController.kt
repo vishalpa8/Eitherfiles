@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.location.LocationManager
-import android.media.MediaScannerConnection
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
@@ -411,7 +410,6 @@ class NearbyController @Inject internal constructor(
                 added.mapNotNullTo(this) { File(it).parent }
             }
             fileChanges.notifyChanged(folders.map { StorageReference(LocalStorageProvider.PROVIDER_ID, it) })
-            MediaScannerConnection.scanFile(context, added.toTypedArray(), null, null)
         }
     }
 

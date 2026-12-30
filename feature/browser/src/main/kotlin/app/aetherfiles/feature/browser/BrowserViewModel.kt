@@ -820,8 +820,10 @@ class BrowserViewModel @Inject constructor(
     }
 
     /** Shows a tool's new or changed file: in the open listing, and wherever its folder is shown. */
-    private fun showToolResult(paneId: PaneId, folder: File?) {
-        folder?.let { fileChangeNotifier.notifyChanged(listOf(StorageReference(LocalStorageProvider.PROVIDER_ID, it.path))) }
+    private fun showToolResult(paneId: PaneId, vararg folders: File?) {
+        fileChangeNotifier.notifyChanged(
+            folders.filterNotNull().distinct().map { StorageReference(LocalStorageProvider.PROVIDER_ID, it.path) },
+        )
         _uiState.value.pane(paneId).currentDirectory?.let { openDirectory(paneId, it, preserveFilter = true) }
     }
 
@@ -935,7 +937,7 @@ class BrowserViewModel @Inject constructor(
                             ),
                         )
                     }
-                    if (extracted > 0) showToolResult(paneId, archiveFiles.first().parentFile)
+                    if (extracted > 0) showToolResult(paneId, *archiveFiles.take(index).map { it.parentFile }.toTypedArray())
                     return@launch
                 }
                 if (error == null) {
@@ -966,7 +968,7 @@ class BrowserViewModel @Inject constructor(
                         "${FileFormatters.selectionTitle(failures)} couldn't be extracted."
                 },
             )
-            showToolResult(paneId, archiveFiles.first().parentFile)
+            showToolResult(paneId, *archiveFiles.map { it.parentFile }.toTypedArray())
         }
     }
 

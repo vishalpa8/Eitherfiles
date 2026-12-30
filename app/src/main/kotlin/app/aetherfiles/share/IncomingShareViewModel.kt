@@ -13,6 +13,7 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.aetherfiles.core.model.FileCategory
+import app.aetherfiles.core.model.FileChangeNotifier
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.model.runSuspendCatching
@@ -70,6 +71,7 @@ sealed interface IncomingShareEvent {
 class IncomingShareViewModel @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val storageRegistry: StorageRegistry,
+    private val fileChangeNotifier: FileChangeNotifier,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(IncomingShareUiState())
@@ -113,6 +115,7 @@ class IncomingShareViewModel @Inject constructor(
                         .onFailure { lastError = it.message }
                 }
             }
+            fileChangeNotifier.notifyChanged(listOf(folder))
             _state.value = IncomingShareUiState()
             val failed = items.size - saved
             val message = when {
