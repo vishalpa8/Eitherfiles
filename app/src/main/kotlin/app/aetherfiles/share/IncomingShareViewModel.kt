@@ -137,7 +137,7 @@ class IncomingShareViewModel @Inject constructor(
         if (_state.value.busy) return
         _state.update { it.copy(busy = true) }
         viewModelScope.launch {
-            val entry = runSuspendCatching { copyToCache(item) }.getOrNull()
+            val entry = runSuspendCatching { viewable(item) }.getOrNull()
             _state.value = IncomingShareUiState()
             if (entry == null) {
                 _events.send(IncomingShareEvent.Message("Couldn't open \"${item.name}\"."))
@@ -158,7 +158,7 @@ class IncomingShareViewModel @Inject constructor(
             _state.value = IncomingShareUiState(items = listOf(item), note = "Aether Files can't show this kind of file, but it can save it.")
             return
         }
-        val entry = runSuspendCatching { copyToCache(item) }.getOrNull()
+        val entry = runSuspendCatching { viewable(item) }.getOrNull()
         if (entry == null) {
             _events.send(IncomingShareEvent.Message("Couldn't open \"${item.name}\"."))
         } else {
@@ -250,6 +250,15 @@ class IncomingShareViewModel @Inject constructor(
         item.uri != null -> context.contentResolver.openInputStream(item.uri)
             ?: throw IOException("The sending app didn't provide the file.")
         else -> item.text.orEmpty().byteInputStream()
+    }
+
+    /** Video and audio play straight from the sending app; other files are copied so viewers can seek and reopen them. */
+    private suspend fun viewable(item: SharedItem): FileEntry {
+        val uri = item.uri
+        if (uri != null && ViewerRouter.classify(previewEntry(item)) == ViewerKind.MEDIA) {
+            return previewEntry(item).copy(reference = StorageReference(ViewerRouter.STREAM_PROVIDER_ID, uri.toString(), item.name))
+        }
+        return copyToCache(item)
     }
 
     private suspend fun copyToCache(item: SharedItem): FileEntry = withContext(Dispatchers.IO) {

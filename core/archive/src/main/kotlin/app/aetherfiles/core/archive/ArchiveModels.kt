@@ -5,6 +5,7 @@ import java.io.File
 enum class ArchiveFormat(val label: String) {
     ZIP("ZIP"),
     SEVEN_Z("7Z"),
+    RAR("RAR"),
     TAR("TAR"),
     TAR_GZ("TAR.GZ"),
     TAR_BZ2("TAR.BZ2"),

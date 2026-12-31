@@ -8,6 +8,7 @@ plugins {
 
 android {
     namespace = "app.aetherfiles.core.archive"
+    ndkVersion = "28.2.13676358"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2
@@ -16,6 +17,25 @@ android {
 
     defaultConfig {
         minSdk = 26
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        consumerProguardFiles("consumer-rules.pro")
+        externalNativeBuild {
+            cmake {
+                arguments += "-DANDROID_STL=c++_static"
+            }
+        }
+        // RAR reading (src/main/cpp) is built for the same ABIs the APK ships.
+        ndk {
+            abiFilters += providers.gradleProperty("aether.abis").orElse("arm64-v8a,armeabi-v7a,x86_64").get()
+                .split(',').map(String::trim).filter(String::isNotEmpty)
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "4.1.2"
+        }
     }
 
     compileOptions {
@@ -47,4 +67,8 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.zstd.jni)
+
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.kotlinx.coroutines.test)
 }

@@ -5,6 +5,7 @@ import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.ProgressThrottle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -62,6 +63,7 @@ class ArchiveEngine @Inject constructor() {
             lower.endsWith(".tar.zst") || lower.endsWith(".tzst") -> ArchiveFormat.TAR_ZST
             lower.endsWith(".zip") || lower.endsWith(".jar") -> ArchiveFormat.ZIP
             lower.endsWith(".7z") -> ArchiveFormat.SEVEN_Z
+            lower.endsWith(".rar") -> ArchiveFormat.RAR
             lower.endsWith(".tar") -> ArchiveFormat.TAR
             lower.endsWith(".gz") -> ArchiveFormat.GZIP
             lower.endsWith(".bz2") -> ArchiveFormat.BZIP2
@@ -120,6 +122,7 @@ class ArchiveEngine @Inject constructor() {
         when (format) {
             ArchiveFormat.ZIP -> inspectZip(archiveFile, password, maxEntries)
             ArchiveFormat.SEVEN_Z -> inspectSevenZ(archiveFile, password, maxEntries)
+            ArchiveFormat.RAR -> inspectRar(archiveFile, password, maxEntries)
             ArchiveFormat.TAR,
             ArchiveFormat.TAR_GZ,
             ArchiveFormat.TAR_BZ2,
@@ -191,6 +194,7 @@ class ArchiveEngine @Inject constructor() {
             when (format) {
                 ArchiveFormat.ZIP -> extractZip(archiveFile, password, guard)
                 ArchiveFormat.SEVEN_Z -> extractSevenZ(archiveFile, password, guard)
+                ArchiveFormat.RAR -> extractRar(archiveFile, password, guard)
                 ArchiveFormat.TAR,
                 ArchiveFormat.TAR_GZ,
                 ArchiveFormat.TAR_BZ2,
@@ -622,6 +626,90 @@ class ArchiveEngine @Inject constructor() {
         }
     }
 
+    private fun inspectRar(archiveFile: File, password: String?, maxEntries: Int): ArchiveInspection =
+        synchronized(RarArchive.lock) {
+            RarArchive.open(archiveFile, password, RarNative.MODE_LIST).use { rar ->
+                val entries = ArrayList<ArchiveEntryInfo>()
+                var total = 0L
+                var anyEncrypted = rar.hasEncryptedHeaders
+                var truncated = false
+                while (true) {
+                    val header = rar.next() ?: break
+                    rar.skip()
+                    anyEncrypted = anyEncrypted || header.isEncrypted
+                    total += header.unpackedBytes.coerceAtLeast(0L)
+                    if (entries.size >= maxEntries) {
+                        truncated = true
+                        continue
+                    }
+                    val clean = header.name.replace('\\', '/').trimEnd('/')
+                    entries += ArchiveEntryInfo(
+                        path = clean,
+                        name = clean.substringAfterLast('/'),
+                        isDirectory = header.isDirectory,
+                        uncompressedBytes = header.unpackedBytes.coerceAtLeast(0L),
+                        compressedBytes = header.packedBytes.coerceAtLeast(0L),
+                        isEncrypted = header.isEncrypted,
+                        lastModifiedEpochMs = header.lastModifiedEpochMs,
+                    )
+                }
+                ArchiveInspection(
+                    file = archiveFile,
+                    format = ArchiveFormat.RAR,
+                    entries = entries,
+                    isEncrypted = anyEncrypted,
+                    totalUncompressedBytes = total,
+                    isTruncated = truncated,
+                )
+            }
+        }
+
+    private suspend fun extractRar(archiveFile: File, password: String?, guard: ExtractionGuard): Int {
+        val job = currentCoroutineContext()[Job]
+        return synchronized(RarArchive.lock) {
+            // Listed first, so a locked archive asks for its password before anything is written.
+            val total = RarArchive.open(archiveFile, password, RarNative.MODE_LIST).use { rar ->
+                var count = 0
+                while (true) {
+                    val header = rar.next() ?: break
+                    rar.skip()
+                    if (header.isEncrypted && password.isNullOrEmpty()) throw ArchiveException.PasswordRequired()
+                    count++
+                }
+                count
+            }
+            RarArchive.open(archiveFile, password, RarNative.MODE_EXTRACT).use { rar ->
+                var processed = 0
+                var fileCount = 0
+                while (true) {
+                    if (job?.isActive == false) throw CancellationException("Extraction cancelled")
+                    val header = rar.next() ?: break
+                    guard.beginEntry(header.name, processed, total)
+                    when {
+                        // Never create symlinks, hardlinks or junctions from untrusted archives.
+                        header.isLink -> rar.skip()
+                        header.isDirectory -> {
+                            guard.resolveDirectory(header.name)
+                            rar.skip()
+                        }
+                        else -> {
+                            val target = guard.resolveFile(header.name)
+                            guard.writeBounded(target) { write ->
+                                rar.read(header) { buffer, length ->
+                                    if (job?.isActive == false) throw CancellationException("Extraction cancelled")
+                                    write(buffer, length)
+                                }
+                            }
+                            fileCount++
+                        }
+                    }
+                    processed++
+                }
+                fileCount
+            }
+        }
+    }
+
     private fun hasEncryptedSevenZHeader(archiveFile: File): Boolean = try {
         SevenZFile.builder().setFile(archiveFile).get().use { false }
     } catch (_: PasswordRequiredException) {
@@ -911,15 +999,28 @@ class ArchiveEngine @Inject constructor() {
 
         /** [expectedCrc], when known (not -1), must match what was read, or the file is removed as damaged. */
         suspend fun copyBounded(input: InputStream, target: File, expectedCrc: Long = -1L) {
+            val job = currentCoroutineContext()[Job]
+            writeBounded(target, expectedCrc) { write ->
+                while (true) {
+                    job?.ensureActive()
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    write(buffer, n)
+                }
+            }
+        }
+
+        /**
+         * Writes one new file from chunks [produce] hands to its `write`, for readers that push their
+         * data (RAR). Every chunk passes the same bomb, space and write checks as [copyBounded].
+         */
+        fun writeBounded(target: File, expectedCrc: Long = -1L, produce: (write: (ByteArray, Int) -> Unit) -> Unit) {
             val (output, file) = openNew(target)
             val crc = if (expectedCrc != -1L) java.util.zip.CRC32() else null
             var writing = false
             try {
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    crc?.update(buffer, 0, n)
+                produce { chunk, n ->
+                    crc?.update(chunk, 0, n)
                     totalBytesWritten += n
                     effectiveDiskBytes += n
                     if (totalBytesWritten > limits.maxTotalBytes) {
@@ -939,7 +1040,7 @@ class ArchiveEngine @Inject constructor() {
                         checkFreeSpace()
                     }
                     writing = true
-                    output.write(buffer, 0, n)
+                    output.write(chunk, 0, n)
                     writing = false
                     reportProgress()
                 }

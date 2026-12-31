@@ -61,6 +61,8 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:scheme="content" />
                 <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="audio/*" />
                 <data android:mimeType="text/*" />
                 <data android:mimeType="application/pdf" />
                 <data android:mimeType="application/json" />
@@ -95,6 +97,11 @@
                 <data android:mimeType="application/zstd" />
                 <data android:mimeType="application/x-zstd" />
                 <data android:mimeType="application/x-zstd-compressed-tar" />
+                <data android:mimeType="application/vnd.rar" />
+                <data android:mimeType="application/x-rar-compressed" />
+                <data android:mimeType="application/x-rar" />
+                <data android:mimeType="application/vnd.android.package-archive" />
+                <data android:mimeType="application/ogg" />
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
 

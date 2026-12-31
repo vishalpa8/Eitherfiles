@@ -24,5 +24,7 @@ Thumbs.db
 # Toolchain / temporary
 .toolchain/
 core/nearby/rust/target/
+**/.cxx/
+.kotlin/
 dist/
 *.log

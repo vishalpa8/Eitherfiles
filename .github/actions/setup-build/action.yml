@@ -1,5 +1,5 @@
 name: Build tools
-description: JDK, Android SDK 37 and NDK, Rust with the Android targets, and cargo-ndk, the same for every job.
+description: JDK, Android SDK 37, NDK and CMake, Rust with the Android targets, and cargo-ndk, the same for every job.
 
 runs:
   using: composite
@@ -23,13 +23,14 @@ runs:
         key: gradle-build-cache-${{ runner.os }}-${{ github.sha }}-${{ github.job }}
         restore-keys: gradle-build-cache-${{ runner.os }}-
 
-    - name: Android SDK 37 and NDK
+    - name: Android SDK 37, NDK and CMake
       shell: bash
       run: |
         ndk=$(sed -nE 's/.*ndkVersion = "([^"]+)".*/\1/p' core/nearby/build.gradle.kts)
+        cmake=$(sed -nE 's/.*version = "([0-9.]+)".*/\1/p' core/archive/build.gradle.kts)
         yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
         "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-          "platforms;android-37.2" "build-tools;37.0.0" "ndk;$ndk" > /dev/null
+          "platforms;android-37.2" "build-tools;37.0.0" "ndk;$ndk" "cmake;$cmake" > /dev/null
 
     - uses: dtolnay/rust-toolchain@master
       with:

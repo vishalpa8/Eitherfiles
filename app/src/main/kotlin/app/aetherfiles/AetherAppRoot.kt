@@ -102,8 +102,10 @@ import app.aetherfiles.feature.transfers.RecycleBinScreen
 import app.aetherfiles.feature.transfers.RecycleProgressOverlay
 import app.aetherfiles.feature.transfers.TransfersScreen
 import app.aetherfiles.feature.transfers.nearby.NearbyEntry
+import app.aetherfiles.feature.viewer.ApkViewerScreen
 import app.aetherfiles.feature.viewer.ArchiveViewerScreen
 import app.aetherfiles.feature.viewer.ImageViewerScreen
+import app.aetherfiles.feature.viewer.MediaViewerScreen
 import app.aetherfiles.feature.viewer.PdfViewerScreen
 import app.aetherfiles.feature.viewer.TextViewerScreen
 import app.aetherfiles.feature.viewer.ViewerKind
@@ -111,6 +113,7 @@ import app.aetherfiles.feature.viewer.ViewerRouter
 import app.aetherfiles.share.IncomingShareDialog
 import app.aetherfiles.share.IncomingShareEvent
 import app.aetherfiles.share.IncomingShareViewModel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private enum class AppRoute {
@@ -383,7 +386,10 @@ fun AetherAppRoot(
         onPauseOrDispose { }
     }
 
-    val showAccessPrompt by navViewModel.showFirstRunAccessPrompt.collectAsStateWithLifecycle()
+    val firstRunAccessPrompt by navViewModel.showFirstRunAccessPrompt.collectAsStateWithLifecycle()
+    // A file opened from another app is shown without first-run prompts; they wait until the app itself is used.
+    val viewingOnly = currentRoute == AppRoute.VIEWER
+    val showAccessPrompt = firstRunAccessPrompt && !viewingOnly
     val mediaPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { navViewModel.onAccessResult() }
@@ -398,8 +404,10 @@ fun AetherAppRoot(
     ) { navViewModel.onAccessResult() }
 
     // Defer POST_NOTIFICATIONS until the first-run storage access prompt isn't showing so dialogs don't stack.
-    LaunchedEffect(showAccessPrompt, notificationPrompted) {
-        if (!showAccessPrompt && !notificationPrompted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    LaunchedEffect(firstRunAccessPrompt, viewingOnly, notificationPrompted) {
+        if (!firstRunAccessPrompt && !viewingOnly && !notificationPrompted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // A file opened from another app reaches the viewer a moment after the first frame; that restarts this.
+            delay(1_500)
             notificationPrompted = true
             val granted = ContextCompat.checkSelfPermission(
                 context,
@@ -673,6 +681,14 @@ fun AetherAppRoot(
                                             TextViewerScreen(entry = entry, onBack = ::navigateBack)
                                         }
                                         ViewerKind.IMAGE -> ImageViewerScreen(entry = entry, onBack = ::navigateBack)
+                                        ViewerKind.MEDIA -> MediaViewerScreen(
+                                            entry = entry,
+                                            onBack = ::navigateBack,
+                                            onOpenExternal = { onOpenFileExternal(it) },
+                                        )
+                                        ViewerKind.APK -> FullScreenPanel {
+                                            ApkViewerScreen(entry = entry, onBack = ::navigateBack)
+                                        }
                                         ViewerKind.EXTERNAL -> Unit
                                     }
                                 }

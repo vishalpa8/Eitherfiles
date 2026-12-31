@@ -9,7 +9,8 @@ Aether Files is a fast, local-first native Android file manager built with Kotli
 - **Clean File Browsing** — Single-pane on phones, adaptive dual-pane on tablets/foldables, list & grid layouts, breadcrumbs, multi-select, smart Paste FAB, thumbnails for images, videos, and PDFs, and load-on-scroll pagination across large folders.
 - **Reliable Operations Engine** — Streaming copy/move with bounded memory (`.aetherpart` atomic publish), conflict resolution, pause/resume with byte-offset checkpoints, crash recovery, and an app-managed Recycle Bin with 30-day cleanup. Transfers always run at full speed (1 MB buffers, up to 4 parallel jobs) with no tuning knobs.
 - **Intelligent Storage** — Background metadata index with instant global & in-folder search, Storage Analyzer (per-volume breakdown, folder drill-down, largest files, category shares), and a three-stage Duplicate Finder (size → partial hash → full SHA-256). Folders open instantly from memory or the index while the live listing refreshes, and long-press + drag selects many items in one swipe.
-- **Productivity Tools** — Built-in PDF viewer & toolkit (AES-256 Lock/Unlock in-place or as a copy, Merge, Split, Rotate, Reorder, Images-to-PDF), multi-format Archive engine (ZIP/AES-256, 7Z, TAR/GZ/BZ2/XZ/ZST with Zip Slip & bomb protection), and built-in Text/Code/Markdown/JSON editor and Image + EXIF viewer.
+- **Productivity Tools** — Built-in PDF viewer & toolkit (AES-256 Lock/Unlock in-place or as a copy, Merge, Split, Rotate, Reorder, Images-to-PDF), multi-format Archive engine (ZIP/AES-256, 7Z, TAR/GZ/BZ2/XZ/ZST, and RAR 4/5 including encrypted and multi-part archives to open and extract, with Zip Slip & bomb protection), built-in Text/Code/Markdown/JSON editor, Image + EXIF viewer, a video & audio player (Media3: resumes long files, background audio with a media notification), and an APK viewer (version, compatibility, signer, permissions, install).
+- **Opens Files From Other Apps** — Shows up in Android's "Open with" for every format above; shared videos and audio play straight from the sending app without being copied first.
 - **Built-In Auto-Update** — Checks GitHub Releases (`update.json`), verifies APK SHA-256 before installing, and updates in one tap via Android's `PackageInstaller` (promptless on Android 12+ once unknown-app installs are permitted).
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full module topology, API 26–37 compatibility matrix, and phased roadmap.
@@ -17,7 +18,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full module topology, API 26–37
 ## Requirements & Setup
 
 - **Android:** API 26 (Android 8.0) – API 37 (Android 17)
-- **Toolchain:** JDK 21, Gradle 9.6.0 (wrapper included), Android SDK `platforms;android-37.2` & `build-tools;37.0.0`
+- **Toolchain:** JDK 21, Gradle 9.6.0 (wrapper included), Android SDK `platforms;android-37.2` & `build-tools;37.0.0`, NDK `28.2.13676358`, CMake `4.1.2`
 
 On Windows (when using the local project toolchain):
 
@@ -81,3 +82,7 @@ Without `key.properties`, local release builds fall back to the Android debug ke
 - On startup, Aether Files quietly checks GitHub Releases once. If a newer version exists, a compact **Update** card appears on Home.
 - You can also check manually anytime under **Tools & Settings → Check for updates**.
 - On Samsung phones, turn off **Settings → Security and privacy → Auto Blocker** while installing a self-update.
+
+## Third-Party Code
+
+RAR support uses the unmodified UnRAR 7.3.3 source by Alexander Roshal in `core/archive/src/main/cpp/unrar`, under its own license (`license.txt` there): it may be used freely to open and extract RAR archives, but not to create RAR archives or re-create the RAR compression algorithm. Aether Files only reads RAR.

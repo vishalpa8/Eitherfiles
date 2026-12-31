@@ -22,6 +22,7 @@ adaptiveNavigationSuite = "1.5.0"
 junit = "4.13.2"
 mockk = "1.14.13"
 androidxTestExt = "1.3.0"
+androidxTestRunner = "1.7.0"
 espresso = "3.7.0"
 exifinterface = "1.4.1"
 zip4j = "2.11.5"
@@ -30,6 +31,7 @@ xz = "1.10"
 zstdJni = "1.6.0-3"
 pdfboxAndroid = "2.0.27.0"
 zxing = "3.5.3"
+media3 = "1.11.2"
 codeScanner = "16.1.0"
 
 [libraries]
@@ -58,6 +60,11 @@ commons-compress = { module = "org.apache.commons:commons-compress", version.ref
 tukaani-xz = { module = "org.tukaani:xz", version.ref = "xz" }
 zstd-jni = { module = "com.github.luben:zstd-jni", version.ref = "zstdJni" }
 pdfbox-android = { module = "com.tom-roush:pdfbox-android", version.ref = "pdfboxAndroid" }
+
+# Video and audio
+media3-exoplayer = { module = "androidx.media3:media3-exoplayer", version.ref = "media3" }
+media3-ui = { module = "androidx.media3:media3-ui", version.ref = "media3" }
+media3-session = { module = "androidx.media3:media3-session", version.ref = "media3" }
 
 # Lifecycle
 androidx-lifecycle-runtime-ktx = { module = "androidx.lifecycle:lifecycle-runtime-ktx", version.ref = "lifecycle" }
@@ -102,6 +109,7 @@ javax-inject = { module = "javax.inject:javax.inject", version = "1" }
 junit = { module = "junit:junit", version.ref = "junit" }
 mockk = { module = "io.mockk:mockk", version.ref = "mockk" }
 androidx-test-ext-junit = { module = "androidx.test.ext:junit", version.ref = "androidxTestExt" }
+androidx-test-runner = { module = "androidx.test:runner", version.ref = "androidxTestRunner" }
 androidx-test-espresso-core = { module = "androidx.test.espresso:espresso-core", version.ref = "espresso" }
 
 [plugins]
