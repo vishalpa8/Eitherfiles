@@ -135,7 +135,8 @@ Navigation is a hand-written back stack (`AetherAppRoot.kt:149-171`), held in `r
 | `cache/pdf_view/` | Decrypted PDF copies for viewing | `PdfEngine` |
 | `cache/` (PdfBox temp) | PdfBox scratch files (`setupTempFileOnly`) | `PdfEngine.kt:64-65` |
 | `cache/updates/` | Downloaded update APKs | `AppUpdater` |
-| `<external files dir>/last-crash.txt` | Last crash stack trace | `AetherApplication.kt:42-53` |
+| `no_backup/diagnostics.log` | Crashes and failed operations (newest 200, shared only from Settings) | `DiagnosticsLog`, `AetherApplication.installCrashRecorder` |
+| `shared_prefs/app_lock.xml` | App Lock apps, rules, allowances, strict-mode changes, counting position | `AppLockStore` |
 
 ### 1.5 Main data flows (as the code describes them; correctness not yet verified)
 

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -38,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -240,8 +242,11 @@ fun AetherConflictResolutionDialog(
                     isError = customNameError != null,
                     supportingText = customNameError,
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = applyToAll, onCheckedChange = { applyToAll = it })
+                Row(
+                    modifier = Modifier.toggleable(value = applyToAll, role = Role.Checkbox, onValueChange = { applyToAll = it }),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(checked = applyToAll, onCheckedChange = null)
                     Text("Apply to remaining conflicts", style = MaterialTheme.typography.bodySmall, color = palette.inkPrimary)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {

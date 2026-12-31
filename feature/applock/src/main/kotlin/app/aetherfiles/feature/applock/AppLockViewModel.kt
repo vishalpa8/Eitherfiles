@@ -32,7 +32,12 @@ data class AppLockRow(
     val selected: Boolean,
     val locked: Boolean,
     val status: String?,
+    val rule: AppRule = AppRule(),
+    val todayMs: Long = 0L,
 )
+
+/** A strict-mode change still waiting, with what it does and when. */
+data class WaitingRow(val change: PendingChange, val title: String, val detail: String)
 
 data class AppLockUiState(
     val loading: Boolean = true,
@@ -41,6 +46,12 @@ data class AppLockUiState(
     val query: String = "",
     val chosen: List<AppLockRow> = emptyList(),
     val others: List<AppLockRow> = emptyList(),
+    val todayMs: Long = 0L,
+    val strict: Boolean = false,
+    val strictOffIn: String? = null,
+    val waiting: List<WaitingRow> = emptyList(),
+    val editing: AppLockRow? = null,
+    val message: String? = null,
 )
 
 @HiltViewModel
@@ -48,9 +59,11 @@ class AppLockViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val store: AppLockStore,
 ) : ViewModel() {
+    private data class Local(val query: String = "", val editing: String? = null, val message: String? = null)
+
     private val apps = MutableStateFlow<List<InstalledApp>?>(null)
     private val access = MutableStateFlow(true to true)
-    private val query = MutableStateFlow("")
+    private val local = MutableStateFlow(Local())
     private val clock = flow {
         while (true) {
             emit(System.currentTimeMillis())
@@ -58,17 +71,25 @@ class AppLockViewModel @Inject constructor(
         }
     }
 
-    val state: StateFlow<AppLockUiState> = combine(apps, store.state, access, query, clock) { apps, lock, access, query, now ->
+    val state: StateFlow<AppLockUiState> = combine(apps, store.state, access, local, clock) { apps, lock, access, local, now ->
         val ready = access.first && access.second
-        val rows = apps.orEmpty().map { app -> row(app, lock, now, ready) }
+        val rows = apps.orEmpty().map { app -> AppLockRows.row(app, lock, now, ready, store.days) }
         val (chosen, others) = rows.partition { it.selected }
+        val labels = rows.associate { it.app.packageName to it.app.label }
+        val moment = store.now()
         AppLockUiState(
             loading = apps == null,
             hasUsageAccess = access.first,
             canDrawOverlays = access.second,
-            query = query,
+            query = local.query,
             chosen = chosen,
-            others = others.filter { query.isBlank() || it.app.label.contains(query.trim(), ignoreCase = true) },
+            others = others.filter { local.query.isBlank() || it.app.label.contains(local.query.trim(), ignoreCase = true) },
+            todayMs = chosen.sumOf { it.todayMs },
+            strict = lock.strict,
+            strictOffIn = lock.strictOffPending?.let { AppLockPolicy.describe(it.remainingMs(moment)) },
+            waiting = lock.pending.map { AppLockRows.describe(it, labels, moment) },
+            editing = chosen.firstOrNull { it.app.packageName == local.editing },
+            message = local.message,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppLockUiState())
 
@@ -78,30 +99,54 @@ class AppLockViewModel @Inject constructor(
     /** Called whenever the tab comes back into view, e.g. after granting an access in Settings. */
     fun refresh() {
         access.value = AppLockPermissions.hasUsageAccess(context) to AppLockPermissions.canDrawOverlays(context)
+        store.applyDue()
         AppLockService.sync(context, store)
         // Apps installed or removed in the meantime.
         if (loadJob?.isActive != true) loadJob = viewModelScope.launch { apps.value = withContext(Dispatchers.IO) { loadApps() } }
     }
 
-    fun setQuery(value: String) = query.update { value }
+    fun setQuery(value: String) = local.update { it.copy(query = value) }
 
     fun toggle(packageName: String, selected: Boolean) {
-        store.setSelected(packageName, selected)
+        val result = store.setSelected(packageName, selected)
+        say(
+            when (result) {
+                ChangeResult.WAITING -> "Strict mode: ${labelOf(packageName)} stays limited for 1 more hour, unless you cancel"
+                ChangeResult.REFUSED -> "A running lock can't be ended early"
+                ChangeResult.APPLIED -> null
+            },
+        )
         AppLockService.sync(context, store)
     }
 
-    private fun row(app: InstalledApp, lock: AppLockState, now: Long, ready: Boolean): AppLockRow {
-        val selected = app.packageName in lock.selected
-        val usage = AppLockPolicy.current(lock.usageOf(app.packageName), now)
-        val locked = selected && now < usage.lockedUntilMs
-        val status = when {
-            !selected -> null
-            locked -> "Locked · opens in ${AppLockPolicy.describe(usage.lockedUntilMs - now)}"
-            !ready -> "Not active yet: finish the setup above"
-            else -> "${AppLockPolicy.describe(AppLockPolicy.remainingUseMs(usage, now))} of use left"
-        }
-        return AppLockRow(app, selected, locked, status)
+    fun edit(packageName: String?) = local.update { it.copy(editing = packageName) }
+
+    fun saveRule(packageName: String, rule: AppRule) {
+        val result = store.setRule(packageName, rule)
+        local.update { it.copy(editing = null) }
+        say(
+            when (result) {
+                ChangeResult.WAITING -> "Strict mode: the looser limits for ${labelOf(packageName)} start in 1 hour"
+                ChangeResult.REFUSED -> "Those limits can't be used"
+                ChangeResult.APPLIED -> null
+            },
+        )
     }
+
+    fun setStrict(strict: Boolean) {
+        if (store.setStrict(strict) == ChangeResult.WAITING) say("Strict mode turns off in 1 hour, unless you cancel")
+    }
+
+    fun cancel(change: PendingChange) = store.cancel(change)
+
+    fun messageShown() = local.update { it.copy(message = null) }
+
+    private fun say(message: String?) {
+        if (message != null) local.update { it.copy(message = message) }
+    }
+
+    private fun labelOf(packageName: String): String =
+        apps.value?.firstOrNull { it.packageName == packageName }?.label ?: packageName
 
     private fun loadApps(): List<InstalledApp> {
         val pm = context.packageManager
@@ -126,5 +171,55 @@ class AppLockViewModel @Inject constructor(
     private companion object {
         const val CLOCK_MS = 20_000L
         const val ICON_DP = 40
+    }
+}
+
+/** What each row and waiting change says; plain functions of the state, so they can be tested. */
+internal object AppLockRows {
+    fun row(app: InstalledApp, lock: AppLockState, now: Long, ready: Boolean, days: Days): AppLockRow {
+        val selected = app.packageName in lock.selected
+        val rule = lock.ruleOf(app.packageName)
+        val usage = AppLockPolicy.current(lock.usageOf(app.packageName), now, rule, days)
+        val locked = selected && now < usage.lockedUntilMs
+        val today = AppLockPolicy.todayMs(usage, now, days)
+        val status = when {
+            !selected -> null
+            locked && usage.dailyLock -> "Today's limit reached · opens in ${AppLockPolicy.describe(usage.lockedUntilMs - now)}"
+            locked -> "Locked · opens in ${AppLockPolicy.describe(usage.lockedUntilMs - now)}"
+            !ready -> "Not active yet: finish the setup above"
+            else -> "${AppLockPolicy.describe(AppLockPolicy.remainingUseMs(usage, now, rule, days))} of use left · " +
+                "${AppLockPolicy.describe(today)} today"
+        }
+        return AppLockRow(
+            app = app,
+            selected = selected,
+            locked = locked,
+            status = status?.let { "$it\n${summary(rule)}" },
+            rule = rule,
+            todayMs = if (selected) today else 0L,
+        )
+    }
+
+    /** "20 min, then locked 2 h · 1 h a day". */
+    fun summary(rule: AppRule): String {
+        val session = "${AppLockPolicy.describe(rule.useLimitMs)}, then locked ${AppLockPolicy.describe(rule.lockMs)}"
+        return if (rule.dailyLimitMs > 0L) "$session · ${AppLockPolicy.describe(rule.dailyLimitMs)} a day" else session
+    }
+
+    fun describe(change: PendingChange, labels: Map<String, String>, now: Moment): WaitingRow {
+        val label = labels[change.packageName] ?: change.packageName
+        val action = when (change.kind) {
+            PendingChange.Kind.REMOVE_APP -> "Stop limiting $label"
+            PendingChange.Kind.LOOSEN_RULE -> "New limits for $label"
+            PendingChange.Kind.STRICT_OFF -> "Turn off strict mode"
+        }
+        val left = change.remainingMs(now)
+        val whenText = when {
+            left > 0L -> "In ${AppLockPolicy.describe(left)}"
+            change.kind == PendingChange.Kind.REMOVE_APP -> "When its lock ends"
+            else -> "Now"
+        }
+        val detail = change.rule?.takeIf { change.kind == PendingChange.Kind.LOOSEN_RULE }?.let { " · ${summary(it)}" }.orEmpty()
+        return WaitingRow(change, action, whenText + detail)
     }
 }

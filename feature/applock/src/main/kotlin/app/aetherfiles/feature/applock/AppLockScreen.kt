@@ -1,7 +1,10 @@
 package app.aetherfiles.feature.applock
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
@@ -9,29 +12,46 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Android
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.aetherfiles.core.designsystem.components.AetherButton
+import app.aetherfiles.core.designsystem.components.AetherCancelButton
+import app.aetherfiles.core.designsystem.components.AetherChip
 import app.aetherfiles.core.designsystem.components.AetherCompactSearchField
+import app.aetherfiles.core.designsystem.components.AetherDialog
 import app.aetherfiles.core.designsystem.components.AetherEmptyState
 import app.aetherfiles.core.designsystem.components.AetherListRow
 import app.aetherfiles.core.designsystem.components.AetherLoadingState
 import app.aetherfiles.core.designsystem.components.AetherPermissionCard
 import app.aetherfiles.core.designsystem.components.AetherSectionHeader
 import app.aetherfiles.core.designsystem.components.AetherTabPage
+import app.aetherfiles.core.designsystem.components.AetherTextButton
 import app.aetherfiles.core.designsystem.theme.AetherShapes
+import app.aetherfiles.core.designsystem.theme.AetherSpacing
 import app.aetherfiles.core.designsystem.theme.AetherTheme
 
-/** Choose apps to limit: each gets 20 minutes of use, then stays locked for 2 hours. */
+/** Choose apps to limit: each gets a time of use, then stays locked for a while; optionally a daily cap. */
 @Composable
 fun AppLockScreen(
     onOpenDrawer: () -> Unit,
@@ -39,15 +59,34 @@ fun AppLockScreen(
 ) {
     val context = LocalContext.current
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
     LifecycleResumeEffect(viewModel) {
         viewModel.refresh()
         onPauseOrDispose {}
     }
+    LaunchedEffect(state.message) {
+        val message = state.message ?: return@LaunchedEffect
+        try {
+            snackbar.showSnackbar(message)
+        } finally {
+            viewModel.messageShown()
+        }
+    }
+
+    state.editing?.let { row ->
+        RuleDialog(
+            row = row,
+            strict = state.strict,
+            onDismiss = { viewModel.edit(null) },
+            onSave = { viewModel.saveRule(row.app.packageName, it) },
+        )
+    }
 
     AetherTabPage(
         title = "App Lock",
-        subtitle = "20 min of use, then locked for 2 hours",
+        subtitle = if (state.todayMs > 0L) "${AppLockPolicy.describe(state.todayMs)} in limited apps today" else "Limit time in chosen apps",
         onOpenMenu = onOpenDrawer,
+        snackbarHostState = snackbar,
     ) {
         // Both steps are listed from the start, under the names Samsung's Settings uses as well.
         val steps = listOf(state.hasUsageAccess, state.canDrawOverlays).count { !it }
@@ -55,7 +94,7 @@ fun AppLockScreen(
             item(key = "usage") {
                 AetherPermissionCard(
                     title = "Step 1 of 2: Usage access",
-                    description = "Lets App Lock see which app is open, so it can count the 20 minutes. It is not " +
+                    description = "Lets App Lock see which app is open, so it can count your time in it. It is not " +
                         "about mobile data, and nothing leaves your phone. In the list, find Aether Files and switch it on " +
                         "(Samsung calls this \"Usage data access\").",
                     primaryActionLabel = "Open settings",
@@ -84,16 +123,28 @@ fun AppLockScreen(
             item(key = "empty") {
                 AetherEmptyState(
                     title = "No apps locked yet",
-                    subtitle = "Switch on an app below. After 20 minutes in it, it locks for 2 hours.",
+                    subtitle = "Switch on an app below. After 20 minutes in it, it locks for 2 hours; tap it afterwards to change that.",
                     icon = Icons.Outlined.Lock,
                 )
             }
         } else {
-            item(key = "chosen-header") { AetherSectionHeader("Locked apps (${state.chosen.size})") }
-            appRows(state.chosen, viewModel::toggle)
+            item(key = "strict") { StrictRow(state, viewModel::setStrict) }
+            if (state.waiting.isNotEmpty()) {
+                item(key = "waiting-header") { Header("Waiting (strict mode)") }
+                items(state.waiting, key = { "waiting-${it.change.kind}-${it.change.packageName}" }) { waiting ->
+                    AetherListRow(
+                        title = waiting.title,
+                        subtitle = waiting.detail,
+                        subtitleMaxLines = 2,
+                        trailing = { AetherTextButton(onClick = { viewModel.cancel(waiting.change) }) { Text("Cancel") } },
+                    )
+                }
+            }
+            item(key = "chosen-header") { Header("Locked apps (${state.chosen.size})") }
+            appRows(state.chosen, viewModel::toggle, onOpen = viewModel::edit)
         }
 
-        item(key = "all-header") { AetherSectionHeader("All apps") }
+        item(key = "all-header") { Header("All apps") }
         item(key = "search") {
             AetherCompactSearchField(
                 value = state.query,
@@ -102,28 +153,105 @@ fun AppLockScreen(
                 autoFocus = false,
             )
         }
-        appRows(state.others, viewModel::toggle)
+        appRows(state.others, viewModel::toggle, onOpen = null)
     }
 }
 
-private fun LazyListScope.appRows(rows: List<AppLockRow>, onToggle: (String, Boolean) -> Unit) {
+@Composable
+private fun Header(title: String) {
+    AetherSectionHeader(title, modifier = Modifier.semantics { heading() })
+}
+
+@Composable
+private fun StrictRow(state: AppLockUiState, onChange: (Boolean) -> Unit) {
+    val palette = AetherTheme.palette
+    val subtitle = when {
+        state.strictOffIn != null -> "Turns off in ${state.strictOffIn}, unless you cancel below"
+        state.strict -> "On: removing an app, looser limits or turning this off take 1 hour"
+        else -> "Removing an app, looser limits or turning this off would take 1 hour"
+    }
+    AetherListRow(
+        title = "Strict mode",
+        subtitle = subtitle,
+        subtitleMaxLines = 2,
+        onClick = { onChange(!state.strict || state.strictOffIn != null) },
+        trailing = {
+            Switch(
+                checked = state.strict && state.strictOffIn == null,
+                onCheckedChange = onChange,
+                modifier = Modifier.semantics { contentDescription = "Strict mode" },
+                colors = SwitchDefaults.colors(checkedTrackColor = palette.accent),
+            )
+        },
+    )
+}
+
+private fun LazyListScope.appRows(rows: List<AppLockRow>, onToggle: (String, Boolean) -> Unit, onOpen: ((String) -> Unit)?) {
     items(rows, key = { it.app.packageName }) { row ->
         val palette = AetherTheme.palette
         AetherListRow(
             title = row.app.label,
             subtitle = row.status,
-            // A running lock can't be switched off; it ends on its own.
-            onClick = if (row.locked) null else ({ onToggle(row.app.packageName, !row.selected) }),
+            subtitleMaxLines = 2,
+            // A chosen app opens its limits; any other is switched on by tapping it.
+            onClick = if (onOpen != null) ({ onOpen(row.app.packageName) }) else ({ onToggle(row.app.packageName, true) }),
             leading = { AppIcon(row.app) },
             trailing = {
                 Switch(
                     checked = row.selected,
                     onCheckedChange = { onToggle(row.app.packageName, it) },
+                    modifier = Modifier.semantics { contentDescription = "Limit ${row.app.label}" },
+                    // A running lock can't be switched off; it ends on its own.
                     enabled = !row.locked,
                     colors = SwitchDefaults.colors(checkedTrackColor = palette.accent),
                 )
             },
         )
+    }
+}
+
+@Composable
+private fun RuleDialog(row: AppLockRow, strict: Boolean, onDismiss: () -> Unit, onSave: (AppRule) -> Unit) {
+    val palette = AetherTheme.palette
+    var use by rememberSaveable(row.app.packageName) { mutableStateOf(row.rule.useLimitMs) }
+    var lock by rememberSaveable(row.app.packageName) { mutableStateOf(row.rule.lockMs) }
+    var daily by rememberSaveable(row.app.packageName) { mutableStateOf(row.rule.dailyLimitMs) }
+    val rule = AppRule(use, lock, daily)
+    AetherDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Limits for ${row.app.label}", color = palette.inkPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.sm)) {
+                Choices("Use for", AppLockPolicy.USE_LIMITS, use) { use = it }
+                Choices("Then lock for", AppLockPolicy.LOCK_LENGTHS, lock) { lock = it }
+                Choices("At most a day", AppLockPolicy.DAILY_LIMITS, daily) { daily = it }
+                if (strict && rule.isLooserThan(row.rule)) {
+                    Text(
+                        "Strict mode is on, so looser limits start in 1 hour.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                }
+            }
+        },
+        confirmButton = { AetherButton(enabled = rule != row.rule, onClick = { onSave(rule) }) { Text("Save") } },
+        dismissButton = { AetherCancelButton(onClick = onDismiss) },
+    )
+}
+
+@Composable
+private fun Choices(title: String, options: List<Long>, selected: Long, onSelect: (Long) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.xxs)) {
+        Text(title, style = MaterialTheme.typography.labelLarge, color = AetherTheme.palette.inkPrimary, modifier = Modifier.semantics { heading() })
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(AetherSpacing.xs), verticalArrangement = Arrangement.spacedBy(AetherSpacing.xs)) {
+            options.forEach { option ->
+                AetherChip(
+                    label = if (option == 0L) "No limit" else AppLockPolicy.describe(option),
+                    selected = option == selected,
+                    onClick = { onSelect(option) },
+                )
+            }
+        }
     }
 }
 

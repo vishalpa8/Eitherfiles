@@ -87,6 +87,22 @@ class WifiDirectLink @Inject constructor(@ApplicationContext private val context
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasDirectPermission()) closingIfCancelled { joinNamedGroup(group) } else null
     }
 
+    /** Whether this device is still in [group], as its owner or a member. */
+    suspend fun isIn(group: WifiGroup): Boolean = p2pMutex.withLock {
+        val manager = manager ?: return@withLock false
+        val channel = getChannel() ?: return@withLock false
+        hasDirectPermission() && groupInfo(manager, channel)?.networkName == group.ssid
+    }
+
+    /**
+     * Brings back a group this device owned that went down mid-transfer, under the same name, password
+     * and channel, so the sender's code still fits and it can join again without a new scan.
+     */
+    suspend fun recreate(group: WifiGroup): Boolean = p2pMutex.withLock {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasDirectPermission() &&
+            isValidWifiGroup(group) && closingIfCancelled { createNamedGroup(group) } != null
+    }
+
     /**
      * Android carries on with a create or join it has accepted even when the person cancels while it
      * is still settling, which would leave a group running with nobody using it.
@@ -104,14 +120,15 @@ class WifiDirectLink @Inject constructor(@ApplicationContext private val context
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
-    private suspend fun createNamedGroup(): WifiGroup? {
+    private suspend fun createNamedGroup(same: WifiGroup? = null): WifiGroup? {
         val manager = manager ?: return null
         val channel = getChannel() ?: return null
         if (!clear(manager, channel)) return null
-        val name = PREFIX + random(4)
-        val passphrase = random(12)
+        val name = same?.ssid ?: (PREFIX + random(4))
+        val passphrase = same?.passphrase ?: random(12)
         val router = routerFrequency()
         val attempts = buildList<WifiP2pConfig.Builder.() -> Unit> {
+            if (same != null && isValidFrequency(same.frequency)) add { setGroupOperatingFrequency(same.frequency) }
             if (router != null && router >= FIVE_GHZ) add { setGroupOperatingFrequency(router) }
             add { setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ) }
             if (router != null && router < FIVE_GHZ) add { setGroupOperatingFrequency(router) }

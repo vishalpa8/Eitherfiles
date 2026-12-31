@@ -1,93 +1,149 @@
 package app.aetherfiles.feature.applock
 
 import android.content.Context
+import android.os.SystemClock
+import android.provider.Settings
 import androidx.core.content.edit
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import javax.inject.Inject
 import javax.inject.Singleton
 
-data class AppLockState(
-    val selected: Set<String> = emptySet(),
-    val usage: Map<String, AppUsage> = emptyMap(),
-) {
-    fun usageOf(packageName: String): AppUsage = usage[packageName] ?: AppUsage()
-}
+/** Where counting stopped, on both clocks, so a restarted service goes on from there. */
+data class CountedUntil(val wallMs: Long, val elapsedMs: Long, val boot: Int)
 
-/** The chosen apps and their allowances. Use is counted every half second, so it's saved in batches. */
+/** The chosen apps, their rules and allowances. Use is counted every second, so it's saved in batches. */
 @Singleton
 class AppLockStore @Inject constructor(
-    @ApplicationContext context: Context,
+    @ApplicationContext private val context: Context,
 ) {
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val _state = MutableStateFlow(load())
     val state: StateFlow<AppLockState> = _state.asStateFlow()
+    val days = Days()
     private var lastSavedMs = 0L
+    private var countedUntil = loadCountedUntil()
 
-    fun setSelected(packageName: String, selected: Boolean) {
-        _state.update { s ->
-            if (selected) {
-                s.copy(selected = s.selected + packageName)
-            } else {
-                // A running lock can't be switched off by removing the app; that is the point of it.
-                if (AppLockPolicy.isLocked(s.usageOf(packageName), System.currentTimeMillis())) return
-                s.copy(selected = s.selected - packageName, usage = s.usage - packageName)
+    fun now(): Moment = Moment(System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount())
+
+    fun setSelected(packageName: String, selected: Boolean): ChangeResult = change { AppLockChanges.select(it, packageName, selected, now(), days) }
+
+    fun setRule(packageName: String, rule: AppRule): ChangeResult = change { AppLockChanges.setRule(it, packageName, rule, now()) }
+
+    fun setStrict(strict: Boolean): ChangeResult = change { AppLockChanges.setStrict(it, strict, now()) }
+
+    fun cancel(change: PendingChange) {
+        change { AppLockChanges.cancel(it, change) to ChangeResult.APPLIED }
+    }
+
+    /** Applies waiting strict-mode changes whose time has come. */
+    fun applyDue() {
+        val before = _state.value
+        if (before.pending.isEmpty()) return
+        val after = AppLockChanges.applyDue(before, now(), days)
+        if (after != before && _state.compareAndSet(before, after)) save()
+    }
+
+    private inline fun change(block: (AppLockState) -> Pair<AppLockState, ChangeResult>): ChangeResult {
+        while (true) {
+            val before = _state.value
+            val (after, result) = block(before)
+            if (after == before) return result
+            if (_state.compareAndSet(before, after)) {
+                save()
+                return result
             }
         }
-        save()
     }
 
     fun usage(packageName: String, nowMs: Long): AppUsage {
-        val stored = _state.value.usageOf(packageName)
-        val current = AppLockPolicy.current(stored, nowMs)
-        // A lock cut short after the clock was turned back is kept that way; otherwise its end would
-        // keep sliding along with the clock and the lock would never finish.
-        if (current.lockedUntilMs < stored.lockedUntilMs && nowMs < current.lockedUntilMs) {
-            _state.update { it.copy(usage = it.usage + (packageName to current)) }
+        val s = _state.value
+        val stored = s.usageOf(packageName)
+        val current = AppLockPolicy.current(stored, nowMs, s.ruleOf(packageName), days)
+        // A lock cut short after the clock was turned back, or begun because the daily limit was lowered,
+        // is kept that way; otherwise its end would keep sliding along with the clock.
+        if (current.lockedUntilMs != stored.lockedUntilMs && nowMs < current.lockedUntilMs) {
+            update(packageName, current)
             save()
         }
         return current
     }
 
-    fun recordUse(packageName: String, deltaMs: Long, nowMs: Long): AppUsage {
-        val before = _state.value.usageOf(packageName)
-        val after = AppLockPolicy.use(before, deltaMs, nowMs)
-        _state.update { it.copy(usage = it.usage + (packageName to after)) }
+    fun recordUse(packageName: String, creditMs: Long, nowMs: Long): AppUsage {
+        val s = _state.value
+        val before = s.usageOf(packageName)
+        val after = AppLockPolicy.use(before, creditMs, nowMs, s.ruleOf(packageName), days)
+        update(packageName, after)
         val lockChanged = after.lockedUntilMs != before.lockedUntilMs
         if (lockChanged || nowMs - lastSavedMs >= SAVE_EVERY_MS) save()
         return after
     }
 
+    private fun update(packageName: String, usage: AppUsage) {
+        while (true) {
+            val before = _state.value
+            if (packageName !in before.selected) return
+            if (_state.compareAndSet(before, before.copy(usage = before.usage + (packageName to usage)))) return
+        }
+    }
+
+    fun countedUntil(): CountedUntil = countedUntil
+
+    fun setCountedUntil(wallMs: Long, elapsedMs: Long) {
+        countedUntil = CountedUntil(wallMs, elapsedMs, bootCount())
+    }
+
     fun flush() = save()
 
+    @Synchronized
     private fun save() {
         val s = _state.value
+        val counted = countedUntil
         prefs.edit {
             clear()
             putStringSet(KEY_SELECTED, s.selected)
-            s.usage.forEach { (pkg, u) ->
-                if (pkg in s.selected) putString(KEY_USAGE + pkg, "${u.usedMs},${u.lockedUntilMs},${u.lastUsedMs}")
+            s.selected.forEach { pkg ->
+                s.usage[pkg]?.let { putString(KEY_USAGE + pkg, AppLockCodec.encodeUsage(it)) }
+                s.rules[pkg]?.let { putString(KEY_RULE + pkg, AppLockCodec.encodeRule(it)) }
             }
+            putBoolean(KEY_STRICT, s.strict)
+            if (s.pending.isNotEmpty()) putString(KEY_PENDING, AppLockCodec.encodePending(s.pending))
+            putLong(KEY_COUNTED_WALL, counted.wallMs)
+            putLong(KEY_COUNTED_ELAPSED, counted.elapsedMs)
+            putInt(KEY_COUNTED_BOOT, counted.boot)
         }
         lastSavedMs = System.currentTimeMillis()
     }
 
     private fun load(): AppLockState {
         val selected = prefs.getStringSet(KEY_SELECTED, emptySet()).orEmpty().toSet()
-        val usage = selected.mapNotNull { pkg ->
-            val parts = prefs.getString(KEY_USAGE + pkg, null)?.split(',')?.mapNotNull(String::toLongOrNull)
-            if (parts?.size == 3) pkg to AppUsage(parts[0], parts[1], parts[2]) else null
-        }.toMap()
-        return AppLockState(selected, usage)
+        val usage = selected.mapNotNull { pkg -> AppLockCodec.decodeUsage(prefs.getString(KEY_USAGE + pkg, null))?.let { pkg to it } }.toMap()
+        val rules = selected.mapNotNull { pkg -> AppLockCodec.decodeRule(prefs.getString(KEY_RULE + pkg, null))?.let { pkg to it } }.toMap()
+        val pending = AppLockCodec.decodePending(prefs.getString(KEY_PENDING, null))
+            .filter { it.kind == PendingChange.Kind.STRICT_OFF || it.packageName in selected }
+        return AppLockState(selected, usage, rules, prefs.getBoolean(KEY_STRICT, false), pending)
     }
+
+    private fun loadCountedUntil() = CountedUntil(
+        prefs.getLong(KEY_COUNTED_WALL, 0L),
+        prefs.getLong(KEY_COUNTED_ELAPSED, 0L),
+        prefs.getInt(KEY_COUNTED_BOOT, -1),
+    )
+
+    private fun bootCount(): Int = runCatching { Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1) }.getOrDefault(-1)
 
     private companion object {
         const val PREFS = "app_lock"
         const val KEY_SELECTED = "selected"
         const val KEY_USAGE = "usage_"
+        const val KEY_RULE = "rule_"
+        const val KEY_STRICT = "strict"
+        const val KEY_PENDING = "pending"
+        const val KEY_COUNTED_WALL = "counted_until"
+        const val KEY_COUNTED_ELAPSED = "counted_elapsed"
+        const val KEY_COUNTED_BOOT = "counted_boot"
         const val SAVE_EVERY_MS = 15_000L
     }
 }

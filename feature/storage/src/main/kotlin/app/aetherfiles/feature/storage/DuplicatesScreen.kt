@@ -34,6 +34,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -238,7 +240,11 @@ private fun DuplicateFileRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Checkbox(checked = isSelected, onCheckedChange = { onToggle() })
+            Checkbox(
+                checked = isSelected,
+                onCheckedChange = { onToggle() },
+                modifier = Modifier.semantics { contentDescription = "Move ${file.name} to Recycle Bin" },
+            )
         }
     }
 }

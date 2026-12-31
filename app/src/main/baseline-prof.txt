@@ -1,0 +1,19 @@
+# Compiled ahead of time at install, so opening the app doesn't wait for the code it runs first:
+# start-up and dependency setup, the main screen and navigation, the shared design system, the file
+# list and what it reads from. Libraries bring their own profiles; these are the app's.
+HSPLapp/aetherfiles/*;->**(**)**
+Lapp/aetherfiles/*;
+HSPLapp/aetherfiles/update/**;->**(**)**
+HSPLapp/aetherfiles/feature/home/**;->**(**)**
+Lapp/aetherfiles/feature/home/**;
+HSPLapp/aetherfiles/feature/browser/**;->**(**)**
+Lapp/aetherfiles/feature/browser/**;
+HSPLapp/aetherfiles/core/designsystem/**;->**(**)**
+Lapp/aetherfiles/core/designsystem/**;
+HSPLapp/aetherfiles/core/model/**;->**(**)**
+Lapp/aetherfiles/core/model/**;
+HSPLapp/aetherfiles/core/database/**;->**(**)**
+Lapp/aetherfiles/core/database/**;
+HSPLapp/aetherfiles/core/storage/**;->**(**)**
+Lapp/aetherfiles/core/storage/**;
+HSPLapp/aetherfiles/core/operations/**;->**(**)**

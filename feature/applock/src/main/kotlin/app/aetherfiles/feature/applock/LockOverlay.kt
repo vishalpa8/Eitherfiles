@@ -12,9 +12,11 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.ViewCompat
 
 /**
  * The full-screen notice shown when a locked app is opened. It is a window of its own, drawn over
@@ -32,7 +34,7 @@ internal class LockOverlay(private val context: Context) {
     val isShowing: Boolean get() = root != null
 
     /** False when the window can't be drawn (the overlay permission was taken away). */
-    fun show(packageName: String, appName: String, lockedUntilMs: Long, nowMs: Long): Boolean {
+    fun show(packageName: String, appName: String, reason: String, lockedUntilMs: Long, nowMs: Long): Boolean {
         this.lockedUntilMs = lockedUntilMs
         if (root != null && blockedPackage == packageName) {
             tick(nowMs)
@@ -40,7 +42,7 @@ internal class LockOverlay(private val context: Context) {
         }
         hide()
         if (!Settings.canDrawOverlays(context)) return false
-        val view = build(appName)
+        val view = build(appName, reason)
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -70,24 +72,32 @@ internal class LockOverlay(private val context: Context) {
     }
 
     @SuppressLint("SetTextI18n")
-    private fun build(appName: String): View {
+    private fun build(appName: String, reason: String): View {
         val column = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(32), dp(32), dp(32), dp(32))
         }
-        column.addView(text("$appName is locked", 24f, Color.WHITE, bold = true))
         column.addView(
-            text("You've used it for ${AppLockPolicy.describe(AppLockPolicy.USE_LIMIT_MS)}. It opens again in", 15f, MUTED).apply { setPadding(0, dp(12), 0, dp(8)) },
+            text("$appName is locked", 24f, Color.WHITE, bold = true).apply {
+                ViewCompat.setAccessibilityHeading(this, true)
+            },
         )
+        column.addView(text("$reason It opens again in", 15f, MUTED).apply { setPadding(0, dp(12), 0, dp(8)) })
         countdown = text("", 44f, Color.WHITE, bold = true).apply { typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) }
         column.addView(countdown)
         column.addView(
-            text("OK", 16f, Color.BLACK, bold = true).apply {
+            Button(context).apply {
+                text = context.getString(android.R.string.ok)
+                isAllCaps = false
+                setTextColor(Color.BLACK)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setTypeface(typeface, Typeface.BOLD)
                 background = GradientDrawable().apply {
                     cornerRadius = dp(24).toFloat()
                     setColor(Color.WHITE)
                 }
+                minHeight = dp(48)
                 setPadding(dp(40), dp(12), dp(40), dp(12))
                 setOnClickListener { hide() }
             },

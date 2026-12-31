@@ -39,7 +39,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Locks apps the user chose, after 20 minutes of use, for 2 hours" />
+                android:value="Locks apps the user chose once the time limit the user set for each is used up" />
         </service>
 
         <receiver

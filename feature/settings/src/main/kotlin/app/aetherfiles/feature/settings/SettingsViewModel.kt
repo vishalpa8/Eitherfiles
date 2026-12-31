@@ -16,14 +16,19 @@ import app.aetherfiles.core.model.SortField
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.model.ViewMode
 import app.aetherfiles.core.storage.StorageRegistry
+import app.aetherfiles.core.storage.diagnostics.DiagnosticEntry
+import app.aetherfiles.core.storage.diagnostics.DiagnosticsLog
 import app.aetherfiles.core.storage.permissions.PermissionCoordinator
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 data class ToolsSettingsUiState(
@@ -42,9 +47,21 @@ class SettingsViewModel @Inject constructor(
     private val storageRegistry: StorageRegistry,
     private val safGrantDao: SafGrantDao,
     private val updateManager: AppUpdateManager,
+    private val diagnosticsLog: DiagnosticsLog,
 ) : ViewModel() {
 
     private val _message = MutableStateFlow<String?>(null)
+
+    /** Crashes and failed operations, newest first; read again whenever one is added. */
+    val diagnostics: StateFlow<List<DiagnosticEntry>> = diagnosticsLog.changes
+        .map { withContext(Dispatchers.IO) { diagnosticsLog.entries() } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    suspend fun diagnosticsReport(): String = withContext(Dispatchers.IO) { diagnosticsLog.report() }
+
+    fun clearDiagnostics() {
+        viewModelScope.launch(Dispatchers.IO) { diagnosticsLog.clear() }
+    }
 
     val uiState: StateFlow<ToolsSettingsUiState> = combine(
         combine(

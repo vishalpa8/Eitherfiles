@@ -63,6 +63,10 @@ class NearbyController @Inject internal constructor(
     private val startLock = Mutex()
     private var started = false
     private var joinedGroup = false
+
+    /** The Wi-Fi Direct group the open connection runs over, to bring back if it drops mid-transfer. */
+    private var directGroup: WifiGroup? = null
+    private var healJob: Job? = null
     private var setupJob: Job? = null
     private var attemptId = 0L
     private var idleTimeout: Job? = null
@@ -194,6 +198,7 @@ class NearbyController @Inject internal constructor(
                 cleanUp(wasSending = false, session = session)
                 return@launch
             }
+            directGroup = group
             val tickets = attempt(myAttempt) {
                 withContext(Dispatchers.IO) { engine.receiveTickets(group) }
             } ?: return@launch
@@ -281,6 +286,7 @@ class NearbyController @Inject internal constructor(
                 cleanUp(wasSending = true, session = 0L)
                 return@launch
             }
+            directGroup = wifi
             val session = attempt(myAttempt) {
                 openSession({ engine.connect(ticket, direct) }) { engine.disconnect(it) }
             } ?: return@launch
@@ -391,7 +397,11 @@ class NearbyController @Inject internal constructor(
         if (after === before) return
         _state.value = after
         when (event.kind) {
-            NearbyEvent.Kind.CONNECTED -> onConnected(after, event)
+            NearbyEvent.Kind.CONNECTED -> {
+                healJob?.cancel()
+                onConnected(after, event)
+            }
+            NearbyEvent.Kind.CONNECTION_LOST -> if (after.phase == NearbyPhase.RECONNECTING) healLink(after.session, after.isSending)
             NearbyEvent.Kind.COMPLETED, NearbyEvent.Kind.BATCH_FAILED -> if (!after.isSending) indexReceived(session = after.session)
             NearbyEvent.Kind.DISCONNECTED, NearbyEvent.Kind.FAILED -> cleanUp(after.isSending, session = after.session)
             else -> Unit
@@ -411,6 +421,33 @@ class NearbyController @Inject internal constructor(
         } else {
             TapToPair.serve(null)
             scope.launch { wifiDirect.removeGroupIfUnused(event.route) }
+        }
+    }
+
+    /**
+     * A dropped connection resumes on its own from the last byte saved, as long as the link comes back
+     * while the engine keeps trying. When the Wi-Fi Direct group itself went down (the radio reset, or
+     * the phones drifted apart for a moment), it is brought back: the receiver re-creates it under the
+     * same name and the sender joins it again.
+     */
+    private fun healLink(session: Long, sending: Boolean) {
+        val group = directGroup ?: return
+        if (healJob?.isActive == true) return
+        healJob = scope.launch {
+            // A brief hiccup usually mends itself; touching the radio too early would only slow that down.
+            delay(HEAL_FIRST_CHECK_MS)
+            while (true) {
+                val state = _state.value
+                if (state.session != session || state.phase != NearbyPhase.RECONNECTING || directGroup != group) return@launch
+                if (!wifiDirect.isIn(group)) {
+                    if (sending) {
+                        if (wifiDirect.join(group) != null) joinedGroup = true
+                    } else {
+                        wifiDirect.recreate(group)
+                    }
+                }
+                delay(HEAL_RETRY_MS)
+            }
         }
     }
 
@@ -504,6 +541,8 @@ class NearbyController @Inject internal constructor(
         val current = _state.value
         if (current.phase.isOpen && current.session != 0L && current.session != session) return
         idleTimeout?.cancel()
+        healJob?.cancel()
+        directGroup = null
         TapToPair.serve(null)
         NearbyService.stop(context)
         notifiedKey = ""
@@ -584,6 +623,8 @@ class NearbyController @Inject internal constructor(
         const val NOTIFY_INTERVAL_MS = 1_000L
         const val RECEIVE_IDLE_MS = 10 * 60_000L
         const val BYE_FLUSH_MS = 350L
+        const val HEAL_FIRST_CHECK_MS = 3_000L
+        const val HEAL_RETRY_MS = 5_000L
         const val WIFI_SETTLE_TRIES = 30
         const val WIFI_SETTLE_MS = 100L
     }

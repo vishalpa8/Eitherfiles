@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
@@ -17,6 +18,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.aetherfiles.core.designsystem.components.AetherButton
@@ -233,15 +235,18 @@ internal fun SortDialog(
                     }
                 }
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .toggleable(
+                            value = sortSpec.foldersFirst,
+                            role = Role.Switch,
+                            onValueChange = { onUpdateSort(sortSpec.copy(foldersFirst = it)) },
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text("Folders first", style = MaterialTheme.typography.bodyMedium, color = palette.inkPrimary)
-                    Switch(
-                        checked = sortSpec.foldersFirst,
-                        onCheckedChange = { onUpdateSort(sortSpec.copy(foldersFirst = it)) },
-                    )
+                    Switch(checked = sortSpec.foldersFirst, onCheckedChange = null)
                 }
             }
         },

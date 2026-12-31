@@ -9,6 +9,7 @@ import app.aetherfiles.core.operations.BackgroundWorkKeeper
 import app.aetherfiles.core.operations.FileOperationEngine
 import app.aetherfiles.core.operations.TrashCleanupWorker
 import app.aetherfiles.core.pdf.PdfEngine
+import app.aetherfiles.core.storage.diagnostics.DiagnosticsLog
 import app.aetherfiles.core.storage.mediastore.MediaIndexRepair
 import app.aetherfiles.core.storage.mediastore.MediaIndexSync
 import dagger.hilt.android.HiltAndroidApp
@@ -17,7 +18,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.File
-import java.util.Date
 import javax.inject.Inject
 
 @HiltAndroidApp
@@ -37,6 +37,9 @@ class AetherApplication : Application() {
 
     @Inject
     lateinit var mediaIndexRepair: MediaIndexRepair
+
+    @Inject
+    lateinit var diagnostics: DiagnosticsLog
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -64,20 +67,18 @@ class AetherApplication : Application() {
         }
     }
 
-    private val crashLock = Any()
-
-    /** Keeps the last crash's stack trace in private internal storage for diagnosis. */
+    /** Keeps crashes in the private diagnostics log, which Settings can show and share. */
     private fun installCrashRecorder() {
+        // The single-crash file this log replaced.
+        appScope.launch { runCatching { File(filesDir, "last-crash.txt").delete() } }
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             runCatching {
-                synchronized(crashLock) {
-                    // Always store in private internal filesDir; external files dir is readable over USB MTP
-                    // and by any app holding MANAGE_EXTERNAL_STORAGE.
-                    File(filesDir, "last-crash.txt").writeText(
-                        "${Date()} on ${thread.name}\n${Log.getStackTraceString(error)}",
-                    )
-                }
+                diagnostics.record(
+                    DiagnosticsLog.CRASH,
+                    "${error.javaClass.simpleName} on ${thread.name}: ${error.message.orEmpty()}",
+                    Log.getStackTraceString(error),
+                )
             }
             previous?.uncaughtException(thread, error)
         }

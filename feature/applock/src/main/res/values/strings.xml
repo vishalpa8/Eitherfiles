@@ -7,4 +7,9 @@
     </plurals>
     <string name="app_lock_left">%1$s: %2$s left</string>
     <string name="app_lock_locked">%1$s: locked</string>
+    <string name="app_lock_reason_session">You\'ve used it for %1$s.</string>
+    <string name="app_lock_reason_daily">You\'ve reached today\'s limit of %1$s.</string>
+    <string name="app_lock_alerts">App Lock alerts</string>
+    <string name="app_lock_off_title">App Lock is off</string>
+    <string name="app_lock_off_text">An access App Lock needs was turned off, so your chosen apps aren\'t limited. Tap to turn it back on.</string>
 </resources>

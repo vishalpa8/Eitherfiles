@@ -15,6 +15,7 @@ import app.aetherfiles.core.model.OperationJournalRecord
 import app.aetherfiles.core.model.OperationProgress
 import app.aetherfiles.core.model.OperationStatus
 import app.aetherfiles.core.model.OperationType
+import app.aetherfiles.core.storage.diagnostics.DiagnosticsLog
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -28,6 +29,7 @@ import javax.inject.Singleton
 @Singleton
 class AndroidTransferNotificationSink @Inject constructor(
     @ApplicationContext private val context: Context,
+    private val diagnostics: DiagnosticsLog,
 ) : TransferNotificationSink {
 
     private val stateLock = Any()
@@ -99,6 +101,13 @@ class AndroidTransferNotificationSink @Inject constructor(
     }
 
     override fun onFinished(record: OperationJournalRecord) {
+        if (record.status == OperationStatus.FAILED || record.status == OperationStatus.PARTIAL_FAILURE) {
+            diagnostics.record(
+                DiagnosticsLog.OPERATION,
+                "${record.title}: ${record.errorMessage ?: record.status.name}",
+                "${record.type} · ${record.completedItems} of ${record.totalItems} items · ${record.status}",
+            )
+        }
         val instant = isInstantType(record.type)
         if (record.status == OperationStatus.CANCELLED || (instant && record.status == OperationStatus.COMPLETED) ||
             !canPostNotifications()

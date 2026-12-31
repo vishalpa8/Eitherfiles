@@ -325,6 +325,7 @@ fun AetherListRow(
     leading: (@Composable () -> Unit)? = null,
     titleBadge: (@Composable () -> Unit)? = null,
     trailing: (@Composable RowScope.() -> Unit)? = null,
+    subtitleMaxLines: Int = 1,
 ) {
     val palette = AetherTheme.palette
     val select = onLongClick
@@ -372,7 +373,7 @@ fun AetherListRow(
                         text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.inkSecondary,
-                        maxLines = 1,
+                        maxLines = subtitleMaxLines,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }

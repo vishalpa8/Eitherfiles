@@ -90,9 +90,12 @@ class AppLockService : Service() {
         }.isSuccess
         running = started
         if (!started || !shouldRun(this, store)) {
+            // Restarted by Android, or after the phone restarted, with an access gone in the meantime.
+            if (started) warnIfAccessLost()
             stopSelf()
             return START_NOT_STICKY
         }
+        getSystemService(NotificationManager::class.java)?.cancel(ALERT_ID)
         if (loop?.isActive != true) loop = scope.launch { watch() }
         return START_STICKY
     }
@@ -109,32 +112,39 @@ class AppLockService : Service() {
     private suspend fun watch() {
         val power = getSystemService(PowerManager::class.java)
         val keyguard = getSystemService(KeyguardManager::class.java)
-        var lastTick = SystemClock.elapsedRealtime()
+        val saved = store.countedUntil()
+        detector.resumeFrom(saved.wallMs, System.currentTimeMillis())
+        // Time since counting stopped is counted from the log, but never more than really passed. After a
+        // restart of the phone that can't be told from the time since boot, so the log alone decides.
+        lastReadElapsed = saved.elapsedMs.takeIf { saved.boot >= 0 && saved.boot == store.now().boot && it <= SystemClock.elapsedRealtime() }
+        var wasInUse = true
         var lastApp: String? = null
-        var lastWatched = emptySet<String>()
         while (scope.isActive) {
-            val tick = SystemClock.elapsedRealtime()
-            val delta = tick - lastTick
-            lastTick = tick
             if (!shouldRun(this, store)) {
+                warnIfAccessLost()
                 stopSelf()
                 return
             }
+            store.applyDue()
             val inUse = power?.isInteractive != false && keyguard?.isKeyguardLocked != true
             if (!inUse) {
+                // What was used up to now is counted before the phone goes to sleep.
+                if (wasInUse) count(System.currentTimeMillis())
+                wasInUse = false
                 overlay.hide()
                 store.flush()
                 lastApp = null
-                lastWatched = emptySet()
                 // Nothing to watch until the phone is unlocked again. The screen broadcasts are only a fast
                 // path: some phones hold them back from background apps for minutes. The short recheck costs
                 // nothing while the screen is off, since the timer doesn't run while the phone sleeps.
                 withTimeoutOrNull(NOT_IN_USE_RECHECK_MS) { screenChanged.receive() }
-                lastTick = SystemClock.elapsedRealtime()
                 continue
             }
+            // Before Android 9 the log doesn't say when the screen was off, so that time isn't counted.
+            if (!wasInUse && Build.VERSION.SDK_INT < Build.VERSION_CODES.P) detector.skipTo(System.currentTimeMillis())
+            wasInUse = true
             val now = System.currentTimeMillis()
-            val screen = withContext(Dispatchers.Default) { detector.read(now) }
+            val screen = count(now)
             val app = screen.foreground
             if (app != lastApp) store.flush()
             val selected = store.state.value.selected - essential
@@ -142,44 +152,70 @@ class AppLockService : Service() {
             // Chosen apps on screen, in front or in a picture-in-picture window; time counts in both.
             val watched = screen.visible.filterTo(HashSet()) { it in selected }
             for (pkg in watched) {
-                // Time counts from the second check on, so a quick glance isn't rounded up.
-                val usage = if (pkg in lastWatched) store.recordUse(pkg, delta, now) else store.usage(pkg, now)
-                if (!AppLockPolicy.isLocked(usage, now)) continue
-                if (pkg == app) block(pkg, usage.lockedUntilMs, now) else expandFromSmallWindow(pkg, usage.lockedUntilMs, now)
+                val usage = store.usage(pkg, now)
+                if (now >= usage.lockedUntilMs) continue
+                if (pkg == app) block(pkg, usage, now) else expandFromSmallWindow(pkg, usage, now)
             }
 
             val shown = app?.takeIf { it in watched } ?: watched.firstOrNull()
             showStatus(
                 when {
                     shown == null -> watching(selected.size)
-                    AppLockPolicy.isLocked(store.usage(shown, now), now) -> getString(R.string.app_lock_locked, labelOf(shown))
+                    now < store.usage(shown, now).lockedUntilMs -> getString(R.string.app_lock_locked, labelOf(shown))
                     else -> getString(
                         R.string.app_lock_left,
                         labelOf(shown),
-                        AppLockPolicy.describe(AppLockPolicy.remainingUseMs(store.usage(shown, now), now)),
+                        AppLockPolicy.describe(
+                            AppLockPolicy.remainingUseMs(store.usage(shown, now), now, store.state.value.ruleOf(shown), store.days),
+                        ),
                     )
                 },
             )
             if (app != null && app != homePackage && app != overlay.blockedPackage) overlay.hide()
             overlay.tick(now)
             lastApp = app
-            lastWatched = watched
             delay(
                 when {
                     // Counting time, or showing the countdown.
                     watched.isNotEmpty() || overlay.blockedPackage != null -> ACTIVE_POLL_MS
                     // A locked app could be opened any moment; catch it before much of it shows.
-                    selected.any { AppLockPolicy.isLocked(store.usage(it, now), now) } -> LOCKED_POLL_MS
-                    // Only waiting for a chosen app to open; its first moments aren't counted anyway.
+                    selected.any { now < store.usage(it, now).lockedUntilMs } -> LOCKED_POLL_MS
+                    // Only waiting for a chosen app to open; the log keeps the time until the next read.
                     else -> IDLE_POLL_MS
                 },
             )
         }
     }
 
-    private fun block(packageName: String, lockedUntilMs: Long, nowMs: Long) {
+    private var lastReadElapsed: Long? = null
+
+    /** Reads the activity log up to [nowMs] and adds the time each chosen app was on screen. */
+    private suspend fun count(nowMs: Long): ScreenApps {
+        val elapsed = SystemClock.elapsedRealtime()
+        // A clock moved forward would otherwise count as use; the time since boot can't be moved.
+        val maxCredit = lastReadElapsed?.let { elapsed - it + CREDIT_SLACK_MS } ?: Long.MAX_VALUE
+        val reading = withContext(Dispatchers.Default) { detector.read(nowMs, maxCredit) }
+        lastReadElapsed = elapsed
+        val selected = store.state.value.selected - essential
+        for ((pkg, ms) in reading.credit) {
+            if (pkg in selected) store.recordUse(pkg, ms, nowMs)
+        }
+        store.setCountedUntil(detector.countedUntilMs, elapsed)
+        return reading.apps
+    }
+
+    private fun reason(packageName: String, usage: AppUsage): String {
+        val rule = store.state.value.ruleOf(packageName)
+        return if (usage.dailyLock) {
+            getString(R.string.app_lock_reason_daily, AppLockPolicy.describe(rule.dailyLimitMs))
+        } else {
+            getString(R.string.app_lock_reason_session, AppLockPolicy.describe(rule.useLimitMs))
+        }
+    }
+
+    private fun block(packageName: String, usage: AppUsage, nowMs: Long) {
         // The window goes up first: Android lets an app with a visible overlay start the home screen.
-        overlay.show(packageName, labelOf(packageName), lockedUntilMs, nowMs)
+        overlay.show(packageName, labelOf(packageName), reason(packageName, usage), usage.lockedUntilMs, nowMs)
         if (nowMs - lastHomeLaunchMs < HOME_RELAUNCH_MS) return
         lastHomeLaunchMs = nowMs
         runCatching {
@@ -204,10 +240,10 @@ class AppLockService : Service() {
      * A locked app still in a picture-in-picture window (it was shrunk there before the lock began) is
      * opened full screen behind the lock notice, so the next check sends it home and the window closes.
      */
-    private fun expandFromSmallWindow(packageName: String, lockedUntilMs: Long, nowMs: Long) {
+    private fun expandFromSmallWindow(packageName: String, usage: AppUsage, nowMs: Long) {
         if (nowMs - (lastExpandMs[packageName] ?: 0L) < EXPAND_RETRY_MS) return
         lastExpandMs[packageName] = nowMs
-        if (!overlay.show(packageName, labelOf(packageName), lockedUntilMs, nowMs)) return
+        if (!overlay.show(packageName, labelOf(packageName), reason(packageName, usage), usage.lockedUntilMs, nowMs)) return
         packageManager.getLaunchIntentForPackage(packageName)?.let { launch ->
             runCatching { startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
         }
@@ -227,6 +263,26 @@ class AppLockService : Service() {
         getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification(text))
     }
 
+    /** Says so when App Lock stops because an access it needs was turned off, instead of stopping quietly. */
+    private fun warnIfAccessLost() {
+        if (store.state.value.selected.isEmpty() || AppLockPermissions.hasAll(this)) return
+        val alert = NotificationCompat.Builder(this, ensureAlertChannel(this))
+            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+            .setContentTitle(getString(R.string.app_lock_off_title))
+            .setContentText(getString(R.string.app_lock_off_text))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(getString(R.string.app_lock_off_text)))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setAutoCancel(true)
+            .setContentIntent(launchIntent())
+            .build()
+        runCatching { getSystemService(NotificationManager::class.java)?.notify(ALERT_ID, alert) }
+    }
+
+    private fun launchIntent(): PendingIntent? = packageManager.getLaunchIntentForPackage(packageName)?.let {
+        PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    }
+
     private fun notification(text: String) = NotificationCompat.Builder(this, ensureChannel(this))
         .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
         .setContentTitle(getString(R.string.app_lock_title))
@@ -235,16 +291,15 @@ class AppLockService : Service() {
         .setSilent(true)
         .setPriority(NotificationCompat.PRIORITY_MIN)
         .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-        .setContentIntent(
-            packageManager.getLaunchIntentForPackage(packageName)?.let {
-                PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-            },
-        )
+        .setContentIntent(launchIntent())
         .build()
 
     companion object {
         private const val NOTIFICATION_ID = 7301
+        private const val ALERT_ID = 7302
         private const val CHANNEL = "app_lock"
+        private const val ALERT_CHANNEL = "app_lock_alerts"
+        private const val CREDIT_SLACK_MS = 2_000L
         private const val ACTIVE_POLL_MS = 1_000L
         private const val LOCKED_POLL_MS = 600L
         private const val IDLE_POLL_MS = 1_500L
@@ -278,6 +333,16 @@ class AppLockService : Service() {
                 )
             }
             return CHANNEL
+        }
+
+        private fun ensureAlertChannel(context: Context): String {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            if (manager?.getNotificationChannel(ALERT_CHANNEL) == null) {
+                manager?.createNotificationChannel(
+                    NotificationChannel(ALERT_CHANNEL, context.getString(R.string.app_lock_alerts), NotificationManager.IMPORTANCE_HIGH),
+                )
+            }
+            return ALERT_CHANNEL
         }
     }
 }
