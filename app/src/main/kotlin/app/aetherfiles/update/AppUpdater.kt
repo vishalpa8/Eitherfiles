@@ -247,7 +247,7 @@ class AppUpdater @Inject constructor(
             throw UpdateException(message)
         }
         val pm = context.packageManager
-        val archive = pm.getPackageArchiveInfo(apk.path, SIGNING_FLAGS)
+        val archive = pm.getPackageArchiveInfo(apk.path, ARCHIVE_SIGNING_FLAGS)
             ?: reject("The download isn't a valid app. Try again.")
         if (archive.packageName != context.packageName) {
             reject("The download is a different app, so it wasn't installed.")
@@ -607,15 +607,24 @@ internal val SIGNING_FLAGS = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
     PackageManager.GET_SIGNATURES
 }
 
+/** For a downloaded APK: Android 9 only reads an archive's certificates for the older flag. */
+@Suppress("DEPRECATION")
+internal val ARCHIVE_SIGNING_FLAGS = if (Build.VERSION.SDK_INT == Build.VERSION_CODES.P) {
+    PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+} else {
+    SIGNING_FLAGS
+}
+
 /** SHA-256 of each certificate the package is signed with, including earlier keys it rotated from. */
 internal fun signerDigests(info: PackageInfo): Set<String> {
-    val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        val signing = info.signingInfo ?: return emptySet()
-        if (signing.hasMultipleSigners()) signing.apkContentsSigners else signing.signingCertificateHistory
+    val fromSigningInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        info.signingInfo?.let { if (it.hasMultipleSigners()) it.apkContentsSigners else it.signingCertificateHistory }
     } else {
-        @Suppress("DEPRECATION")
-        info.signatures
-    } ?: return emptySet()
+        null
+    }
+    // Android 9 leaves signingInfo empty for a downloaded APK; it fills the older field instead.
+    @Suppress("DEPRECATION")
+    val signatures = fromSigningInfo ?: info.signatures ?: return emptySet()
     val sha = MessageDigest.getInstance("SHA-256")
     return signatures.mapTo(mutableSetOf()) { signature ->
         sha.digest(signature.toByteArray()).joinToString("") { "%02x".format(it) }

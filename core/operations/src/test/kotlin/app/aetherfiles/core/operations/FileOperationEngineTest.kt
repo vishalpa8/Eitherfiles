@@ -529,6 +529,24 @@ class FileOperationEngineTest {
     }
 
     @Test
+    fun replaceForAll_neverOverwritesAnotherSourceOfTheSameJob() = runTest {
+        // Search results from two folders, copied into one of them: Docs/x.txt is both a source and the target.
+        val outside = File(tempFolder.newFolder("Pictures"), "x.txt").apply { writeText("from pictures") }
+        val docs = tempFolder.newFolder("Docs")
+        val inside = File(docs, "x.txt").apply { writeText("from docs") }
+        val sources = listOf(outside, inside).map {
+            localProvider.stat(StorageReference(LocalStorageProvider.PROVIDER_ID, it.absolutePath)).getOrThrow().entry
+        }
+        val dest = localProvider.stat(StorageReference(LocalStorageProvider.PROVIDER_ID, docs.absolutePath)).getOrThrow().entry
+
+        engine.execute(FileOperation.Copy(sources, dest.reference, ConflictResolution.REPLACE))
+
+        val landed = docs.listFiles()!!.map { it.readText() }
+        assertTrue("from docs" in landed)
+        assertTrue("from pictures" in landed)
+    }
+
+    @Test
     fun emptyCleanup_keepsAnythingThatGainedContentAfterItWasFound() = runTest {
         val emptyTree = File(rootDir, "Empty/Inner").apply { mkdirs() }.parentFile!!
         val filledLater = File(rootDir, "WasEmpty").apply { mkdirs() }

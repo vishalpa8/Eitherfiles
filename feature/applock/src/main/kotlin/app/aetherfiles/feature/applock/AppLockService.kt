@@ -48,6 +48,7 @@ class AppLockService : Service() {
     private lateinit var detector: ForegroundAppDetector
     private lateinit var overlay: LockOverlay
     private var homePackage: String? = null
+    private var essential = emptySet<String>()
     private var lastHomeLaunchMs = 0L
     private val lastExpandMs = HashMap<String, Long>()
     private val labels = HashMap<String, String>()
@@ -68,6 +69,7 @@ class AppLockService : Service() {
         homePackage = packageManager
             .resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY)
             ?.activityInfo?.packageName
+        essential = essentialPackages(this)
         val screenEvents = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -133,7 +135,7 @@ class AppLockService : Service() {
             val screen = withContext(Dispatchers.Default) { detector.read(now) }
             val app = screen.foreground
             if (app != lastApp) store.flush()
-            val selected = store.state.value.selected
+            val selected = store.state.value.selected - essential
 
             // Chosen apps on screen, in front or in a picture-in-picture window; time counts in both.
             val watched = screen.visible.filterTo(HashSet()) { it in selected }

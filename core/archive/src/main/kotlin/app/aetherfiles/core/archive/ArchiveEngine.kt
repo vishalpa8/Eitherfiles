@@ -514,7 +514,8 @@ class ArchiveEngine @Inject constructor() {
                 guard.resolveDirectory(entry.name)
             } else {
                 val target = guard.resolveFile(entry.name)
-                zip.getInputStream(entry).use { input -> guard.copyBounded(input, target) }
+                // ZipFile, unlike ZipInputStream and zip4j, doesn't check the stored CRC.
+                zip.getInputStream(entry).use { input -> guard.copyBounded(input, target, expectedCrc = entry.crc) }
                 count++
             }
         }
@@ -907,14 +908,17 @@ class ArchiveEngine @Inject constructor() {
         private fun unsafePath(rawName: String) =
             ArchiveException.SecurityViolation("Blocked unsafe path outside destination folder: $rawName")
 
-        suspend fun copyBounded(input: InputStream, target: File) {
+        /** [expectedCrc], when known (not -1), must match what was read, or the file is removed as damaged. */
+        suspend fun copyBounded(input: InputStream, target: File, expectedCrc: Long = -1L) {
             val (output, file) = openNew(target)
+            val crc = if (expectedCrc != -1L) java.util.zip.CRC32() else null
             var writing = false
             try {
                 while (true) {
                     currentCoroutineContext().ensureActive()
                     val n = input.read(buffer)
                     if (n < 0) break
+                    crc?.update(buffer, 0, n)
                     totalBytesWritten += n
                     effectiveDiskBytes += n
                     if (totalBytesWritten > limits.maxTotalBytes) {
@@ -937,6 +941,9 @@ class ArchiveEngine @Inject constructor() {
                     output.write(buffer, 0, n)
                     writing = false
                     reportProgress()
+                }
+                if (crc != null && crc.value != expectedCrc) {
+                    throw ArchiveException.Damaged()
                 }
                 writing = true
                 output.close()

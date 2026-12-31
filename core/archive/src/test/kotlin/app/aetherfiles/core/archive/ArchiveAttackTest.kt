@@ -196,6 +196,35 @@ class ArchiveAttackTest {
     }
 
     @Test
+    fun `a damaged stored entry is refused instead of extracted corrupt`() = runTest {
+        val payload = "PHOTO-BYTES-".repeat(50).toByteArray()
+        val zip = File(tempFolder.root, "bitrot.zip")
+        ZipOutputStream(zip.outputStream()).use { z ->
+            z.putNextEntry(
+                ZipEntry("photo.jpg").apply {
+                    method = ZipEntry.STORED
+                    size = payload.size.toLong()
+                    crc = java.util.zip.CRC32().apply { update(payload) }.value
+                },
+            )
+            z.write(payload)
+            z.closeEntry()
+        }
+        val bytes = zip.readBytes()
+        val at = String(bytes, Charsets.ISO_8859_1).indexOf("PHOTO-BYTES-") + 100
+        bytes[at] = (bytes[at].toInt() xor 0x01).toByte()
+        zip.writeBytes(bytes)
+
+        val out = tempFolder.newFolder("bitrot_out")
+        try {
+            engine.extract(zip, out)
+            fail("A damaged entry must not extract")
+        } catch (_: ArchiveException) {
+        }
+        assertFalse(File(out, "photo.jpg").exists())
+    }
+
+    @Test
     fun `50 thousand entries list and extract within limits`() = runTest(timeout = 5.minutes) {
         val zip = File(tempFolder.root, "many.zip")
         ZipOutputStream(zip.outputStream().buffered()).use { z ->

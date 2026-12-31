@@ -62,13 +62,15 @@ class DuplicatesViewModel @Inject constructor(
     private var scanJob: Job? = null
     private var removing = false
 
+    /** The first scan starts by itself once the index is ready; after that, only when asked. */
+    private var autoScanStarted = false
+
     init {
         indexer.ensureFresh()
         viewModelScope.launch {
             indexer.state.collect { index ->
-                val wasWaiting = !_uiState.value.hasScanned && !_uiState.value.isScanning
                 _uiState.update { it.copy(index = index) }
-                if (wasWaiting && index.isReady && !index.isIndexing) scan()
+                if (!autoScanStarted && index.isReady && !index.isIndexing) scan()
             }
         }
         viewModelScope.launch {
@@ -82,6 +84,7 @@ class DuplicatesViewModel @Inject constructor(
     }
 
     fun scan() {
+        autoScanStarted = true
         scanJob?.cancel()
         scanJob = viewModelScope.launch {
             val includeHidden = preferencesRepository.preferences.first().showHiddenFiles

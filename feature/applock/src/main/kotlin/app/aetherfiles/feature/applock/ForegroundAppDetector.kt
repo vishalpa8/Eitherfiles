@@ -37,7 +37,7 @@ internal class ForegroundAppDetector(context: Context) {
                         // Before Android 10 there is no "stopped" event, and this one means the activity left.
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) paused[key] = event.packageName
                     }
-                    ACTIVITY_STOPPED -> paused.remove(key)
+                    ACTIVITY_STOPPED, ACTIVITY_DESTROYED -> paused.remove(key)
                     DEVICE_SHUTDOWN, DEVICE_STARTUP -> {
                         current = null
                         paused.clear()
@@ -54,6 +54,7 @@ internal class ForegroundAppDetector(context: Context) {
         const val ACTIVITY_RESUMED = 1
         const val ACTIVITY_PAUSED = 2
         const val ACTIVITY_STOPPED = 23
+        const val ACTIVITY_DESTROYED = 24
         const val DEVICE_SHUTDOWN = 26
         const val DEVICE_STARTUP = 27
         const val LOOKBACK_MS = 60 * 60_000L

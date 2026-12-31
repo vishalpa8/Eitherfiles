@@ -34,6 +34,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.nio.channels.Channels
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
@@ -248,6 +250,7 @@ class RecycleBinManager(
             expiresAtEpochMs = expiresAt,
         )
         var registered = false
+        var binned = false
 
         try {
             if (isRecycleBinEntry(entry) || (isLocal && isInsideBin(File(entry.reference.id)))) {
@@ -262,17 +265,25 @@ class RecycleBinManager(
                 registered = true
             }
             val staged = stageIntoTrash(entry, payloadTarget, binRoot, tracker)
+            binned = true
             changeNotifier.notifyChanged(listOf(entry.parentReference))
             staged.leftover?.let { reason -> failures += OperationItemFailure(entry.reference, entry.name, reason) }
-            // Past this point the item is safely binned; a sizing hiccup must not undo that.
-            runSuspendCatching {
-                val bytes = staged.copiedBytes ?: measureLocal(payloadTarget).also {
-                    tracker.addTotals(it, completed = true)
-                }.bytes
-                if (bytes != item.sizeBytes) trashStore.upsert(item.copy(sizeBytes = bytes))
+            // Past this point the item is safely binned (its original may be gone); neither a sizing
+            // hiccup nor a cancel may undo that.
+            withContext(NonCancellable) {
+                runSuspendCatching {
+                    val bytes = staged.copiedBytes ?: measureLocal(payloadTarget).also {
+                        tracker.addTotals(it, completed = true)
+                    }.bytes
+                    if (bytes != item.sizeBytes) trashStore.upsert(item.copy(sizeBytes = bytes))
+                }
             }
             return true
         } catch (err: Throwable) {
+            if (binned) {
+                if (err is CancellationException) throw err
+                return true
+            }
             // Staging only throws while the original is still complete, so the bin copy can go.
             withContext(NonCancellable) {
                 runCatching { deleteRecursively(stagingContainer) }
@@ -804,16 +815,22 @@ class RecycleBinManager(
             return total
         }
         val copied = provider.openInputStream(entry.reference).getOrThrow().use { input ->
-            val output = try {
-                Files.newOutputStream(destination.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            val channel = try {
+                FileChannel.open(destination.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
             } catch (_: java.nio.file.FileAlreadyExistsException) {
                 throw nameClash(entry.name)
             }
-            output.use {
-                copier.copy(input, output, onBytesDelta = tracker::addBytes)
+            channel.use {
+                val bytes = copier.copy(input, Channels.newOutputStream(channel), onBytesDelta = tracker::addBytes)
+                // The original is deleted next, so the bin copy must be on disk first.
+                channel.force(true)
+                bytes
             }
         }
-        if (entry.sizeBytes > 0L && copied != entry.sizeBytes) {
+        // Providers that list no size (common for cloud ones) are asked again before the original goes.
+        val expected = entry.sizeBytes.takeIf { it > 0L }
+            ?: provider.stat(entry.reference).getOrNull()?.entry?.sizeBytes?.takeIf { it > 0L }
+        if (expected != null && copied != expected) {
             throw IOException("Incomplete read while moving '${entry.name}' to Recycle Bin.")
         }
         return copied
@@ -844,7 +861,10 @@ class RecycleBinManager(
         onRootCreated?.invoke(createdFile.reference)
         val written = Files.newInputStream(localSource.toPath()).use { input ->
             dstProvider.openOutputStream(createdFile.reference, append = false).getOrThrow().use { output ->
-                copier.copy(input, output, onBytesDelta = tracker::addBytes)
+                copier.copy(input, output, onBytesDelta = tracker::addBytes).also {
+                    // The bin copy is deleted next; pipe-backed providers can't sync, which is harmless.
+                    (output as? java.io.FileOutputStream)?.let { runCatching { it.fd.sync() } }
+                }
             }
         }
         if (written != localSource.length()) {

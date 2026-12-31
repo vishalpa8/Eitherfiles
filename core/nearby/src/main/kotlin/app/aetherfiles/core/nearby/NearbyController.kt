@@ -23,6 +23,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -106,10 +107,11 @@ class NearbyController @Inject internal constructor(
 
     /** Runtime permissions that let the fast direct Wi-Fi link work; Wi-Fi transfers work without them. */
     fun directLinkPermissions(): List<String> =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            listOf(Manifest.permission.NEARBY_WIFI_DEVICES)
-        } else {
-            listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> listOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+            // Before Android 10 there's no direct link (a group can't be named), so nothing to ask for.
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.Q -> emptyList()
+            else -> listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
         }.filterNot(::granted)
 
     /**
@@ -124,7 +126,7 @@ class NearbyController @Inject internal constructor(
         val location = context.getSystemService(LocationManager::class.java)
         return buildList {
             if (wifi != null && !wifi.isWifiEnabled) add(NearbySwitch.WIFI)
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
+            if (Build.VERSION.SDK_INT in Build.VERSION_CODES.Q until Build.VERSION_CODES.TIRAMISU &&
                 directLinkPermissions().isEmpty() &&
                 location != null && !LocationManagerCompat.isLocationEnabled(location)
             ) {
@@ -138,11 +140,13 @@ class NearbyController @Inject internal constructor(
         entries.any { it.reference.hasFilePath }
 
     fun startReceiving(): Job {
+        if (blockedByPermissions()) return Job().apply { complete() }
+        // Ended before this attempt is numbered: end() cancels the setup job and moves the attempt on,
+        // which from inside the new job would cancel the new attempt itself.
+        if (_state.value.phase.isOpen) end()
         setupJob?.cancel()
         val myAttempt = ++attemptId
         val job = scope.launch {
-            if (blockedByPermissions()) return@launch
-            if (_state.value.phase.isOpen) end()
             _state.value = NearbyState(role = NearbyRole.RECEIVE, phase = NearbyPhase.STARTING)
             attempt(myAttempt) { prepare() } ?: return@launch
             val dir = receiveDir
@@ -153,7 +157,7 @@ class NearbyController @Inject internal constructor(
                 }
             } ?: return@launch
             val session = attempt(myAttempt) {
-                withContext(Dispatchers.IO) { engine.receive(dir.path, journals) }
+                openSession({ engine.receive(dir.path, journals) }) { engine.stopReceiving(it) }
             } ?: return@launch
             if (attemptId != myAttempt) {
                 withContext(Dispatchers.IO) { runCatching { engine.stopReceiving(session) } }
@@ -191,7 +195,8 @@ class NearbyController @Inject internal constructor(
                 return@launch
             }
             if (group == null) {
-                _state.update { it.copy(directUnavailable = true) }
+                // Before Android 10 the shared network is the only way, which isn't worth a warning.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) _state.update { it.copy(directUnavailable = true) }
                 return@launch
             }
             val withGroup = attempt(myAttempt) {
@@ -277,7 +282,7 @@ class NearbyController @Inject internal constructor(
                 return@launch
             }
             val session = attempt(myAttempt) {
-                withContext(Dispatchers.IO) { engine.connect(ticket, direct) }
+                openSession({ engine.connect(ticket, direct) }) { engine.disconnect(it) }
             } ?: return@launch
             if (attemptId != myAttempt) {
                 withContext(Dispatchers.IO) { runCatching { engine.disconnect(session) } }
@@ -533,6 +538,20 @@ class NearbyController @Inject internal constructor(
     }
 
     /** Runs [action]; on failure the connection shows a plain message instead. */
+    /**
+     * Opens a native session even if the attempt is cancelled meanwhile, and closes one opened for
+     * nobody: otherwise it would keep listening, or keep asking the receiver to accept a sender with no screen.
+     */
+    private suspend fun openSession(open: () -> Long, close: (Long) -> Unit): Long {
+        var opened: Long? = null
+        try {
+            return withContext(NonCancellable + Dispatchers.IO) { open().also { opened = it } }
+        } catch (cancel: CancellationException) {
+            opened?.let { session -> withContext(NonCancellable + Dispatchers.IO) { runCatching { close(session) } } }
+            throw cancel
+        }
+    }
+
     private suspend inline fun <T> attempt(myAttempt: Long, action: () -> T): T? = try {
         action()
     } catch (e: CancellationException) {

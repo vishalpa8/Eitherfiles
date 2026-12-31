@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -71,14 +72,15 @@ class AppLockViewModel @Inject constructor(
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppLockUiState())
 
-    init {
-        viewModelScope.launch { apps.value = withContext(Dispatchers.IO) { loadApps() } }
-    }
+    private val icons = HashMap<String, ImageBitmap?>()
+    private var loadJob: Job? = null
 
     /** Called whenever the tab comes back into view, e.g. after granting an access in Settings. */
     fun refresh() {
         access.value = AppLockPermissions.hasUsageAccess(context) to AppLockPermissions.canDrawOverlays(context)
         AppLockService.sync(context, store)
+        // Apps installed or removed in the meantime.
+        if (loadJob?.isActive != true) loadJob = viewModelScope.launch { apps.value = withContext(Dispatchers.IO) { loadApps() } }
     }
 
     fun setQuery(value: String) = query.update { value }
@@ -105,17 +107,17 @@ class AppLockViewModel @Inject constructor(
         val pm = context.packageManager
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val iconPx = (ICON_DP * context.resources.displayMetrics.density).toInt()
+        val essential = essentialPackages(context)
         return pm.queryIntentActivities(launcher, PackageManager.MATCH_ALL)
             .asSequence()
             .map { it.activityInfo.applicationInfo }
-            .filter { it.packageName != context.packageName }
+            .filter { it.packageName !in essential }
             .distinctBy { it.packageName }
             .map { info ->
-                InstalledApp(
-                    packageName = info.packageName,
-                    label = pm.getApplicationLabel(info).toString(),
-                    icon = runCatching { pm.getApplicationIcon(info).toBitmap(iconPx, iconPx).asImageBitmap() }.getOrNull(),
-                )
+                val icon = synchronized(icons) { icons[info.packageName] }
+                    ?: runCatching { pm.getApplicationIcon(info).toBitmap(iconPx, iconPx).asImageBitmap() }.getOrNull()
+                        .also { synchronized(icons) { icons[info.packageName] = it } }
+                InstalledApp(packageName = info.packageName, label = pm.getApplicationLabel(info).toString(), icon = icon)
             }
             .sortedBy { it.label.lowercase(Locale.ROOT) }
             .toList()

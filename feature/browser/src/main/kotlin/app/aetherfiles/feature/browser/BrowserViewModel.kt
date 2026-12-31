@@ -387,11 +387,15 @@ class BrowserViewModel @Inject constructor(
 
             val listing = async { provider.listChildren(directory, showHidden = showHidden) }
             val header = async {
-                val crumbs = runCatching { provider.getBreadcrumbs(directory) }
+                // Suspend-aware: a plain runCatching would swallow this open being cancelled for a newer one
+                // and write its fallback title and read-only access over the newer folder.
+                val crumbs = runSuspendCatching { provider.getBreadcrumbs(directory) }
                     .getOrDefault(listOf(BreadcrumbSegment(directory.displayPath, directory)))
-                val caps = runCatching { provider.capabilitiesOf(directory) }
+                val caps = runSuspendCatching { provider.capabilitiesOf(directory) }
                     .getOrDefault(FileCapabilities.READ_ONLY)
-                updatePane(paneId) { it.copy(breadcrumbs = crumbs, capabilities = caps) }
+                updatePane(paneId) {
+                    if (it.currentDirectory != directory) it else it.copy(breadcrumbs = crumbs, capabilities = caps)
+                }
                 crumbs to caps
             }
 
@@ -425,7 +429,13 @@ class BrowserViewModel @Inject constructor(
                             currentDirectory = directory,
                             rawEntries = entries,
                             visibleEntries = visible,
-                            selectedKeys = it.selectedKeys.filterTo(HashSet()) { key -> key in visibleKeys },
+                            // While searching, picks from subfolders aren't in this direct listing; the
+                            // subfolder search below brings them back, so they must not be dropped here.
+                            selectedKeys = if (targetFilter.isActive) {
+                                it.selectedKeys
+                            } else {
+                                it.selectedKeys.filterTo(HashSet()) { key -> key in visibleKeys }
+                            },
                             listingCappedAt = (entries as? CappedListing)?.cap,
                             breadcrumbs = breadcrumbs,
                             capabilities = capabilities,

@@ -234,8 +234,18 @@ class IncomingShareViewModel @Inject constructor(
         val dir = File(context.cacheDir, INCOMING_DIR)
         dir.deleteRecursively()
         if (!dir.mkdirs() && !dir.isDirectory) throw IOException("Couldn't prepare a temporary folder.")
+        val size = item.sizeBytes
+        if (size != null && size > dir.usableSpace) {
+            throw IOException("There isn't enough free space on this phone to open '${item.name}'. Free up some space and try again.")
+        }
         val target = File(dir, item.name)
-        openInput(item).use { input -> target.outputStream().use { input.copyTo(it) } }
+        try {
+            openInput(item).use { input -> target.outputStream().use { input.copyTo(it) } }
+        } catch (t: Throwable) {
+            // A half-copied file must not stay behind and fill the phone.
+            target.delete()
+            throw t
+        }
         val reference = StorageReference(LocalStorageProvider.PROVIDER_ID, target.absolutePath, item.name)
         storageRegistry.providerFor(reference).stat(reference).getOrThrow().entry
     }

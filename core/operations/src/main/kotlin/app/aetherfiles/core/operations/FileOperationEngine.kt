@@ -1102,6 +1102,34 @@ class FileOperationEngine(
                 )
             }
             throw cancel
+        } catch (error: Exception) {
+            // Something outside the per-item handling failed (a full disk can fail the journal itself):
+            // the job still ends as Failed instead of staying "Running" with no result.
+            val reason = plainIoReason(error.message ?: "$verb failed.")
+            withContext(NonCancellable) {
+                runCatching {
+                    persistFinish(
+                        operationId = operationId,
+                        status = OperationStatus.FAILED,
+                        completedItems = state.completedItems,
+                        totalItems = state.totalItems,
+                        completedBytes = state.completedBytes,
+                        totalBytes = state.totalBytes,
+                        errorMessage = reason,
+                    )
+                }
+            }
+            return OperationResult(
+                operationId = operationId,
+                status = OperationStatus.FAILED,
+                succeededCount = state.succeededItems,
+                skippedCount = state.skippedItems,
+                failedItems = state.failures,
+                failedCount = state.failureCount,
+                createdReferences = state.createdReferences,
+                verifiedChecksums = state.verifiedChecksums,
+                message = reason,
+            )
         } finally {
             fullCount?.cancel()
         }
@@ -1193,6 +1221,16 @@ class FileOperationEngine(
      * Deletes one moved file after its copy was verified. A file that changed since it was read
      * (another app still writing it) is kept, since the copy no longer matches it.
      */
+    /**
+     * The length a copy must have. A move from a provider that lists no size (common for cloud ones)
+     * asks it again, so a stream that ended early isn't taken for the whole file before the source goes.
+     */
+    private suspend fun expectedSourceSize(srcProvider: StorageProvider, source: FileEntry, state: TransferCounters): Long? {
+        if (source.sizeBytes > 0L) return source.sizeBytes
+        if (!state.durable) return null
+        return srcProvider.stat(source.reference).getOrNull()?.entry?.sizeBytes?.takeIf { it > 0L }
+    }
+
     private suspend fun removeMovedSource(
         srcProvider: StorageProvider,
         source: FileEntry,
@@ -1518,10 +1556,11 @@ class FileOperationEngine(
 
             // 1. Verify byte length before publishing.
             val writtenLength = tempFile.length()
-            if (writtenLength != bytesOnDisk || (source.sizeBytes > 0L && writtenLength != source.sizeBytes)) {
+            val expectedLength = expectedSourceSize(srcProvider, source, state)
+            if (writtenLength != bytesOnDisk || (expectedLength != null && writtenLength != expectedLength)) {
                 throw IOException(
                     "Destination verification failed for '${source.name}' " +
-                        "(expected ${source.sizeBytes} bytes, wrote $writtenLength bytes).",
+                        "(expected ${expectedLength ?: source.sizeBytes} bytes, wrote $writtenLength bytes).",
                 )
             }
 
@@ -1669,11 +1708,15 @@ class FileOperationEngine(
                         state.sessionBytes += delta
                         emitProgress(state, source.name)
                     }
+                    // A move deletes the source next; a USB drive pulled right after must still hold the copy.
+                    // Pipe-backed providers can't sync, which is harmless.
+                    if (state.durable) (outStream as? FileOutputStream)?.let { runCatching { it.fd.sync() } }
                 }
             }
 
-            if (source.sizeBytes > 0L && bytesCopied != source.sizeBytes) {
-                throw IOException("Incomplete write for '${source.name}' ($bytesCopied / ${source.sizeBytes} bytes).")
+            val expectedLength = expectedSourceSize(srcProvider, source, state)
+            if (expectedLength != null && bytesCopied != expectedLength) {
+                throw IOException("Incomplete write for '${source.name}' ($bytesCopied / $expectedLength bytes).")
             }
             // The provider must report the size we wrote; some only fail when the data reaches storage.
             val storedSize = dstProvider.stat(destinationRef).getOrNull()?.entry?.sizeBytes
@@ -1805,11 +1848,13 @@ class FileOperationEngine(
                 null
             }
             ConflictResolution.REPLACE -> {
-                // Replacing an item with itself (also through another path to it) would delete it, and
-                // replacing what this job just wrote would lose that file, whose source a move already deleted.
+                // Replacing an item with itself (also through another path to it) would delete it,
+                // replacing what this job just wrote would lose that file, whose source a move already
+                // deleted, and replacing another item of this job would lose it before it is copied.
                 if (candidateRef.stableKey == source.reference.stableKey ||
                     isSamePhysicalItem(source.reference, candidateRef) ||
-                    state.wroteItem(candidateRef)
+                    state.wroteItem(candidateRef) ||
+                    state.isJobSource(candidateRef)
                 ) {
                     computeUniqueName(dstProvider, targetDirectory, source) to false
                 } else {
@@ -2420,6 +2465,10 @@ class FileOperationEngine(
         }
 
         fun wroteItem(reference: StorageReference): Boolean = reference.stableKey.lowercase(Locale.ROOT) in written
+
+        private val sourceKeys: Set<String> by lazy { topLevelKeys.mapTo(HashSet()) { it.lowercase(Locale.ROOT) } }
+
+        fun isJobSource(reference: StorageReference): Boolean = reference.stableKey.lowercase(Locale.ROOT) in sourceKeys
 
         fun recordChecksum(sourceKey: String, hex: String) {
             if (verifiedChecksums.size < MAX_REPORTED_ITEMS) verifiedChecksums[sourceKey] = hex

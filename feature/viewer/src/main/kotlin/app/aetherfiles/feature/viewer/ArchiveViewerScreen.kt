@@ -237,8 +237,9 @@ fun ArchiveViewerScreen(
                 AetherButton(
                     enabled = password.isNotEmpty(),
                     onClick = {
+                        // Kept until the dialog is dismissed or a new extract is chosen: after a wrong
+                        // password the dialog comes back, and the retry must extract, not just reopen.
                         val sub = pendingExtractSubfolder
-                        pendingExtractSubfolder = null
                         if (sub != null) {
                             viewModel.extract(toSubfolder = sub, passwordOverride = password)
                         } else {

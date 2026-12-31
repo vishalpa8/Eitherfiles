@@ -83,6 +83,8 @@ class TextViewerViewModel @Inject constructor(
     fun load(file: File) {
         val currentStamp = stampOf(file)
         if (currentFile?.absolutePath == file.absolutePath && !_uiState.value.isLoading && loadedStamp == currentStamp) return
+        // Unsaved edits are never replaced by a reload, even when another app changed the file meanwhile.
+        if (currentFile?.absolutePath == file.absolutePath && _uiState.value.isDirty) return
         currentFile = file
         isExact = false
         loadedStamp = null

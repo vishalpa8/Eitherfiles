@@ -348,6 +348,10 @@ class PdfEngine @Inject constructor(
                     }
                     if (doc.isEncrypted && password.isNotEmpty()) {
                         doc.protect(protection(password))
+                    } else if (doc.isEncrypted) {
+                        // Opened without a password, so only owner restrictions were set; the old encryption
+                        // can't be written back without its owner password. Split and reorder drop it too.
+                        doc.isAllSecurityToBeRemoved = true
                     }
                     doc.save(part)
                 }

@@ -194,7 +194,8 @@ internal fun rememberNearbyUi(
     // Tapping works while Send waits for a receiver; reader mode stops whenever the app is paused.
     val tapReader = activity?.takeIf { state.isSending && state.phase == NearbyPhase.READY }
     LifecycleResumeEffect(tapReader) {
-        tapReader?.let { TapToPair.startReading(it) { ticket -> viewModel.connect(ticket) } }
+        // The NFC reader calls back on a binder thread; the controller's state is only changed on the main thread.
+        tapReader?.let { reader -> TapToPair.startReading(reader) { ticket -> reader.runOnUiThread { viewModel.connect(ticket) } } }
         onPauseOrDispose { tapReader?.let(TapToPair::stopReading) }
     }
 

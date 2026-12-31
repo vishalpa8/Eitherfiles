@@ -13,7 +13,8 @@
     <!-- Ends what is left of a locked app in the background, so its audio stops -->
     <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
 
-    <!-- The app picker lists launchable apps; the home screen is where a locked app is sent -->
+    <!-- The app picker lists launchable apps; the home screen is where a locked app is sent;
+         the home screen, Settings and phone apps can't be locked -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -22,6 +23,12 @@
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.HOME" />
+        </intent>
+        <intent>
+            <action android:name="android.settings.SETTINGS" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.DIAL" />
         </intent>
     </queries>
 

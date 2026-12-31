@@ -15,10 +15,13 @@ import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.security.SecureRandom
 import javax.inject.Inject
@@ -76,12 +79,28 @@ class WifiDirectLink @Inject constructor(@ApplicationContext private val context
      * Null before Android 10, which can't name a group: those devices use the shared network.
      */
     suspend fun createGroup(): WifiGroup? = p2pMutex.withLock {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasDirectPermission()) createNamedGroup() else null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasDirectPermission()) closingIfCancelled { createNamedGroup() } else null
     }
 
     /** Joins the receiver's group; returns the receiver's address in it once the link is up, or null. */
     suspend fun join(group: WifiGroup): String? = p2pMutex.withLock {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasDirectPermission()) joinNamedGroup(group) else null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasDirectPermission()) closingIfCancelled { joinNamedGroup(group) } else null
+    }
+
+    /**
+     * Android carries on with a create or join it has accepted even when the person cancels while it
+     * is still settling, which would leave a group running with nobody using it.
+     */
+    private suspend fun <T> closingIfCancelled(block: suspend () -> T): T = try {
+        block()
+    } catch (cancel: CancellationException) {
+        withContext(NonCancellable) {
+            val manager = manager
+            val channel = getChannel()
+            if (manager != null && channel != null) runCatching { removeAndWait(manager, channel) }
+            ownedGroup = false
+        }
+        throw cancel
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
