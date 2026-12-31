@@ -407,21 +407,22 @@ fn stop_receiving(expected_session: Option<u64>) -> Result<Value> {
 }
 
 /// Connects to the receiver in `ticket` and keeps the connection, reconnecting when
-/// the link drops, until `disconnect`. With `direct_address`, the receiver's address
-/// in a Wi-Fi Direct group this device joined is tried first.
+/// the link drops, until `disconnect`. Only the receiver's address in the Wi-Fi
+/// Direct group this device joined is used, never the addresses on a shared network.
 fn connect(ticket: &str, direct_address: Option<String>) -> Result<Value> {
     let engine = engine()?;
     let ticket = Ticket::decode(ticket.trim())?;
+    let ip: IpAddr = direct_address
+        .context("there's no Wi-Fi Direct link to the receiver")?
+        .parse()
+        .context("the Wi-Fi Direct address isn't valid")?;
+    let port = ticket
+        .addrs
+        .first()
+        .context("the code has no addresses")?
+        .port();
     let mut peer = Peer::from_ticket(&ticket);
-    if let Some(ip) = direct_address {
-        let ip: IpAddr = ip.parse().context("the Wi-Fi Direct address isn't valid")?;
-        let port = ticket
-            .addrs
-            .first()
-            .context("the code has no addresses")?
-            .port();
-        peer.link = TcpLink::preferring(SocketAddr::new(ip, port), ticket.addrs.clone());
-    }
+    peer.link = TcpLink::new(vec![SocketAddr::new(ip, port)]);
     let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
     let options = SendOptions {
         device_name: engine.device_name.clone(),

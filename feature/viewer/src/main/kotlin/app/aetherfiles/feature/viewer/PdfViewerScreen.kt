@@ -23,9 +23,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
@@ -216,9 +216,14 @@ fun PdfViewerScreen(
                                 detectTapGestures(onTap = { chromeVisible = !chromeVisible })
                             }
                             .pointerInput(widthPx, viewportWidthPx) {
-                                detectTransformGestures { _, pan, zoomChange, _ ->
+                                detectTransformGestures { centroid, pan, zoomChange, _ ->
                                     val nextZoom = (zoom * zoomChange).coerceIn(1f, 3f)
+                                    val applied = nextZoom / zoom
                                     zoom = nextZoom
+                                    // Pages above the fingers grow too; scrolling by that growth keeps
+                                    // the spot being pinched under the fingers.
+                                    val firstTop = listState.layoutInfo.visibleItemsInfo.firstOrNull()?.offset ?: 0
+                                    if (applied != 1f) listState.dispatchRawDelta((centroid.y - firstTop) * (applied - 1f))
                                     // Pan only as far as the zoomed page overflows the screen.
                                     val maxPanX = ((widthPx * nextZoom - viewportWidthPx) / 2f).coerceAtLeast(0f)
                                     panX = if (maxPanX > 0f) (panX + pan.x).coerceIn(-maxPanX, maxPanX) else 0f
@@ -420,15 +425,13 @@ private fun PdfPageItem(
         shape = AetherShapes.small,
         color = palette.surfaceElevated,
         shadowElevation = 1.dp,
+        // Zoom changes the page's real size, not just how it's drawn: a page scaled only on screen keeps
+        // its old height in the list and spills over the pages next to it.
         modifier = Modifier
             .fillMaxWidth()
-            .wrapContentWidth(Alignment.CenterHorizontally)
-            .width(pageWidth)
-            .graphicsLayer {
-                scaleX = zoom
-                scaleY = zoom
-                translationX = panX
-            },
+            .wrapContentWidth(Alignment.CenterHorizontally, unbounded = true)
+            .requiredWidth(pageWidth * zoom)
+            .graphicsLayer { translationX = panX },
     ) {
         val bmp = bitmap
         if (bmp != null) {

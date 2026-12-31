@@ -23,8 +23,6 @@ class NearbyViewModel @Inject constructor(private val controller: NearbyControll
 
     fun requiredPermissions(): List<String> = controller.requiredPermissions()
 
-    fun directLinkPermissions(): List<String> = controller.directLinkPermissions()
-
     suspend fun switchesOff(): List<NearbySwitch> = controller.switchesOff()
 
     fun startReceiving() {

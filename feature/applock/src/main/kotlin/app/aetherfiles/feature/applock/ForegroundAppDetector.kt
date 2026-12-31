@@ -5,7 +5,7 @@ import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.os.Build
 
-/** [foreground] is the app in front; [visible] adds apps still on screen in a small window (picture-in-picture). */
+/** [foreground] is the app in front; [visible] adds apps still on screen beside it (split screen, picture-in-picture). */
 internal data class ScreenApps(val foreground: String?, val visible: Set<String>)
 
 /**
@@ -16,6 +16,9 @@ internal class ForegroundAppDetector(context: Context) {
     private val usage = context.getSystemService(UsageStatsManager::class.java)
     private var readUntilMs = 0L
     private var current: String? = null
+
+    /** Resumed activities, keyed "package/class", latest last: split screen resumes two at once. */
+    private val resumed = LinkedHashMap<String, String>()
 
     /** Activities paused but not stopped, keyed "package/class": still drawn, as in picture-in-picture. */
     private val paused = HashMap<String, String>()
@@ -29,24 +32,31 @@ internal class ForegroundAppDetector(context: Context) {
                 val key = "${event.packageName}/${event.className}"
                 when (event.eventType) {
                     ACTIVITY_RESUMED -> {
+                        resumed.remove(key)
+                        resumed[key] = event.packageName
                         current = event.packageName
                         paused.remove(key)
                     }
                     ACTIVITY_PAUSED -> {
-                        if (event.packageName == current) current = null
+                        resumed.remove(key)
+                        if (event.packageName == current) current = resumed.values.lastOrNull()
                         // Before Android 10 there is no "stopped" event, and this one means the activity left.
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) paused[key] = event.packageName
                     }
-                    ACTIVITY_STOPPED, ACTIVITY_DESTROYED -> paused.remove(key)
+                    ACTIVITY_STOPPED, ACTIVITY_DESTROYED -> {
+                        paused.remove(key)
+                        if (resumed.remove(key) != null && event.packageName == current) current = resumed.values.lastOrNull()
+                    }
                     DEVICE_SHUTDOWN, DEVICE_STARTUP -> {
                         current = null
+                        resumed.clear()
                         paused.clear()
                     }
                 }
             }
             readUntilMs = nowMs
         }
-        return ScreenApps(current, paused.values.toSet() + listOfNotNull(current))
+        return ScreenApps(current, paused.values.toSet() + resumed.values + listOfNotNull(current))
     }
 
     private companion object {

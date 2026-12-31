@@ -136,8 +136,6 @@ data class NearbyState(
     val phase: NearbyPhase = NearbyPhase.IDLE,
     /** Receive: the code to show as a QR code. */
     val ticket: String? = null,
-    /** Receive: the fast direct Wi-Fi link couldn't be opened, so only the same network works. */
-    val directUnavailable: Boolean = false,
     val peer: String? = null,
     val link: String? = null,
     /** A code both screens show while the receiver decides. */
@@ -331,14 +329,25 @@ private fun NearbyBatch.withFiles(event: NearbyEvent): NearbyBatch {
 object NearbyText {
     const val GENERIC = "Something went wrong. Please try again."
     const val DIRECT_UNAVAILABLE =
-        "The fast direct link couldn't open. Devices on the same Wi-Fi can still connect, but slower."
+        "The direct Wi-Fi link couldn't start. Turn Wi-Fi off and on, then open Receive again."
+    const val DIRECT_JOIN_FAILED =
+        "Couldn't join the other device's direct Wi-Fi link. Keep the devices close, check Receive is still open there, and scan again."
+    const val NO_DIRECT_IN_CODE =
+        "That code has no direct Wi-Fi link. Update Aether Files on the other device, open Receive again, and scan the new code."
+    const val NEEDS_ANDROID_10 =
+        "Nearby sends files over a direct Wi-Fi link, which needs Android 10 or newer."
     const val NEEDS_LOCAL_NETWORK =
         "Nearby needs the \"Nearby devices\" permission to reach the other phone. Allow it, or turn it on in Settings > Apps > Aether Files > Permissions."
+    const val NEEDS_LOCATION =
+        "Nearby needs precise Location permission to open the direct Wi-Fi link. Allow it, or turn it on in Settings > Apps > Aether Files > Permissions."
     const val NEEDS_STORAGE =
         "Nearby needs storage access to send and save files. Allow it, or turn it on in Settings > Apps > Aether Files > Permissions."
 
-    fun missingPermission(missing: List<String>): String =
-        if (missing.any { it.endsWith("ACCESS_LOCAL_NETWORK") }) NEEDS_LOCAL_NETWORK else NEEDS_STORAGE
+    fun missingPermission(missing: List<String>): String = when {
+        missing.any { it.endsWith("ACCESS_LOCAL_NETWORK") || it.endsWith("NEARBY_WIFI_DEVICES") } -> NEEDS_LOCAL_NETWORK
+        missing.any { it.endsWith("_LOCATION") } -> NEEDS_LOCATION
+        else -> NEEDS_STORAGE
+    }
     const val NOT_A_CODE = "That isn't a transfer code. Scan the code shown under Receive on the other device."
     const val CONNECTION_ENDED = "The connection ended before the files could be sent."
     const val NOTHING_TO_SEND = "Those items can't be sent from here. Pick files on this device's storage."

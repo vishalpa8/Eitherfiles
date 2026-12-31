@@ -7,8 +7,9 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
-import android.media.ExifInterface
 import android.os.ParcelFileDescriptor
+import androidx.core.graphics.createBitmap
+import androidx.exifinterface.media.ExifInterface
 import app.aetherfiles.core.model.AtomicFileWriter
 import app.aetherfiles.core.model.FileFormatters
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
@@ -143,7 +144,7 @@ class PdfEngine @Inject constructor(
         if (password.isEmpty()) throw PdfException("Password cannot be empty.")
         val target = if (inPlace) source else siblingCopyFile(source, "locked")
         try {
-            saveAtomically(target) { part ->
+            saveAtomically(target, newFile = !inPlace) { part ->
                 PDDocument.load(source, "", tempMem()).use { doc ->
                     if (doc.isEncrypted) throw PdfException.AlreadyLocked()
                     currentCoroutineContext().ensureActive()
@@ -172,7 +173,7 @@ class PdfEngine @Inject constructor(
         ensureInit()
         val target = if (inPlace) source else siblingCopyFile(source, "unlocked")
         try {
-            saveAtomically(target) { part ->
+            saveAtomically(target, newFile = !inPlace) { part ->
                 PDDocument.load(source, password, tempMem()).use { doc ->
                     if (!doc.isEncrypted) throw PdfException.NotLocked()
                     currentCoroutineContext().ensureActive()
@@ -193,7 +194,7 @@ class PdfEngine @Inject constructor(
     suspend fun decryptToTempFile(source: File, password: String, target: File): File = withContext(Dispatchers.IO) {
         ensureInit()
         try {
-            saveAtomically(target) { part ->
+            saveAtomically(target, newFile = false) { part ->
                 PDDocument.load(source, password, tempMem()).use { doc ->
                     doc.isAllSecurityToBeRemoved = true
                     doc.save(part)
@@ -258,12 +259,12 @@ class PdfEngine @Inject constructor(
         if (password != null && password.isEmpty()) throw PdfException("Password cannot be empty.")
         try {
             if (password == null) {
-                saveAtomically(destination) { part -> merge(sources, part) }
+                saveAtomically(destination, newFile = true) { part -> merge(sources, part) }
             } else {
                 val merged = File.createTempFile("merge", ".pdf", scratchDir)
                 try {
                     merge(sources, merged)
-                    saveAtomically(destination) { part ->
+                    saveAtomically(destination, newFile = true) { part ->
                         PDDocument.load(merged, "", tempMem()).use { doc ->
                             currentCoroutineContext().ensureActive()
                             doc.protect(protection(password))
@@ -300,7 +301,7 @@ class PdfEngine @Inject constructor(
     ): File = withContext(Dispatchers.IO) {
         ensureInit()
         try {
-            saveAtomically(destination) { part ->
+            saveAtomically(destination, newFile = true) { part ->
                 PDDocument.load(source, password, tempMem()).use { doc ->
                     val wanted = PageRangeParser.parse(pageSpec, doc.numberOfPages)
                     PDDocument(tempMem()).use { out ->
@@ -335,7 +336,7 @@ class PdfEngine @Inject constructor(
         if (degrees % 90 != 0) throw PdfException("Rotation must be a multiple of 90 degrees.")
         val target = if (inPlace) source else siblingCopyFile(source, "rotated")
         try {
-            saveAtomically(target) { part ->
+            saveAtomically(target, newFile = !inPlace) { part ->
                 PDDocument.load(source, password, tempMem()).use { doc ->
                     val total = doc.numberOfPages
                     val indices = pageIndicesOneBased ?: (1..total).toSet()
@@ -375,7 +376,7 @@ class PdfEngine @Inject constructor(
         if (newOrderOneBased.isEmpty()) throw PdfException.InvalidPages("Keep at least one page.")
         val target = if (inPlace) source else siblingCopyFile(source, "reordered")
         try {
-            saveAtomically(target) { part ->
+            saveAtomically(target, newFile = !inPlace) { part ->
                 PDDocument.load(source, password, tempMem()).use { doc ->
                     val total = doc.numberOfPages
                     if (newOrderOneBased.any { it !in 1..total }) {
@@ -435,7 +436,7 @@ class PdfEngine @Inject constructor(
                 }
                 if (added == 0) throw PdfException("None of the selected images could be read.")
                 if (password != null) doc.protect(protection(password))
-                saveAtomically(destination) { part -> doc.save(part) }
+                saveAtomically(destination, newFile = true) { part -> doc.save(part) }
             }
         } catch (e: PdfException) {
             throw e
@@ -488,7 +489,7 @@ class PdfEngine @Inject constructor(
         // Composite alpha onto white so transparent PNGs don't turn black when JPEG-encoded.
         if (bitmap.hasAlpha()) {
             val opaque = try {
-                Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888).also { dst ->
+                createBitmap(bitmap.width, bitmap.height).also { dst ->
                     val canvas = Canvas(dst)
                     canvas.drawColor(Color.WHITE)
                     canvas.drawBitmap(bitmap, 0f, 0f, null)
@@ -543,12 +544,27 @@ class PdfEngine @Inject constructor(
     /**
      * Swaps the written part into [target] only after [write] returns, so callers must close every
      * document they loaded inside [write]: replacing a file that is still open fails on shared storage.
+     * A [newFile] never replaces anything: if another job took the name meanwhile it's saved as
+     * `name (n).pdf`, and the returned file says where it went.
      */
-    private suspend inline fun saveAtomically(target: File, crossinline write: suspend (part: File) -> Unit): File =
-        AtomicFileWriter.write(target) { part ->
-            write(part)
-            currentCoroutineContext().ensureActive()
-        }.also(::forgetCached)
+    private suspend inline fun saveAtomically(
+        target: File,
+        newFile: Boolean,
+        crossinline write: suspend (part: File) -> Unit,
+    ): File {
+        val saved = if (newFile) {
+            AtomicFileWriter.writeNew(target) { part ->
+                write(part)
+                currentCoroutineContext().ensureActive()
+            }
+        } else {
+            AtomicFileWriter.write(target) { part ->
+                write(part)
+                currentCoroutineContext().ensureActive()
+            }
+        }
+        return saved.also(::forgetCached)
+    }
 
     private fun protection(password: String) =
         StandardProtectionPolicy(password, password, AccessPermission()).apply {

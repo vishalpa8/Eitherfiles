@@ -98,6 +98,7 @@ fun TextViewerScreen(
                 AetherButton(
                     onClick = {
                         confirmDiscard = false
+                        viewModel.discardChanges()
                         onBack()
                     },
                 ) { Text("Discard") }

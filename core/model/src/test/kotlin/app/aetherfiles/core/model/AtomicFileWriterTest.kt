@@ -28,6 +28,19 @@ class AtomicFileWriterTest {
     }
 
     @Test
+    fun writeNew_neverReplacesAnOutputThatTookTheNameMeanwhile() {
+        val target = File(dir, "out.zip")
+        val saved = AtomicFileWriter.writeNew(target) { part ->
+            target.writeText("another job")
+            part.writeText("mine")
+        }
+        assertEquals("another job", target.readText())
+        assertEquals("out (1).zip", saved.name)
+        assertEquals("mine", saved.readText())
+        assertEquals(listOf("out (1).zip", "out.zip"), dir.list()!!.sorted())
+    }
+
+    @Test
     fun write_createsMissingParentFolders() {
         val target = File(dir, "a/b/out.bin")
         AtomicFileWriter.write(target) { part -> part.writeBytes(byteArrayOf(1, 2, 3)) }

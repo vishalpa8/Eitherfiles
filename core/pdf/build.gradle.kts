@@ -34,6 +34,7 @@ dependencies {
     api(project(":core:model"))
 
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.exifinterface)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.pdfbox.android)
     implementation(libs.hilt.android)

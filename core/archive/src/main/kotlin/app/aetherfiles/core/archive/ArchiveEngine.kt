@@ -221,8 +221,9 @@ class ArchiveEngine @Inject constructor() {
 
     /**
      * Streams [sources] into [destinationZip] through a single ZIP writer. Output goes to a
-     * `.aetherpart` sibling that replaces [destinationZip] only after the archive is complete, so
-     * failures and cancellation never leave a partial archive behind.
+     * `.aetherpart` sibling that is published only after the archive is complete, so failures and
+     * cancellation never leave a partial archive behind. Nothing already there is replaced: if the
+     * name was taken meanwhile, the archive is saved as `name (n).zip`; returns where it went.
      */
     suspend fun compressToZip(
         sources: List<File>,
@@ -257,7 +258,7 @@ class ArchiveEngine @Inject constructor() {
         }
 
         try {
-            AtomicFileWriter.write(destinationZip) { part ->
+            AtomicFileWriter.writeNew(destinationZip) { part ->
                 val out = BufferedOutputStream(FileOutputStream(part), COPY_BUFFER)
                 val sink = if (passwordChars != null) AesZipSink(out, passwordChars) else PlainZipSink(out)
                 sink.use { zos ->

@@ -126,8 +126,10 @@ class AppLockService : Service() {
                 store.flush()
                 lastApp = null
                 lastWatched = emptySet()
-                // Nothing to watch until the phone is unlocked again; the timeout only guards a missed broadcast.
-                withTimeoutOrNull(SCREEN_OFF_RECHECK_MS) { screenChanged.receive() }
+                // Nothing to watch until the phone is unlocked again. The screen broadcasts are only a fast
+                // path: some phones hold them back from background apps for minutes. The short recheck costs
+                // nothing while the screen is off, since the timer doesn't run while the phone sleeps.
+                withTimeoutOrNull(NOT_IN_USE_RECHECK_MS) { screenChanged.receive() }
                 lastTick = SystemClock.elapsedRealtime()
                 continue
             }
@@ -246,7 +248,7 @@ class AppLockService : Service() {
         private const val ACTIVE_POLL_MS = 1_000L
         private const val LOCKED_POLL_MS = 600L
         private const val IDLE_POLL_MS = 1_500L
-        private const val SCREEN_OFF_RECHECK_MS = 5 * 60_000L
+        private const val NOT_IN_USE_RECHECK_MS = 2_000L
         private const val HOME_RELAUNCH_MS = 1_500L
         private const val CLOSE_AFTER_HOME_MS = 1_500L
         private const val EXPAND_RETRY_MS = 3_000L

@@ -90,26 +90,34 @@ class NearbyController @Inject internal constructor(
      * granted, and before Android 11 files can't be read for sending or saved into Download without
      * storage access.
      */
-    fun requiredPermissions(): List<String> = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN -> listOf(Manifest.permission.ACCESS_LOCAL_NETWORK)
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.R ->
-            listOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        else -> emptyList()
-    }.filterNot(::granted)
+    fun requiredPermissions(): List<String> = (
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN -> listOf(Manifest.permission.ACCESS_LOCAL_NETWORK)
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.R ->
+                listOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            else -> emptyList()
+        }.filterNot(::granted) + directLinkPermissions()
+        ).distinct()
 
-    /** Reports the missing permission instead of starting a connection that can only fail. */
+    /** Reports what's missing instead of starting a connection that can only fail. */
     private fun blockedByPermissions(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            _state.update { it.copy(notice = NearbyText.NEEDS_ANDROID_10) }
+            return true
+        }
         val missing = requiredPermissions()
         if (missing.isEmpty()) return false
         _state.update { it.copy(notice = NearbyText.missingPermission(missing)) }
         return true
     }
 
-    /** Runtime permissions that let the fast direct Wi-Fi link work; Wi-Fi transfers work without them. */
+    /**
+     * Runtime permissions the Wi-Fi Direct link needs; files go over nothing else. Android 8 and 9
+     * can't name a group, so Nearby isn't available there at all.
+     */
     fun directLinkPermissions(): List<String> =
         when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> listOf(Manifest.permission.NEARBY_WIFI_DEVICES)
-            // Before Android 10 there's no direct link (a group can't be named), so nothing to ask for.
             Build.VERSION.SDK_INT < Build.VERSION_CODES.Q -> emptyList()
             else -> listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
         }.filterNot(::granted)
@@ -174,45 +182,26 @@ class NearbyController @Inject internal constructor(
                     }
                 }
             }
+            // Files only ever travel over this phone's own Wi-Fi Direct group, so the code is shown once
+            // the group is up, and carries its details for the sender to join.
+            val group = wifiDirect.createGroup()
+            if (attemptId != myAttempt || _state.value.session != session || !_state.value.phase.isOpen) {
+                if (group != null) wifiDirect.removeGroup()
+                return@launch
+            }
+            if (group == null) {
+                _state.update { it.copy(phase = NearbyPhase.FAILED, error = NearbyText.DIRECT_UNAVAILABLE, notice = null) }
+                cleanUp(wasSending = false, session = session)
+                return@launch
+            }
             val tickets = attempt(myAttempt) {
-                withContext(Dispatchers.IO) { engine.receiveTickets(null) }
+                withContext(Dispatchers.IO) { engine.receiveTickets(group) }
             } ?: return@launch
             if (attemptId != myAttempt || _state.value.session != session) return@launch
             TapToPair.serve(tickets.tapTicket)
             _state.update { it.copy(phase = NearbyPhase.READY, ticket = tickets.ticket) }
             NearbyService.start(context, _state.value.note())
             armIdleTimeout(session)
-            val group = if (directLinkPermissions().isEmpty()) wifiDirect.createGroup() else null
-            val current = _state.value
-            if (attemptId != myAttempt || current.session != session || !current.phase.isOpen) {
-                if (group != null) wifiDirect.removeGroup()
-                return@launch
-            }
-            // If a sender already connected (or is awaiting approval) while the P2P group spun up,
-            // do not re-enable NFC pairing and clean up the unused group.
-            if (current.everConnected || current.phase != NearbyPhase.READY) {
-                if (group != null) wifiDirect.removeGroupIfUnused(null)
-                return@launch
-            }
-            if (group == null) {
-                // Before Android 10 the shared network is the only way, which isn't worth a warning.
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) _state.update { it.copy(directUnavailable = true) }
-                return@launch
-            }
-            val withGroup = attempt(myAttempt) {
-                withContext(Dispatchers.IO) { engine.receiveTickets(group) }
-            } ?: return@launch
-            val refreshed = _state.value
-            if (attemptId == myAttempt && refreshed.session == session && refreshed.phase == NearbyPhase.READY && !refreshed.everConnected) {
-                TapToPair.serve(withGroup.tapTicket)
-                _state.update {
-                    if (it.session == session && it.phase == NearbyPhase.READY && !it.everConnected) {
-                        it.copy(ticket = withGroup.ticket)
-                    } else {
-                        it
-                    }
-                }
-            }
         }
         setupJob = job
         return job
@@ -269,16 +258,27 @@ class NearbyController @Inject internal constructor(
                 return@launch
             }
             if (attemptId != myAttempt) return@launch
+            // Files only ever travel over the receiver's Wi-Fi Direct group, never the router.
+            val wifi = info.wifi
+            if (wifi == null) {
+                _state.update { it.copy(notice = NearbyText.NO_DIRECT_IN_CODE) }
+                return@launch
+            }
             val staged = _state.value.staged
             _state.value = NearbyState(role = NearbyRole.SEND, phase = NearbyPhase.STARTING, peer = info.name, staged = staged)
             NearbyService.start(context, _state.value.note())
-            val direct = info.wifi?.takeIf { directLinkPermissions().isEmpty() }?.let { wifiDirect.join(it) }
+            val direct = wifiDirect.join(wifi)
             joinedGroup = direct != null
             if (attemptId != myAttempt || _state.value.phase != NearbyPhase.STARTING || !_state.value.isSending) {
                 if (joinedGroup) {
                     joinedGroup = false
                     wifiDirect.removeGroup()
                 }
+                return@launch
+            }
+            if (direct == null) {
+                _state.update { it.copy(phase = NearbyPhase.FAILED, error = NearbyText.DIRECT_JOIN_FAILED, notice = null) }
+                cleanUp(wasSending = true, session = 0L)
                 return@launch
             }
             val session = attempt(myAttempt) {

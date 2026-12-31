@@ -1,5 +1,6 @@
 package app.aetherfiles.feature.viewer
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.aetherfiles.core.indexing.FileIndexer
@@ -9,8 +10,10 @@ import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.operations.ToolJobRunner
 import app.aetherfiles.core.storage.local.LocalStorageProvider
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,6 +25,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.nio.charset.Charset
+import java.security.MessageDigest
 import java.util.Locale
 import javax.inject.Inject
 
@@ -61,10 +65,15 @@ data class TextViewerUiState(
 
 @HiltViewModel
 class TextViewerViewModel @Inject constructor(
+    @ApplicationContext context: Context,
     private val toolJobs: ToolJobRunner,
     private val fileIndexer: FileIndexer,
     private val changeNotifier: FileChangeNotifier,
 ) : ViewModel() {
+
+    /** Unsaved edits, kept on disk so they outlive Android ending the app in the background. */
+    private val draftDir = File(context.noBackupFilesDir, "text_drafts")
+    private var draftJob: Job? = null
 
     private val _uiState = MutableStateFlow(TextViewerUiState())
     val uiState: StateFlow<TextViewerUiState> = _uiState.asStateFlow()
@@ -89,6 +98,7 @@ class TextViewerViewModel @Inject constructor(
         isExact = false
         loadedStamp = null
         loadJob?.cancel()
+        draftJob?.cancel()
         val ext = file.extension.lowercase(Locale.ROOT)
         _uiState.value = TextViewerUiState(fileName = file.name, extension = ext, isLoading = true)
         loadJob = viewModelScope.launch {
@@ -100,6 +110,7 @@ class TextViewerViewModel @Inject constructor(
                 }
                 Triple(read, stamp, writable)
             }.onSuccess { (read, stamp, writable) ->
+                val draft = withContext(Dispatchers.IO) { takeDraft(file, stamp) }
                 val (decoded, truncated) = read
                 val text = decoded.text
                 charset = decoded.charset
@@ -123,6 +134,11 @@ class TextViewerViewModel @Inject constructor(
                         isLoading = false,
                         error = null,
                     )
+                }
+                if (draft != null && draft != text && readOnlyReason() == null) {
+                    _uiState.update {
+                        it.copy(content = draft, isDirty = true, isEditing = true, message = "Restored your unsaved changes.")
+                    }
                 }
             }.onFailure { err ->
                 _uiState.update {
@@ -158,6 +174,58 @@ class TextViewerViewModel @Inject constructor(
 
     fun updateContent(newContent: String) {
         _uiState.update { it.copy(content = newContent, isDirty = true) }
+        val file = currentFile ?: return
+        val base = loadedStamp ?: return
+        draftJob?.cancel()
+        draftJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(DRAFT_DELAY_MS)
+            runCatching { writeDraft(file, base, newContent) }
+        }
+    }
+
+    /** The user chose to throw the edits away, so they don't come back next time. */
+    fun discardChanges() {
+        draftJob?.cancel()
+        val file = currentFile ?: return
+        // Not in the scope: leaving the screen right after cancels it.
+        runCatching { draftFileFor(file).delete() }
+        _uiState.update { it.copy(isDirty = false) }
+    }
+
+    private fun draftFileFor(file: File): File {
+        val digest = MessageDigest.getInstance("SHA-256").digest(file.absolutePath.toByteArray(Charsets.UTF_8))
+        return File(draftDir, digest.take(16).joinToString("") { "%02x".format(it) } + ".json")
+    }
+
+    private fun writeDraft(file: File, base: Pair<Long, Long>, text: String) {
+        draftDir.mkdirs()
+        val json = JSONObject()
+            .put("path", file.absolutePath)
+            .put("length", base.first)
+            .put("modified", base.second)
+            .put("text", text)
+        AtomicFileWriter.write(draftFileFor(file)) { part -> part.writeText(json.toString()) }
+    }
+
+    /**
+     * The unsaved edits for [file], if they were made to the version on disk now. Edits to a version
+     * another app has since replaced can't be saved without losing that app's changes, so they're dropped.
+     */
+    private fun takeDraft(file: File, stamp: Pair<Long, Long>): String? {
+        val now = System.currentTimeMillis()
+        draftDir.listFiles()?.forEach { if (now - it.lastModified() > DRAFT_MAX_AGE_MS) it.delete() }
+        val draftFile = draftFileFor(file)
+        if (!draftFile.isFile) return null
+        val json = runCatching { JSONObject(draftFile.readText()) }.getOrNull()
+        val matches = json != null &&
+            json.optString("path") == file.absolutePath &&
+            json.optLong("length", -1) == stamp.first &&
+            json.optLong("modified", -1) == stamp.second
+        if (!matches) {
+            draftFile.delete()
+            return null
+        }
+        return json.optString("text")
     }
 
     fun save() {
@@ -203,6 +271,11 @@ class TextViewerViewModel @Inject constructor(
             }.onSuccess { newStamp ->
                 loadedStamp = newStamp
                 val stillDirty = _uiState.value.content != text
+                draftJob?.cancel()
+                val latest = _uiState.value.content
+                draftJob = viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { if (stillDirty) writeDraft(file, newStamp, latest) else draftFileFor(file).delete() }
+                }
                 val formattedJson = if (_uiState.value.isJson && !stillDirty) {
                     withContext(Dispatchers.Default) { formatJsonOrNull(text) }
                 } else {
@@ -257,6 +330,8 @@ class TextViewerViewModel @Inject constructor(
 
     companion object {
         private const val MAX_READ_BYTES = 2 * 1024 * 1024
+        private const val DRAFT_DELAY_MS = 500L
+        private const val DRAFT_MAX_AGE_MS = 14L * 24 * 60 * 60 * 1000
 
         /** One text field lays out its whole text on every keystroke, so bigger files would stall typing. */
         private const val MAX_EDIT_CHARS = 256 * 1024

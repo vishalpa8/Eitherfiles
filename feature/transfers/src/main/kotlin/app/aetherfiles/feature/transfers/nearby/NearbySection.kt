@@ -142,7 +142,11 @@ internal fun rememberNearbyUi(
         afterSettings = null
     }
     fun whenReady(action: () -> Unit) {
-        val missing = viewModel.requiredPermissions() + viewModel.directLinkPermissions()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            scope.launch { snackbar.showSnackbar(NearbyText.NEEDS_ANDROID_10) }
+            return
+        }
+        val missing = viewModel.requiredPermissions()
         if (missing.isEmpty()) {
             checkSwitches(action)
         } else {
@@ -455,15 +459,6 @@ private fun ReceiveCodeCard(state: NearbyState, activity: Activity?, onOpenFolde
                     text = "Or hold the two devices back to back.",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkSecondary,
-                    textAlign = TextAlign.Center,
-                )
-            }
-            if (state.directUnavailable) {
-                Spacer(modifier = Modifier.height(AetherSpacing.xs))
-                Text(
-                    text = NearbyText.DIRECT_UNAVAILABLE,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.warmAccent,
                     textAlign = TextAlign.Center,
                 )
             }

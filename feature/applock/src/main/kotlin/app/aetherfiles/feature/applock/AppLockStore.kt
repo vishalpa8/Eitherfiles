@@ -40,7 +40,17 @@ class AppLockStore @Inject constructor(
         save()
     }
 
-    fun usage(packageName: String, nowMs: Long): AppUsage = AppLockPolicy.current(_state.value.usageOf(packageName), nowMs)
+    fun usage(packageName: String, nowMs: Long): AppUsage {
+        val stored = _state.value.usageOf(packageName)
+        val current = AppLockPolicy.current(stored, nowMs)
+        // A lock cut short after the clock was turned back is kept that way; otherwise its end would
+        // keep sliding along with the clock and the lock would never finish.
+        if (current.lockedUntilMs < stored.lockedUntilMs && nowMs < current.lockedUntilMs) {
+            _state.update { it.copy(usage = it.usage + (packageName to current)) }
+            save()
+        }
+        return current
+    }
 
     fun recordUse(packageName: String, deltaMs: Long, nowMs: Long): AppUsage {
         val before = _state.value.usageOf(packageName)
