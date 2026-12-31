@@ -184,16 +184,17 @@ fun BrowserScreen(
     var showFabMenu by remember { mutableStateOf(false) }
     var pendingTrash by remember { mutableStateOf<Pair<PaneId, List<FileEntry>>?>(null) }
 
-    val allFilesLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult(),
-    ) {
-        viewModel.refreshAll()
-    }
-
     val mediaPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {
         viewModel.refreshAll()
+    }
+
+    val allFilesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+        viewModel.refreshAll()
+        viewModel.mediaPermissionsIfAllFilesDeclined()?.let(mediaPermLauncher::launch)
     }
 
     LifecycleResumeEffect(Unit) {

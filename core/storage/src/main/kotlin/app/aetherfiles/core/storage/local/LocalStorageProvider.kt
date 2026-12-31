@@ -523,7 +523,15 @@ class LocalStorageProvider @Inject constructor(
         val srcPath = runCatching { File(source.id).canonicalFile.toPath() }.getOrElse { File(source.id).toPath() }
         val dstPath = runCatching { File(candidateDirectory.id).canonicalFile.toPath() }
             .getOrElse { File(candidateDirectory.id).toPath() }
-        return dstPath == srcPath || dstPath.startsWith(srcPath)
+        if (dstPath == srcPath || dstPath.startsWith(srcPath)) return true
+        // Shared storage and SD cards ignore case, so `/sdcard/a/sub` is inside `/sdcard/A`; the
+        // file system's own identity check sees that where comparing path strings can't.
+        var ancestor: java.nio.file.Path? = dstPath
+        while (ancestor != null) {
+            if (runCatching { Files.isSameFile(ancestor, srcPath) }.getOrDefault(false)) return true
+            ancestor = ancestor.parent
+        }
+        return false
     }
 
     /** Iterative post-order delete checking cancellation per item; safe for arbitrarily deep trees. */

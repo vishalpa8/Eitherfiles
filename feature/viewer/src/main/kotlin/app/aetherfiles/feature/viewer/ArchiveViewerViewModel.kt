@@ -97,7 +97,7 @@ class ArchiveViewerViewModel @Inject constructor(
             }
             var destDir = parent
             runCatching {
-                toolJobs.run("Extract ${file.name}") {
+                toolJobs.run("Extract ${file.name}", changedFolders = listOf(parent)) {
                     if (toSubfolder) {
                         destDir = withContext(Dispatchers.IO) {
                             FileFormatters.uniqueSibling(parent, archiveEngine.defaultExtractFolderName(file.name), isDirectory = true)

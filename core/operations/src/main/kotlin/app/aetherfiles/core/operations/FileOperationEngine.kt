@@ -51,6 +51,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.PriorityQueue
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -229,8 +230,10 @@ class FileOperationEngine(
             if (shouldCleanupJournal) {
                 val record = journalStore.getRecord(operationId)
                 if (removedQueued || record != null) {
+                    val touched = record?.let { journalledDirectories(it) }.orEmpty()
                     cleanupTempFilesForOperation(operationId)
                     journalStore.deleteRecord(operationId)
+                    changeNotifier.notifyChanged(touched)
                     _activeOperations.update { list -> list.filterNot { it.operationId == operationId } }
                     notificationSink.onRemoved(operationId)
                 }
@@ -267,6 +270,8 @@ class FileOperationEngine(
                 continue
             }
             val canResume = record.type == OperationType.COPY || record.type == OperationType.MOVE
+            // The process died before the job could report what it had already moved.
+            changeNotifier.notifyChanged(journalledDirectories(record))
             val nextStatus = if (canResume) OperationStatus.PAUSED else OperationStatus.FAILED
             val note = if (canResume) {
                 "Interrupted by app restart — tap Resume to continue."
@@ -627,6 +632,7 @@ class FileOperationEngine(
         }
 
         if (remainingSources.isEmpty()) {
+            changeNotifier.notifyChanged(journalledDirectories(record, persistedItems))
             val allDone = persistedItems.isNotEmpty() && persistedItems.all { it.status == OperationStatus.COMPLETED }
             val finalStatus = if (allDone) OperationStatus.COMPLETED else OperationStatus.FAILED
             val msg = if (allDone) null else "No remaining source files available to ${if (isRetry) "retry" else "resume"}."
@@ -652,7 +658,7 @@ class FileOperationEngine(
         val effectiveConflict = record.conflictPolicy
 
         val affectedDirs = buildList {
-            add(destRef)
+            addAll(journalledDirectories(record, persistedItems))
             if (record.type == OperationType.MOVE) {
                 remainingSources.mapNotNullTo(this) { it.parentReference }
             }
@@ -675,6 +681,22 @@ class FileOperationEngine(
             changeNotifier.notifyChanged(affectedDirs)
         }
     }
+
+    /** Folders a journalled copy or move may have changed: its destination, and for a move the sources' local folders. */
+    private suspend fun journalledDirectories(
+        record: OperationJournalRecord,
+        items: List<OperationItemRecord>? = null,
+    ): List<StorageReference> = buildList {
+        record.destinationReference?.let(::add)
+        if (record.type == OperationType.MOVE) {
+            val sources = items ?: runSuspendCatching { journalStore.getItemsForOperation(record.id) }.getOrDefault(emptyList())
+            sources.mapNotNullTo(this) { item ->
+                item.sourceReference.takeIf { it.providerId == LocalStorageProvider.PROVIDER_ID }
+                    ?.let { File(it.id).parent }
+                    ?.let { StorageReference(LocalStorageProvider.PROVIDER_ID, it, it) }
+            }
+        }
+    }.distinctBy { it.stableKey }
 
     private suspend fun executeCreateFolder(
         operationId: String,
@@ -781,6 +803,23 @@ class FileOperationEngine(
         }
     }
 
+    /** Removes folders bottom-up with rmdir, which refuses one that has anything in it, and only 0-byte files. */
+    private suspend fun deleteIfStillEmpty(provider: StorageProvider, entry: FileEntry): Result<Unit> = runSuspendCatching {
+        val notEmpty = IOException("\"${entry.name}\" isn't empty any more, so it was kept.")
+        if (entry.isDirectory) {
+            for (child in provider.listChildren(entry.reference, showHidden = true).getOrThrow()) {
+                currentCoroutineContext().ensureActive()
+                if (!child.isDirectory) throw notEmpty
+                deleteIfStillEmpty(provider, child).getOrThrow()
+            }
+            provider.deleteEmptyDirectory(entry.reference).getOrElse { throw notEmpty }
+        } else {
+            val current = provider.stat(entry.reference).getOrThrow().entry
+            if (current.isDirectory || current.sizeBytes != 0L) throw notEmpty
+            provider.delete(entry.reference).getOrThrow()
+        }
+    }
+
     private suspend fun executeDelete(
         operationId: String,
         op: FileOperation.Delete,
@@ -826,7 +865,8 @@ class FileOperationEngine(
                     ),
                 )
                 val provider = providerLookup.providerFor(entry.reference.providerId)
-                provider.delete(entry.reference).fold(
+                val deleted = if (op.onlyIfEmpty) deleteIfStillEmpty(provider, entry) else provider.delete(entry.reference)
+                deleted.fold(
                     onSuccess = {
                         succeeded++
                         journalStore.upsertItem(
@@ -1765,8 +1805,12 @@ class FileOperationEngine(
                 null
             }
             ConflictResolution.REPLACE -> {
-                // Replacing an item with itself (also through another path to it) would delete it.
-                if (candidateRef.stableKey == source.reference.stableKey || isSamePhysicalItem(source.reference, candidateRef)) {
+                // Replacing an item with itself (also through another path to it) would delete it, and
+                // replacing what this job just wrote would lose that file, whose source a move already deleted.
+                if (candidateRef.stableKey == source.reference.stableKey ||
+                    isSamePhysicalItem(source.reference, candidateRef) ||
+                    state.wroteItem(candidateRef)
+                ) {
                     computeUniqueName(dstProvider, targetDirectory, source) to false
                 } else {
                     source.name to true
@@ -2359,14 +2403,23 @@ class FileOperationEngine(
         val createdReferences: MutableList<StorageReference> = mutableListOf()
         val verifiedChecksums: MutableMap<String, String> = mutableMapOf()
 
+        /**
+         * Everything this job wrote, case-folded because shared storage, SD cards and many SAF
+         * providers ignore case: two sources named `IMG.jpg` and `img.jpg` land on one name.
+         */
+        private val written: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
         fun recordFailure(failure: OperationItemFailure) {
             failureCount++
-            if (failures.size < MAX_REPORTED_ITEMS) failures += failure
+            if (failures.size < MAX_REPORTED_ITEMS) failures += failure.copy(reason = plainIoReason(failure.reason))
         }
 
         fun recordCreated(reference: StorageReference) {
+            written += reference.stableKey.lowercase(Locale.ROOT)
             if (createdReferences.size < MAX_REPORTED_ITEMS) createdReferences += reference
         }
+
+        fun wroteItem(reference: StorageReference): Boolean = reference.stableKey.lowercase(Locale.ROOT) in written
 
         fun recordChecksum(sourceKey: String, hex: String) {
             if (verifiedChecksums.size < MAX_REPORTED_ITEMS) verifiedChecksums[sourceKey] = hex
@@ -2387,4 +2440,22 @@ class FileOperationEngine(
         const val FINISHED_HISTORY_RETENTION_MS = 30L * 24 * 60 * 60 * 1000
         val PUBLISH_LOCK = Any()
     }
+}
+
+/**
+ * The system's errno text, as said to someone copying to an SD card or USB drive. FAT32 drives
+ * refuse files over 4 GB (EFBIG) and names with characters such as `:` or `?` (EINVAL).
+ */
+internal fun plainIoReason(reason: String): String = when {
+    reason.contains("EFBIG") || reason.contains("File too large", ignoreCase = true) ->
+        "The file is larger than 4 GB, which this drive can't store. Format the drive as exFAT, or copy the file somewhere else."
+    reason.contains("ENOSPC") || reason.contains("No space left", ignoreCase = true) ->
+        "There isn't enough free space at the destination."
+    reason.contains("EROFS") || reason.contains("Read-only file system", ignoreCase = true) ->
+        "The destination is read-only."
+    reason.contains("ENAMETOOLONG") || reason.contains("File name too long", ignoreCase = true) ->
+        "The name or folder path is too long for the destination."
+    reason.contains("EINVAL") || reason.contains("Invalid argument", ignoreCase = true) ->
+        "The destination drive doesn't accept this name. Remove characters like : * ? \" < > | and try again."
+    else -> reason
 }

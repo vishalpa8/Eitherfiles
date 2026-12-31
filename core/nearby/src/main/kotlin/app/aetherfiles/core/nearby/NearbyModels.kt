@@ -332,6 +332,13 @@ object NearbyText {
     const val GENERIC = "Something went wrong. Please try again."
     const val DIRECT_UNAVAILABLE =
         "The fast direct link couldn't open. Devices on the same Wi-Fi can still connect, but slower."
+    const val NEEDS_LOCAL_NETWORK =
+        "Nearby needs the \"Nearby devices\" permission to reach the other phone. Allow it, or turn it on in Settings > Apps > Aether Files > Permissions."
+    const val NEEDS_STORAGE =
+        "Nearby needs storage access to send and save files. Allow it, or turn it on in Settings > Apps > Aether Files > Permissions."
+
+    fun missingPermission(missing: List<String>): String =
+        if (missing.any { it.endsWith("ACCESS_LOCAL_NETWORK") }) NEEDS_LOCAL_NETWORK else NEEDS_STORAGE
     const val NOT_A_CODE = "That isn't a transfer code. Scan the code shown under Receive on the other device."
     const val CONNECTION_ENDED = "The connection ended before the files could be sent."
     const val NOTHING_TO_SEND = "Those items can't be sent from here. Pick files on this device's storage."

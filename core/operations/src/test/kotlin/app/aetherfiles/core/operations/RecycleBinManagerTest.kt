@@ -237,6 +237,39 @@ class RecycleBinManagerTest {
         assertTrue(trashRoot.listFiles().orEmpty().isEmpty())
     }
 
+    @Test
+    fun foreignFolder_withTwoChildrenOfTheSameNameStopsBeforeAnythingIsLost() = runTest {
+        val folder = File(workRoot, "Twins").apply { mkdirs() }
+        File(folder, "a.txt").writeText("a")
+        File(folder, "b.txt").writeText("b")
+        val foreign = ForeignProvider(localProvider, extraChildName = "b.txt")
+        val manager = managerWith(foreign)
+        val entry = foreign.stat(StorageReference(foreign.providerId, folder.absolutePath)).getOrThrow().entry
+
+        val result = manager.moveToTrash(listOf(entry))
+
+        assertEquals(OperationStatus.FAILED, result.status)
+        assertTrue(result.message.orEmpty().contains("same name"))
+        assertEquals("a", File(folder, "a.txt").readText())
+        assertEquals("b", File(folder, "b.txt").readText())
+        assertTrue(trashStore.getAll().isEmpty())
+        assertTrue(trashRoot.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun restore_keepsTheEntryWhenTheDriveHoldingItIsDisconnected() = runTest {
+        val file = File(workRoot, "card.txt").apply { writeText("on the card") }
+        val entry = localProvider.stat(StorageReference(LocalStorageProvider.PROVIDER_ID, file.absolutePath)).getOrThrow().entry
+        manager.moveToTrash(listOf(entry))
+        val binned = trashStore.getAll().single()
+        assertTrue(trashRoot.deleteRecursively())
+
+        val failed = manager.restore(binned).exceptionOrNull()
+
+        assertTrue(failed?.message.orEmpty().contains("isn't connected"))
+        assertEquals(listOf(binned.id), trashStore.getAll().map { it.id })
+    }
+
     private fun managerWith(foreign: ForeignProvider) = RecycleBinManager(
         trashRootProvider = TrashRootProvider { trashRoot },
         trashStore = trashStore,

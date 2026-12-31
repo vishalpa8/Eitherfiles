@@ -80,12 +80,6 @@ fun ToolsAndSettingsScreen(
     val context = LocalContext.current
     val triggerInstall = rememberUpdateInstaller(viewModel::canRequestPackageInstalls, viewModel::installUpdate)
 
-    val allFilesLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult(),
-    ) {
-        viewModel.refreshPermissions()
-    }
-
     val mediaPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { results ->
@@ -93,6 +87,13 @@ fun ToolsAndSettingsScreen(
         if (results.isNotEmpty() && results.values.none { it }) {
             viewModel.showMessage("Permission denied. Enable Storage access in Android App Settings to browse files.")
         }
+    }
+
+    val allFilesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+        viewModel.refreshPermissions()
+        viewModel.mediaPermissionsIfAllFilesDeclined()?.let(mediaPermLauncher::launch)
     }
 
     val safFolderLauncher = rememberLauncherForActivityResult(

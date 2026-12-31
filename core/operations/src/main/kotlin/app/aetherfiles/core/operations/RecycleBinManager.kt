@@ -1,6 +1,7 @@
 package app.aetherfiles.core.operations
 
 import android.content.Context
+import android.os.Environment
 import app.aetherfiles.core.model.FileChangeNotifier
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.model.FileFormatters
@@ -13,6 +14,7 @@ import app.aetherfiles.core.model.TrashItem
 import app.aetherfiles.core.model.runSuspendCatching
 import app.aetherfiles.core.storage.local.LocalRootDiscoverer
 import app.aetherfiles.core.storage.local.LocalStorageProvider
+import app.aetherfiles.core.storage.mediastore.MediaStoreStorageProvider
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -35,6 +37,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
@@ -167,7 +170,8 @@ class RecycleBinManager(
         }
 
         withProgress(operationId, RecycleProgress.Kind.TRASH, title) { tracker ->
-            for (entry in targets) {
+            for (listed in targets) {
+                val entry = asFileOnDisk(listed)
                 currentCoroutineContext().ensureActive()
                 val sourceKey = "${entry.reference.providerId}:${entry.reference.id}"
                 if (!sourcesInFlight.add(sourceKey)) {
@@ -196,6 +200,25 @@ class RecycleBinManager(
             failedItems = failures,
             message = errMsg,
         )
+    }
+
+    /**
+     * A media library entry (Images, Videos, ...) is binned as the file it stands for: its category
+     * is not a folder anything can be restored into, and the file's own folder is.
+     */
+    private suspend fun asFileOnDisk(entry: FileEntry): FileEntry {
+        if (entry.reference.providerId != MediaStoreStorageProvider.PROVIDER_ID || entry.isDirectory) return entry
+        return runSuspendCatching {
+            val media = providerLookup.providerFor(MediaStoreStorageProvider.PROVIDER_ID) as? MediaStoreStorageProvider
+            val path = media?.filePath(entry.reference)
+            if (path == null) {
+                null
+            } else {
+                providerLookup.providerFor(LocalStorageProvider.PROVIDER_ID)
+                    .stat(StorageReference(LocalStorageProvider.PROVIDER_ID, path, path))
+                    .getOrNull()?.entry
+            }
+        }.getOrNull() ?: entry
     }
 
     /** Bins one item; returns false and records the failure when it stays where it was. */
@@ -296,6 +319,10 @@ class RecycleBinManager(
         binLayoutMutex.withLock {
             if (trashStore.getById(item.id) == null) throw IOException("\"${item.originalName}\" was already restored.")
             if (!existsNoFollow(staged)) {
+                // An ejected card or drive takes the payload with it; the entry must survive until it is back.
+                if (!isContainerMounted(containerOf(item))) {
+                    throw IOException("The storage holding '${item.originalName}' isn't connected. Reconnect it and try again.")
+                }
                 trashStore.deleteById(item.id)
                 throw IOException("Trashed payload for '${item.originalName}' is missing.")
             }
@@ -303,7 +330,9 @@ class RecycleBinManager(
         }
         try {
             val destParent = alternativeDestination
-                ?: item.originalParentReference
+                ?: item.originalParentReference?.let { parent ->
+                    if (parent.providerId == MediaStoreStorageProvider.PROVIDER_ID) mediaRestoreFolder(item) else parent
+                }
                 ?: throw IOException("The original folder for '${item.originalName}' is unknown.")
 
             val dstProvider = providerLookup.providerFor(destParent.providerId)
@@ -550,6 +579,22 @@ class RecycleBinManager(
             .firstOrNull { it.name.equals(name, ignoreCase = true) }
     }
 
+    /**
+     * Items binned from a media category by earlier versions only know the category, which nothing
+     * can be put back into; they go to the matching public folder instead of staying stuck.
+     */
+    @Suppress("DEPRECATION")
+    private fun mediaRestoreFolder(item: TrashItem): StorageReference {
+        val type = when (item.mimeType?.substringBefore('/')) {
+            "image" -> Environment.DIRECTORY_PICTURES
+            "video" -> Environment.DIRECTORY_MOVIES
+            "audio" -> Environment.DIRECTORY_MUSIC
+            else -> Environment.DIRECTORY_DOWNLOADS
+        }
+        val dir = Environment.getExternalStoragePublicDirectory(type)
+        return StorageReference(LocalStorageProvider.PROVIDER_ID, dir.absolutePath, dir.absolutePath)
+    }
+
     private fun folderLabel(parent: StorageReference): String =
         parent.displayPath.trimEnd('/').substringAfterLast('/').ifBlank { parent.displayPath }
 
@@ -647,6 +692,15 @@ class RecycleBinManager(
         if (provider.delete(entry.reference).isSuccess) removal.removed++ else removal.left++
     }
 
+    /**
+     * Two items that share a name once case is ignored (the bin's storage ignores case) can't both be
+     * kept; staging stops before any original is removed.
+     */
+    private fun nameClash(name: String) = IOException(
+        "\"$name\" is next to another item with the same name apart from letter case, so this folder " +
+            "can't be moved to the Recycle Bin. Rename one of them and try again.",
+    )
+
     /** A provider-supplied name used as a local file name; anything that could leave the folder is refused. */
     private fun safeChildName(name: String): String? =
         FileFormatters.checkFileName(name).getOrNull()
@@ -707,13 +761,15 @@ class RecycleBinManager(
             Files.copy(source.toPath(), destination.toPath(), LinkOption.NOFOLLOW_LINKS)
             tracker.addItems(1)
         } else if (source.isDirectory) {
-            if (!destination.exists() && !destination.mkdirs()) {
+            if (existsNoFollow(destination)) throw nameClash(source.name)
+            if (!destination.mkdirs()) {
                 throw IOException("Unable to create staging directory: ${destination.path}")
             }
             source.listFiles()?.forEach { child ->
                 copyLocalRecursive(child, File(destination, child.name), tracker)
             }
         } else {
+            if (existsNoFollow(destination)) throw nameClash(source.name)
             val modifiedBefore = source.lastModified()
             // Synced: the original is deleted as soon as the tree is copied.
             val copied = copier.copyLocalResumable(source, destination, startOffset = 0L, onBytesDelta = tracker::addBytes)
@@ -734,7 +790,8 @@ class RecycleBinManager(
     ): Long {
         currentCoroutineContext().ensureActive()
         if (entry.isDirectory) {
-            if (!destination.isDirectory && !destination.mkdirs()) {
+            if (existsNoFollow(destination)) throw nameClash(entry.name)
+            if (!destination.mkdirs()) {
                 throw IOException("Unable to create staging directory: ${destination.path}")
             }
             var total = 0L
@@ -747,7 +804,12 @@ class RecycleBinManager(
             return total
         }
         val copied = provider.openInputStream(entry.reference).getOrThrow().use { input ->
-            Files.newOutputStream(destination.toPath()).use { output ->
+            val output = try {
+                Files.newOutputStream(destination.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            } catch (_: java.nio.file.FileAlreadyExistsException) {
+                throw nameClash(entry.name)
+            }
+            output.use {
                 copier.copy(input, output, onBytesDelta = tracker::addBytes)
             }
         }

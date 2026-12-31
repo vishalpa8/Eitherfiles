@@ -78,6 +78,13 @@ class PermissionCoordinator @Inject constructor(
     }
 
     fun runtimeMediaPermissionsToRequest(): Array<String> = when {
+        // Asking for VISUAL_USER_SELECTED too adds the "Select photos and videos" choice.
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            Manifest.permission.READ_MEDIA_AUDIO,
+        )
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
             Manifest.permission.READ_MEDIA_IMAGES,
             Manifest.permission.READ_MEDIA_VIDEO,
@@ -90,6 +97,18 @@ class PermissionCoordinator @Inject constructor(
             Manifest.permission.READ_EXTERNAL_STORAGE,
             Manifest.permission.WRITE_EXTERNAL_STORAGE,
         )
+    }
+
+    /**
+     * Media permissions to offer when the person came back from the All files access screen without
+     * granting it, so the media categories still work; null when nothing is left to ask for.
+     */
+    fun mediaPermissionsIfAllFilesDeclined(): Array<String>? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val state = refresh()
+        if (state.hasAllFilesAccess) return null
+        if (state.hasMediaImages && state.hasMediaVideo && state.hasMediaAudio) return null
+        return runtimeMediaPermissionsToRequest()
     }
 
     fun buildAllFilesAccessIntent(): Intent? {

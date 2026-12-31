@@ -147,7 +147,7 @@ class StorageAnalyzerViewModel @Inject constructor(
                 scanCleanup()
                 return@launch
             }
-            val operation = if (kind.deletesPermanently) FileOperation.Delete(targets) else FileOperation.Trash(targets)
+            val operation = if (kind.deletesPermanently) FileOperation.Delete(targets, onlyIfEmpty = true) else FileOperation.Trash(targets)
             operationEngine.enqueue(operation) { result ->
                 viewModelScope.launch {
                     val ok = result.status == OperationStatus.COMPLETED

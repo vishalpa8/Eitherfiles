@@ -131,6 +131,8 @@ class SettingsViewModel @Inject constructor(
 
     fun runtimeMediaPermissions() = permissionCoordinator.runtimeMediaPermissionsToRequest()
 
+    fun mediaPermissionsIfAllFilesDeclined() = permissionCoordinator.mediaPermissionsIfAllFilesDeclined()
+
     fun checkForUpdate() = updateManager.checkForUpdate(silent = false)
 
     fun installUpdate() = updateManager.installUpdate()

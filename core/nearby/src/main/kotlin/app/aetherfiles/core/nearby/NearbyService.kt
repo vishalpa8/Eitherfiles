@@ -44,11 +44,13 @@ class NearbyService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        // Published before reading [active]; [stop] writes [active] before reading [instance], so one
+        // of the two always sees the other and the service never outlives a stop.
+        instance = this
         if (!active) {
             stopSelf()
             return START_NOT_STICKY
         }
-        instance = this
         return START_NOT_STICKY
     }
 
@@ -132,7 +134,9 @@ class NearbyService : Service() {
 
         fun stop(context: Context) {
             active = false
-            runCatching { context.stopService(Intent(context, NearbyService::class.java)) }
+            // Stopping a service before its onStartCommand reached the foreground crashes the app
+            // ("did not then call startForeground"); until then it stops itself once started.
+            if (instance != null) runCatching { context.stopService(Intent(context, NearbyService::class.java)) }
             runCatching { context.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID) }
         }
 

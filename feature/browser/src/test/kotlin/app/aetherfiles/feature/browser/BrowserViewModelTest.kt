@@ -186,7 +186,7 @@ class BrowserViewModelTest {
         val archiveEngine = mockk<ArchiveEngine>(relaxed = true)
         val pdfEngine = mockk<PdfEngine>(relaxed = true)
 
-        return BrowserViewModel(registry, engine, searchEngine, permissions, prefs, indexer, indexedSearch, archiveEngine, pdfEngine, FileChangeNotifier(), ToolJobRunner())
+        return BrowserViewModel(registry, engine, searchEngine, permissions, prefs, indexer, indexedSearch, archiveEngine, pdfEngine, FileChangeNotifier(), ToolJobRunner(FileChangeNotifier()))
     }
 
     private fun name(index: Int) = "file_${index.toString().padStart(5, '0')}.txt"

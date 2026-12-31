@@ -96,6 +96,8 @@ class AppNavigationViewModel @Inject constructor(
 
     fun runtimeMediaPermissions(): Array<String> = permissionCoordinator.runtimeMediaPermissionsToRequest()
 
+    fun mediaPermissionsIfAllFilesDeclined(): Array<String>? = permissionCoordinator.mediaPermissionsIfAllFilesDeclined()
+
     fun onAccessResult() {
         permissionCoordinator.refresh()
         refreshLocations()

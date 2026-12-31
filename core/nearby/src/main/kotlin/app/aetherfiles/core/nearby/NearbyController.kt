@@ -84,7 +84,27 @@ class NearbyController @Inject internal constructor(
         scope.launch { engine.events.collect(::onEvent) }
     }
 
-    /** Runtime permissions that let the fast direct Wi-Fi link work; everything else works without them. */
+    /**
+     * Runtime permissions nothing works without: Android 17+ blocks all local-network traffic until
+     * granted, and before Android 11 files can't be read for sending or saved into Download without
+     * storage access.
+     */
+    fun requiredPermissions(): List<String> = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN -> listOf(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.R ->
+            listOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        else -> emptyList()
+    }.filterNot(::granted)
+
+    /** Reports the missing permission instead of starting a connection that can only fail. */
+    private fun blockedByPermissions(): Boolean {
+        val missing = requiredPermissions()
+        if (missing.isEmpty()) return false
+        _state.update { it.copy(notice = NearbyText.missingPermission(missing)) }
+        return true
+    }
+
+    /** Runtime permissions that let the fast direct Wi-Fi link work; Wi-Fi transfers work without them. */
     fun directLinkPermissions(): List<String> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             listOf(Manifest.permission.NEARBY_WIFI_DEVICES)
@@ -121,6 +141,7 @@ class NearbyController @Inject internal constructor(
         setupJob?.cancel()
         val myAttempt = ++attemptId
         val job = scope.launch {
+            if (blockedByPermissions()) return@launch
             if (_state.value.phase.isOpen) end()
             _state.value = NearbyState(role = NearbyRole.RECEIVE, phase = NearbyPhase.STARTING)
             attempt(myAttempt) { prepare() } ?: return@launch
@@ -233,6 +254,7 @@ class NearbyController @Inject internal constructor(
         setupJob?.cancel()
         val myAttempt = ++attemptId
         val job = scope.launch {
+            if (blockedByPermissions()) return@launch
             attempt(myAttempt) { prepare() } ?: return@launch
             val info = withContext(Dispatchers.IO) { runSuspendCatching { engine.readTicket(ticket) } }.getOrNull()
             if (info == null) {

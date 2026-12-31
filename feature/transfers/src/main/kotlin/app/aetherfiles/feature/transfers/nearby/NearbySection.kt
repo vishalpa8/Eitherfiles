@@ -115,8 +115,9 @@ internal fun rememberNearbyUi(
     val activity = LocalActivity.current
     val scope = rememberCoroutineScope()
 
-    // Before a transfer starts: the direct Wi-Fi link's permission is asked for (everything works
-    // without it), then Wi-Fi, and Location where Wi-Fi Direct needs it, have to be on.
+    // Before a transfer starts: the required permissions (local network on Android 17+, storage
+    // before Android 11) and the direct Wi-Fi link's permission (Wi-Fi works without it) are asked
+    // for, then Wi-Fi, and Location where Wi-Fi Direct needs it, have to be on.
     var afterPermission by remember { mutableStateOf<(() -> Unit)?>(null) }
     var afterSettings by remember { mutableStateOf<(() -> Unit)?>(null) }
     var switchPrompt by remember { mutableStateOf<Pair<NearbySwitch, () -> Unit>?>(null) }
@@ -127,15 +128,21 @@ internal fun rememberNearbyUi(
         }
     }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        afterPermission?.let(::checkSwitches)
+        val action = afterPermission
         afterPermission = null
+        val stillMissing = viewModel.requiredPermissions()
+        if (stillMissing.isNotEmpty()) {
+            scope.launch { snackbar.showSnackbar(NearbyText.missingPermission(stillMissing)) }
+        } else {
+            action?.let(::checkSwitches)
+        }
     }
     val settingsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         afterSettings?.let(::checkSwitches)
         afterSettings = null
     }
     fun whenReady(action: () -> Unit) {
-        val missing = viewModel.directLinkPermissions()
+        val missing = viewModel.requiredPermissions() + viewModel.directLinkPermissions()
         if (missing.isEmpty()) {
             checkSwitches(action)
         } else {

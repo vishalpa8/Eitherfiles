@@ -853,7 +853,10 @@ class BrowserViewModel @Inject constructor(
         viewModelScope.launch {
             val file = filesOf(listOf(prompt.entry))?.single() ?: return@launch
             runSuspendCatching {
-                toolJobs.run(if (prompt.isLocked) "Unlock ${file.name}" else "Lock ${file.name}") {
+                toolJobs.run(
+                    if (prompt.isLocked) "Unlock ${file.name}" else "Lock ${file.name}",
+                    changedFolders = listOf(file.parentFile),
+                ) {
                     if (prompt.isLocked) pdfEngine.unlockPdf(file, password, inPlace)
                     else pdfEngine.lockPdf(file, password, inPlace)
                 }
@@ -881,7 +884,7 @@ class BrowserViewModel @Inject constructor(
             val sources = filesOf(entries) ?: return@launch
             val folder = outputFolder(paneId, sources) ?: return@launch
             runSuspendCatching {
-                toolJobs.run("Compress to $cleanName") {
+                toolJobs.run("Compress to $cleanName", changedFolders = listOf(folder)) {
                     val destZip = FileFormatters.uniqueSibling(folder, cleanName, isDirectory = false)
                     archiveEngine.compressToZip(sources, destZip, password)
                 }
@@ -915,7 +918,7 @@ class BrowserViewModel @Inject constructor(
                 val archive = archiveFiles[index]
                 val parent = archive.parentFile ?: continue
                 val result = runSuspendCatching {
-                    toolJobs.run("Extract ${entry.name}") {
+                    toolJobs.run("Extract ${entry.name}", changedFolders = listOf(parent)) {
                         val dest = if (toSubfolder) {
                             FileFormatters.uniqueSibling(parent, archiveEngine.defaultExtractFolderName(archive.name), isDirectory = true)
                         } else {
@@ -1022,7 +1025,7 @@ class BrowserViewModel @Inject constructor(
             val sources = filesOf(entries) ?: return@launch
             val folder = outputFolder(paneId, sources) ?: return@launch
             runSuspendCatching {
-                toolJobs.run(busy.removeSuffix("…")) {
+                toolJobs.run(busy.removeSuffix("…"), changedFolders = listOf(folder)) {
                     build(sources, FileFormatters.uniqueSibling(folder, cleanName, isDirectory = false), password)
                 }
             }.onSuccess { out ->
@@ -1057,6 +1060,8 @@ class BrowserViewModel @Inject constructor(
     fun buildAllFilesIntent() = permissionCoordinator.buildAllFilesAccessIntent()
 
     fun runtimeMediaPermissions() = permissionCoordinator.runtimeMediaPermissionsToRequest()
+
+    fun mediaPermissionsIfAllFilesDeclined() = permissionCoordinator.mediaPermissionsIfAllFilesDeclined()
 
     fun clearSnackbar(expected: String? = null) {
         _uiState.update { state ->

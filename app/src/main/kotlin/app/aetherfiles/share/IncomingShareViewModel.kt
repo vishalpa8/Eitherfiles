@@ -15,6 +15,7 @@ import androidx.lifecycle.viewModelScope
 import app.aetherfiles.core.model.FileCategory
 import app.aetherfiles.core.model.FileChangeNotifier
 import app.aetherfiles.core.model.FileEntry
+import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.core.model.runSuspendCatching
 import app.aetherfiles.core.storage.StorageRegistry
@@ -298,11 +299,19 @@ class IncomingShareViewModel @Inject constructor(
     }
 }
 
-private const val MAX_NAME_LENGTH = 180
+private const val MAX_EXTENSION_BYTES = 16
+
+/** Room for a " (999)" suffix and an extension, kept or added from the MIME type, within the 255-byte name limit. */
+private val NAME_RESERVE = " (999)" + "e".repeat(MAX_EXTENSION_BYTES)
 
 private fun sanitize(raw: String): String {
     val cleaned = raw.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_").trim().trimStart('.')
-    return cleaned.take(MAX_NAME_LENGTH).ifBlank { "Shared file" }
+    val dot = cleaned.lastIndexOf('.')
+    val ext = cleaned.substring(dot.coerceAtLeast(0))
+        .takeIf { dot > 0 && it.toByteArray(Charsets.UTF_8).size <= MAX_EXTENSION_BYTES }
+        .orEmpty()
+    val stem = cleaned.dropLast(ext.length)
+    return (FileFormatters.fitName(stem, NAME_RESERVE).removeSuffix(NAME_RESERVE) + ext).ifBlank { "Shared file" }
 }
 
 /** An entry good enough for [ViewerRouter] to decide whether a built-in viewer can show [item]. */

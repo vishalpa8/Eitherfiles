@@ -75,6 +75,8 @@ sealed interface FileOperation {
 
     data class Delete(
         val targets: List<FileEntry>,
+        /** Clean-up of empty items: anything that gained content since it was found is left alone. */
+        val onlyIfEmpty: Boolean = false,
     ) : FileOperation
 
     data class Trash(

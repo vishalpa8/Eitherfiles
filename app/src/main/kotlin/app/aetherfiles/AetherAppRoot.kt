@@ -380,12 +380,15 @@ fun AetherAppRoot(
     }
 
     val showAccessPrompt by navViewModel.showFirstRunAccessPrompt.collectAsStateWithLifecycle()
-    val allFilesLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult(),
-    ) { navViewModel.onAccessResult() }
     val mediaPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { navViewModel.onAccessResult() }
+    val allFilesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+        navViewModel.onAccessResult()
+        navViewModel.mediaPermissionsIfAllFilesDeclined()?.let(mediaPermLauncher::launch)
+    }
     val notificationPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { navViewModel.onAccessResult() }

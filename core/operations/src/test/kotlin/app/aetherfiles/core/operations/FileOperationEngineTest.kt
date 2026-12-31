@@ -511,6 +511,50 @@ class FileOperationEngineTest {
         assertEquals(null, journal.getRecord("old-fail"))
     }
 
+    @Test
+    fun replaceForAll_neverOverwritesAFileThisJobJustWrote() = runTest {
+        // Two sources that land on one name where case is ignored (as on shared storage and SD cards).
+        val first = File(tempFolder.newFolder("cam1"), "IMG.jpg").apply { writeText("first") }
+        val second = File(tempFolder.newFolder("cam2"), "img.jpg").apply { writeText("second") }
+        val dest = localProvider.createDirectory(rootRef, "Merged").getOrThrow()
+        val sources = listOf(first, second).map {
+            localProvider.stat(StorageReference(LocalStorageProvider.PROVIDER_ID, it.absolutePath)).getOrThrow().entry
+        }
+
+        val result = engine.execute(FileOperation.Move(sources, dest.reference, ConflictResolution.REPLACE))
+
+        assertEquals(OperationStatus.COMPLETED, result.status)
+        val landed = File(dest.reference.id).listFiles()!!.map { it.readText() }.sorted()
+        assertEquals(listOf("first", "second"), landed)
+    }
+
+    @Test
+    fun emptyCleanup_keepsAnythingThatGainedContentAfterItWasFound() = runTest {
+        val emptyTree = File(rootDir, "Empty/Inner").apply { mkdirs() }.parentFile!!
+        val filledLater = File(rootDir, "WasEmpty").apply { mkdirs() }
+        val zeroFile = File(rootDir, "blank.txt").apply { writeText("") }
+        val targets = listOf(emptyTree, filledLater, zeroFile).map {
+            localProvider.stat(StorageReference(LocalStorageProvider.PROVIDER_ID, it.absolutePath)).getOrThrow().entry
+        }
+        File(filledLater, "new photo.jpg").writeText("photo")
+        zeroFile.writeText("now has text")
+
+        val result = engine.execute(FileOperation.Delete(targets, onlyIfEmpty = true))
+
+        assertEquals(OperationStatus.PARTIAL_FAILURE, result.status)
+        assertFalse(emptyTree.exists())
+        assertEquals("photo", File(filledLater, "new photo.jpg").readText())
+        assertEquals("now has text", zeroFile.readText())
+    }
+
+    @Test
+    fun driveErrors_areExplainedInPlainWords() {
+        assertTrue(plainIoReason("write failed: EFBIG (File too large)").contains("4 GB"))
+        assertTrue(plainIoReason("open failed: EINVAL (Invalid argument)").contains("doesn't accept this name"))
+        assertTrue(plainIoReason("write failed: ENOSPC (No space left on device)").contains("free space"))
+        assertEquals("Something else", plainIoReason("Something else"))
+    }
+
     private fun engineWith(extra: StorageProvider): FileOperationEngine {
         val lookup = ProviderLookup { id ->
             when (id) {

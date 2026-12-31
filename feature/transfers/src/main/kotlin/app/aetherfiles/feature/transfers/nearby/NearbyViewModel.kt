@@ -21,6 +21,8 @@ class NearbyViewModel @Inject constructor(private val controller: NearbyControll
     val receiveFolder: StorageReference
         get() = controller.receiveDir.let { StorageReference(LocalStorageProvider.PROVIDER_ID, it.path, it.path) }
 
+    fun requiredPermissions(): List<String> = controller.requiredPermissions()
+
     fun directLinkPermissions(): List<String> = controller.directLinkPermissions()
 
     suspend fun switchesOff(): List<NearbySwitch> = controller.switchesOff()

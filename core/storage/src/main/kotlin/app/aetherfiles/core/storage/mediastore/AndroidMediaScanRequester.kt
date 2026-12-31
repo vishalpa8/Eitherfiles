@@ -73,8 +73,11 @@ class AndroidMediaScanRequester @Inject constructor(
             }
 
         val vanished = indexed.filterKeys { !File(it).exists() }.values.map { it.id }
+        // These media providers delete the file along with its row; a file put back at the path
+        // since the check above must survive, so only the row goes.
+        val rowsOnly = uri.buildUpon().appendQueryParameter("deletedata", "false").build()
         vanished.chunked(DELETE_CHUNK).forEach { ids ->
-            context.contentResolver.delete(uri, "${MediaStore.MediaColumns._ID} IN (${ids.joinToString(",")})", null)
+            context.contentResolver.delete(rowsOnly, "${MediaStore.MediaColumns._ID} IN (${ids.joinToString(",")})", null)
         }
         toScan.chunked(SCAN_CHUNK).forEach { scan(it) }
     }
