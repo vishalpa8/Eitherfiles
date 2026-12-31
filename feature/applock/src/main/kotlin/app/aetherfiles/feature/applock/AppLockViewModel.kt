@@ -122,6 +122,12 @@ class AppLockViewModel @Inject constructor(
 
     fun edit(packageName: String?) = local.update { it.copy(editing = packageName) }
 
+    /** Opens an app's limits, or says why they can't change yet. */
+    fun openLimits(packageName: String) {
+        val blocked = AppLockRows.limitsBlocked(labelOf(packageName), packageName, store.state.value, System.currentTimeMillis(), store.days)
+        if (blocked != null) say(blocked) else edit(packageName)
+    }
+
     fun saveRule(packageName: String, rule: AppRule) {
         val result = store.setRule(packageName, rule)
         local.update { it.copy(editing = null) }
@@ -199,6 +205,14 @@ internal object AppLockRows {
             rule = rule,
             todayMs = if (selected) today else 0L,
         )
+    }
+
+    /** Why a locked app's limits can't be opened, or null when they can. */
+    fun limitsBlocked(label: String, packageName: String, lock: AppLockState, now: Long, days: Days): String? {
+        if (packageName !in lock.selected) return null
+        val usage = AppLockPolicy.current(lock.usageOf(packageName), now, lock.ruleOf(packageName), days)
+        if (now >= usage.lockedUntilMs) return null
+        return "$label is locked. Its limits can change when it opens in ${AppLockPolicy.describe(usage.lockedUntilMs - now)}"
     }
 
     /** "20 min, then locked 2 h · 1 h a day". */

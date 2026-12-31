@@ -57,6 +57,28 @@ class AppLockRowsTest {
     }
 
     @Test
+    fun limitsOpenUnlessTheAppIsLockedAndThenSayWhen() {
+        val free = AppLockState(selected = setOf("insta"), usage = mapOf("insta" to AppUsage(5 * min, 0L, now, 5 * min, today)))
+        assertNull(AppLockRows.limitsBlocked("Instagram", "insta", free, now, days))
+        assertNull(AppLockRows.limitsBlocked("Instagram", "insta", AppLockState(), now, days))
+
+        val locked = AppLockState(selected = setOf("insta"), usage = mapOf("insta" to AppUsage(0L, now + 90 * min, now, 20 * min, today)))
+        assertEquals(
+            "Instagram is locked. Its limits can change when it opens in 1 h 30 min",
+            AppLockRows.limitsBlocked("Instagram", "insta", locked, now, days),
+        )
+        assertNull(AppLockRows.limitsBlocked("Instagram", "insta", locked, now + 90 * min, days))
+
+        val midnight = days.nextMidnight(now)
+        val daily = AppLockState(
+            selected = setOf("insta"),
+            usage = mapOf("insta" to AppUsage(0L, midnight, now, 60 * min, today, dailyLock = true)),
+            rules = mapOf("insta" to AppRule(dailyLimitMs = 60 * min)),
+        )
+        assertTrue(AppLockRows.limitsBlocked("Instagram", "insta", daily, now, days)!!.endsWith("opens in 6 h"))
+    }
+
+    @Test
     fun beforeSetupIsDoneTheRowSaysSo() {
         val s = AppLockState(selected = setOf("insta"))
         assertTrue(AppLockRows.row(insta, s, now, ready = false, days).status!!.startsWith("Not active yet"))

@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Android
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
@@ -41,6 +42,7 @@ import app.aetherfiles.core.designsystem.components.AetherChip
 import app.aetherfiles.core.designsystem.components.AetherCompactSearchField
 import app.aetherfiles.core.designsystem.components.AetherDialog
 import app.aetherfiles.core.designsystem.components.AetherEmptyState
+import app.aetherfiles.core.designsystem.components.AetherIconButton
 import app.aetherfiles.core.designsystem.components.AetherListRow
 import app.aetherfiles.core.designsystem.components.AetherLoadingState
 import app.aetherfiles.core.designsystem.components.AetherPermissionCard
@@ -123,7 +125,7 @@ fun AppLockScreen(
             item(key = "empty") {
                 AetherEmptyState(
                     title = "No apps locked yet",
-                    subtitle = "Switch on an app below. After 20 minutes in it, it locks for 2 hours; tap it afterwards to change that.",
+                    subtitle = "Switch on an app below. After 20 minutes in it, it locks for 2 hours; its Limits button changes that.",
                     icon = Icons.Outlined.Lock,
                 )
             }
@@ -141,7 +143,7 @@ fun AppLockScreen(
                 }
             }
             item(key = "chosen-header") { Header("Locked apps (${state.chosen.size})") }
-            appRows(state.chosen, viewModel::toggle, onOpen = viewModel::edit)
+            appRows(state.chosen, viewModel::toggle, onOpen = viewModel::openLimits)
         }
 
         item(key = "all-header") { Header("All apps") }
@@ -193,14 +195,19 @@ private fun LazyListScope.appRows(rows: List<AppLockRow>, onToggle: (String, Boo
             title = row.app.label,
             subtitle = row.status,
             subtitleMaxLines = 2,
-            // A chosen app opens its limits, except while locked; any other is switched on by tapping it.
-            onClick = when {
-                onOpen == null -> ({ onToggle(row.app.packageName, true) })
-                row.locked -> null
-                else -> ({ onOpen(row.app.packageName) })
-            },
+            // A chosen app opens its limits (or says why not while locked); any other is switched on by tapping it.
+            onClick = if (onOpen == null) ({ onToggle(row.app.packageName, true) }) else ({ onOpen(row.app.packageName) }),
             leading = { AppIcon(row.app) },
             trailing = {
+                if (onOpen != null) {
+                    // Stays tappable while locked so the tap can explain why limits can't change yet.
+                    AetherIconButton(
+                        icon = Icons.Outlined.Tune,
+                        contentDescription = if (row.locked) "Limits for ${row.app.label}, locked for now" else "Limits for ${row.app.label}",
+                        onClick = { onOpen(row.app.packageName) },
+                        tint = if (row.locked) palette.inkSecondary.copy(alpha = 0.38f) else palette.accent,
+                    )
+                }
                 Switch(
                     checked = row.selected,
                     onCheckedChange = { onToggle(row.app.packageName, it) },
