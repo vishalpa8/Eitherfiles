@@ -70,8 +70,10 @@ object AppLockChanges {
         return removed(s, packageName) to ChangeResult.APPLIED
     }
 
-    fun setRule(s: AppLockState, packageName: String, rule: AppRule, now: Moment): Pair<AppLockState, ChangeResult> {
+    fun setRule(s: AppLockState, packageName: String, rule: AppRule, now: Moment, days: Days): Pair<AppLockState, ChangeResult> {
         if (!rule.isValid() || packageName !in s.selected) return s to ChangeResult.REFUSED
+        // A shorter lock length would cut the running lock short, so limits wait until it ends.
+        if (AppLockPolicy.isLocked(s.usageOf(packageName), now.wallMs, s.ruleOf(packageName), days)) return s to ChangeResult.REFUSED
         val others = s.pending.filterNot { it.kind == PendingChange.Kind.LOOSEN_RULE && it.packageName == packageName }
         if (s.strict && rule.isLooserThan(s.ruleOf(packageName))) {
             val change = PendingChange(PendingChange.Kind.LOOSEN_RULE, packageName, rule, now.wallMs, now.elapsedMs, now.boot)
@@ -94,7 +96,7 @@ object AppLockChanges {
 
     fun cancel(s: AppLockState, change: PendingChange): AppLockState = s.copy(pending = s.pending - change)
 
-    /** Applies every waiting change whose time has come; removing an app still waits for its lock to end. */
+    /** Applies every waiting change whose time has come; changes to a locked app still wait for its lock to end. */
     fun applyDue(s: AppLockState, now: Moment, days: Days): AppLockState {
         if (s.pending.none { it.isDue(now) }) return s
         var next = s
@@ -107,6 +109,8 @@ object AppLockChanges {
                     removed(next, pkg)
                 }
                 PendingChange.Kind.LOOSEN_RULE -> {
+                    val pkg = change.packageName
+                    if (pkg in next.selected && AppLockPolicy.isLocked(next.usageOf(pkg), now.wallMs, next.ruleOf(pkg), days)) continue
                     val rule = change.rule
                     val withRule = if (rule != null && change.packageName in next.selected) next.rules + (change.packageName to rule) else next.rules
                     next.copy(rules = withRule, pending = next.pending - change)

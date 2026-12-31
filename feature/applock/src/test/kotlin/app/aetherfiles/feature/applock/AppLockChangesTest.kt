@@ -24,6 +24,35 @@ class AppLockChangesTest {
     private fun lockedNow(s: AppLockState, pkg: String) =
         s.copy(usage = s.usage + (pkg to AppUsage(lockedUntilMs = wall + 30 * min, lastUsedMs = wall)))
 
+    private fun setRule(s: AppLockState, pkg: String, rule: AppRule, at: Moment) = AppLockChanges.setRule(s, pkg, rule, at, days)
+
+    // Limits during a lock
+
+    @Test
+    fun limitsCannotChangeWhileTheAppIsLocked() {
+        val s = lockedNow(chosen("insta"), "insta")
+        // A shorter lock would cut the running one short; a tighter rule is refused too, for one clear answer.
+        assertEquals(s to ChangeResult.REFUSED, setRule(s, "insta", AppRule(lockMs = 30 * min), start))
+        assertEquals(s to ChangeResult.REFUSED, setRule(s, "insta", AppRule(useLimitMs = 5 * min), start))
+        val strict = s.copy(strict = true)
+        assertEquals(strict to ChangeResult.REFUSED, setRule(strict, "insta", AppRule(lockMs = 30 * min), start))
+        // Once the lock is over, they can change again.
+        assertEquals(ChangeResult.APPLIED, setRule(s, "insta", AppRule(lockMs = 30 * min), start.plus(30 * min)).second)
+    }
+
+    @Test
+    fun aDueLooserRuleWaitsForARunningLockToEnd() {
+        val waiting = setRule(chosen("insta", strict = true), "insta", AppRule(lockMs = 30 * min), start).first
+        val lockedAgain = waiting.copy(usage = mapOf("insta" to AppUsage(lockedUntilMs = wall + 2 * STRICT_DELAY_MS, lastUsedMs = wall)))
+        val due = AppLockChanges.applyDue(lockedAgain, start.plus(STRICT_DELAY_MS), days)
+        assertEquals(AppRule(), due.ruleOf("insta"))
+        assertEquals(lockedAgain.usage, due.usage)
+        assertNotNull(due.pendingFor("insta"))
+        val afterLock = AppLockChanges.applyDue(lockedAgain, start.plus(2 * STRICT_DELAY_MS), days)
+        assertEquals(30 * min, afterLock.ruleOf("insta").lockMs)
+        assertNull(afterLock.pendingFor("insta"))
+    }
+
     // Without strict mode
 
     @Test
@@ -31,7 +60,7 @@ class AppLockChangesTest {
         val (added, r1) = AppLockChanges.select(AppLockState(), "insta", true, start, days)
         assertEquals(ChangeResult.APPLIED, r1)
         assertEquals(setOf("insta"), added.selected)
-        val withRule = AppLockChanges.setRule(added, "insta", AppRule(useLimitMs = 10 * min), start).first
+        val withRule = setRule(added, "insta", AppRule(useLimitMs = 10 * min), start).first
         val (removed, r2) = AppLockChanges.select(withRule, "insta", false, start, days)
         assertEquals(ChangeResult.APPLIED, r2)
         assertTrue(removed.selected.isEmpty())
@@ -58,7 +87,7 @@ class AppLockChangesTest {
     fun anyRuleAppliesAtOnceWithoutStrictMode() {
         val s = chosen("insta")
         val looser = AppRule(useLimitMs = 60 * min)
-        val (after, result) = AppLockChanges.setRule(s, "insta", looser, start)
+        val (after, result) = setRule(s, "insta", looser, start)
         assertEquals(ChangeResult.APPLIED, result)
         assertEquals(looser, after.ruleOf("insta"))
     }
@@ -66,8 +95,8 @@ class AppLockChangesTest {
     @Test
     fun invalidRulesAndAppsNotChosenAreRefused() {
         val s = chosen("insta")
-        assertEquals(ChangeResult.REFUSED, AppLockChanges.setRule(s, "insta", AppRule(useLimitMs = 1L), start).second)
-        assertEquals(ChangeResult.REFUSED, AppLockChanges.setRule(s, "yt", AppRule(), start).second)
+        assertEquals(ChangeResult.REFUSED, setRule(s, "insta", AppRule(useLimitMs = 1L), start).second)
+        assertEquals(ChangeResult.REFUSED, setRule(s, "yt", AppRule(), start).second)
     }
 
     // Strict mode: loosening waits
@@ -142,12 +171,12 @@ class AppLockChangesTest {
     fun inStrictModeTighterRulesApplyAtOnceAndLooserOnesWait() {
         val s = chosen("insta", strict = true)
         val tighter = AppRule(useLimitMs = 10 * min)
-        val (t, r1) = AppLockChanges.setRule(s, "insta", tighter, start)
+        val (t, r1) = setRule(s, "insta", tighter, start)
         assertEquals(ChangeResult.APPLIED, r1)
         assertEquals(tighter, t.ruleOf("insta"))
 
         val looser = AppRule(useLimitMs = 45 * min)
-        val (l, r2) = AppLockChanges.setRule(t, "insta", looser, start)
+        val (l, r2) = setRule(t, "insta", looser, start)
         assertEquals(ChangeResult.WAITING, r2)
         assertEquals(tighter, l.ruleOf("insta"))
         assertEquals(looser, AppLockChanges.applyDue(l, start.plus(STRICT_DELAY_MS), days).ruleOf("insta"))
@@ -156,12 +185,12 @@ class AppLockChangesTest {
     @Test
     fun aNewerRuleReplacesAWaitingOne() {
         val s = chosen("insta", strict = true)
-        val first = AppLockChanges.setRule(s, "insta", AppRule(useLimitMs = 45 * min), start).first
-        val second = AppLockChanges.setRule(first, "insta", AppRule(useLimitMs = 30 * min), start.plus(10 * min)).first
+        val first = setRule(s, "insta", AppRule(useLimitMs = 45 * min), start).first
+        val second = setRule(first, "insta", AppRule(useLimitMs = 30 * min), start.plus(10 * min)).first
         assertEquals(1, second.pending.size)
         assertEquals(30 * min, second.pending.single().rule?.useLimitMs)
         // A tighter rule replaces the waiting looser one and applies at once.
-        val tight = AppLockChanges.setRule(second, "insta", AppRule(useLimitMs = 5 * min), start.plus(20 * min)).first
+        val tight = setRule(second, "insta", AppRule(useLimitMs = 5 * min), start.plus(20 * min)).first
         assertTrue(tight.pending.isEmpty())
         assertEquals(5 * min, tight.ruleOf("insta").useLimitMs)
     }
@@ -169,7 +198,7 @@ class AppLockChangesTest {
     @Test
     fun aWaitingRuleForAnAppRemovedMeanwhileIsDropped() {
         val s = chosen("insta", strict = true)
-        val waiting = AppLockChanges.setRule(s, "insta", AppRule(useLimitMs = 45 * min), start).first
+        val waiting = setRule(s, "insta", AppRule(useLimitMs = 45 * min), start).first
         val gone = waiting.copy(selected = emptySet())
         val due = AppLockChanges.applyDue(gone, start.plus(STRICT_DELAY_MS), days)
         assertTrue(due.rules.isEmpty())
@@ -209,7 +238,7 @@ class AppLockChangesTest {
     fun severalChangesComeDueTogether() {
         var s = chosen("insta", "yt", strict = true)
         s = AppLockChanges.select(s, "insta", false, start, days).first
-        s = AppLockChanges.setRule(s, "yt", AppRule(useLimitMs = 60 * min), start).first
+        s = setRule(s, "yt", AppRule(useLimitMs = 60 * min), start).first
         s = AppLockChanges.setStrict(s, false, start).first
         assertEquals(3, s.pending.size)
         val due = AppLockChanges.applyDue(s, start.plus(STRICT_DELAY_MS), days)

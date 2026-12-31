@@ -30,7 +30,7 @@ class AppLockStore @Inject constructor(
 
     fun setSelected(packageName: String, selected: Boolean): ChangeResult = change { AppLockChanges.select(it, packageName, selected, now(), days) }
 
-    fun setRule(packageName: String, rule: AppRule): ChangeResult = change { AppLockChanges.setRule(it, packageName, rule, now()) }
+    fun setRule(packageName: String, rule: AppRule): ChangeResult = change { AppLockChanges.setRule(it, packageName, rule, now(), days) }
 
     fun setStrict(strict: Boolean): ChangeResult = change { AppLockChanges.setStrict(it, strict, now()) }
 

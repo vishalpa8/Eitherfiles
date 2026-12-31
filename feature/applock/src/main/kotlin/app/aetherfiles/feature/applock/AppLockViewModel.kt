@@ -88,7 +88,8 @@ class AppLockViewModel @Inject constructor(
             strict = lock.strict,
             strictOffIn = lock.strictOffPending?.let { AppLockPolicy.describe(it.remainingMs(moment)) },
             waiting = lock.pending.map { AppLockRows.describe(it, labels, moment) },
-            editing = chosen.firstOrNull { it.app.packageName == local.editing },
+            // Limits can't change during a lock, so the dialog closes if the app locks while it's open.
+            editing = chosen.firstOrNull { it.app.packageName == local.editing && !it.locked },
             message = local.message,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppLockUiState())
@@ -127,7 +128,7 @@ class AppLockViewModel @Inject constructor(
         say(
             when (result) {
                 ChangeResult.WAITING -> "Strict mode: the looser limits for ${labelOf(packageName)} start in 1 hour"
-                ChangeResult.REFUSED -> "Those limits can't be used"
+                ChangeResult.REFUSED -> "Limits can't change while ${labelOf(packageName)} is locked"
                 ChangeResult.APPLIED -> null
             },
         )
@@ -216,7 +217,7 @@ internal object AppLockRows {
         val left = change.remainingMs(now)
         val whenText = when {
             left > 0L -> "In ${AppLockPolicy.describe(left)}"
-            change.kind == PendingChange.Kind.REMOVE_APP -> "When its lock ends"
+            change.kind != PendingChange.Kind.STRICT_OFF -> "When its lock ends"
             else -> "Now"
         }
         val detail = change.rule?.takeIf { change.kind == PendingChange.Kind.LOOSEN_RULE }?.let { " · ${summary(it)}" }.orEmpty()

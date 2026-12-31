@@ -193,8 +193,12 @@ private fun LazyListScope.appRows(rows: List<AppLockRow>, onToggle: (String, Boo
             title = row.app.label,
             subtitle = row.status,
             subtitleMaxLines = 2,
-            // A chosen app opens its limits; any other is switched on by tapping it.
-            onClick = if (onOpen != null) ({ onOpen(row.app.packageName) }) else ({ onToggle(row.app.packageName, true) }),
+            // A chosen app opens its limits, except while locked; any other is switched on by tapping it.
+            onClick = when {
+                onOpen == null -> ({ onToggle(row.app.packageName, true) })
+                row.locked -> null
+                else -> ({ onOpen(row.app.packageName) })
+            },
             leading = { AppIcon(row.app) },
             trailing = {
                 Switch(
