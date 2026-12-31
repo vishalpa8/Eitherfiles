@@ -18,6 +18,8 @@ import app.aetherfiles.core.model.AppUpdateManager
 import app.aetherfiles.core.model.FileEntry
 import app.aetherfiles.core.storage.StorageRegistry
 import app.aetherfiles.core.storage.permissions.PermissionCoordinator
+import app.aetherfiles.feature.applock.AppLockService
+import app.aetherfiles.feature.applock.AppLockStore
 import app.aetherfiles.share.IncomingShareViewModel
 import app.aetherfiles.update.UpdatedReceiver
 import dagger.hilt.android.AndroidEntryPoint
@@ -41,6 +43,9 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var appUpdateManager: AppUpdateManager
 
+    @Inject
+    lateinit var appLockStore: AppLockStore
+
     private val incomingViewModel: IncomingShareViewModel by viewModels()
 
     override fun onResume() {
@@ -48,6 +53,8 @@ class MainActivity : ComponentActivity() {
         UpdatedReceiver.dismiss(this)
         permissionCoordinator.refresh()
         fileIndexer.ensureFresh()
+        // Android may refuse to restart App Lock from the background (after Force stop, say); here it always can.
+        AppLockService.sync(this, appLockStore)
     }
 
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)

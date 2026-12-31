@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_lock_title">App Lock</string>
+    <plurals name="app_lock_watching">
+        <item quantity="one">Watching %1$d app</item>
+        <item quantity="other">Watching %1$d apps</item>
+    </plurals>
+    <string name="app_lock_left">%1$s: %2$s left</string>
+</resources>

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.SdStorage
 import androidx.compose.material.icons.outlined.Search
@@ -91,6 +92,7 @@ import app.aetherfiles.core.model.FileFormatters
 import app.aetherfiles.core.model.StorageProviderType
 import app.aetherfiles.core.model.StorageReference
 import app.aetherfiles.feature.browser.BrowserScreen
+import app.aetherfiles.feature.applock.AppLockScreen
 import app.aetherfiles.feature.home.HomeScreen
 import app.aetherfiles.feature.search.SearchScreen
 import app.aetherfiles.feature.settings.ToolsAndSettingsScreen
@@ -115,6 +117,7 @@ private enum class AppRoute {
     HOME,
     BROWSE,
     TRANSFERS,
+    APP_LOCK,
     TOOLS,
     SEARCH,
     RECYCLE_BIN,
@@ -247,6 +250,7 @@ private enum class TopBarTab(
     HOME(AppRoute.HOME, "Home", Icons.Outlined.Home),
     BROWSE(AppRoute.BROWSE, "Browse", Icons.Outlined.Folder),
     TRANSFERS(AppRoute.TRANSFERS, "Transfers", Icons.Outlined.SwapHoriz),
+    APP_LOCK(AppRoute.APP_LOCK, "App Lock", Icons.Outlined.Lock),
     TOOLS(AppRoute.TOOLS, "Tools", Icons.Outlined.Build),
 }
 
@@ -565,6 +569,13 @@ fun AetherAppRoot(
                             colors = drawerItemColors,
                         )
                         NavigationDrawerItem(
+                            label = { Text("App Lock") },
+                            selected = currentRoute == AppRoute.APP_LOCK,
+                            onClick = { closeDrawerAndRun { navigateTo(AppRoute.APP_LOCK) } },
+                            icon = { Icon(Icons.Outlined.Lock, contentDescription = null) },
+                            colors = drawerItemColors,
+                        )
+                        NavigationDrawerItem(
                             label = { Text("Tools & Settings") },
                             selected = currentRoute == AppRoute.TOOLS,
                             onClick = { closeDrawerAndRun { navigateTo(AppRoute.TOOLS) } },
@@ -748,6 +759,7 @@ fun AetherAppRoot(
                                     onPickFiles = { navigateTo(AppRoute.BROWSE) },
                                     onOpenFolder = navigateToLocation,
                                 )
+                                AppRoute.APP_LOCK -> AppLockScreen(onOpenDrawer = openDrawer)
                                 AppRoute.TOOLS -> ToolsAndSettingsScreen(
                                     appVersionName = appVersionName,
                                     onOpenDrawer = openDrawer,

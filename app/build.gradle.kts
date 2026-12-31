@@ -132,6 +132,7 @@ dependencies {
     implementation(project(":feature:transfers"))
     implementation(project(":feature:search"))
     implementation(project(":feature:settings"))
+    implementation(project(":feature:applock"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
