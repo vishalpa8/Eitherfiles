@@ -53,7 +53,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- "Open with": only what the built-in viewers can show -->
+            <!-- "Open with": what the built-in viewers can show, under every type name senders use for it.
+                 octet-stream is how many apps send .7z/.tar/.zst and nameless files; anything the viewers
+                 can't show is offered for saving instead. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -63,16 +65,37 @@
                 <data android:mimeType="application/pdf" />
                 <data android:mimeType="application/json" />
                 <data android:mimeType="application/xml" />
+                <data android:mimeType="application/javascript" />
+                <data android:mimeType="application/x-javascript" />
+                <data android:mimeType="application/x-sh" />
+                <data android:mimeType="application/x-shellscript" />
+                <data android:mimeType="application/yaml" />
+                <data android:mimeType="application/x-yaml" />
+                <data android:mimeType="application/sql" />
+                <data android:mimeType="application/x-sql" />
+                <data android:mimeType="application/toml" />
+                <data android:mimeType="application/x-httpd-php" />
                 <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-zip" />
                 <data android:mimeType="application/x-zip-compressed" />
                 <data android:mimeType="application/java-archive" />
                 <data android:mimeType="application/x-7z-compressed" />
                 <data android:mimeType="application/x-tar" />
+                <data android:mimeType="application/x-gtar" />
+                <data android:mimeType="application/x-gtar-compressed" />
+                <data android:mimeType="application/x-compressed-tar" />
+                <data android:mimeType="application/x-compressed" />
                 <data android:mimeType="application/gzip" />
                 <data android:mimeType="application/x-gzip" />
+                <data android:mimeType="application/x-bzip" />
                 <data android:mimeType="application/x-bzip2" />
+                <data android:mimeType="application/x-bzip-compressed-tar" />
                 <data android:mimeType="application/x-xz" />
+                <data android:mimeType="application/x-xz-compressed-tar" />
                 <data android:mimeType="application/zstd" />
+                <data android:mimeType="application/x-zstd" />
+                <data android:mimeType="application/x-zstd-compressed-tar" />
+                <data android:mimeType="application/octet-stream" />
             </intent-filter>
 
             <!-- Share sheet: any file, or shared text, can be saved -->
@@ -98,6 +121,13 @@
         <provider
             android:name="app.aetherfiles.core.storage.VolumeFileProvider"
             android:authorities="${applicationId}.volumefiles"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <!-- The app's own APK, read-only, for "Share Aether Files" -->
+        <provider
+            android:name="app.aetherfiles.feature.settings.AppApkProvider"
+            android:authorities="${applicationId}.apk"
             android:exported="false"
             android:grantUriPermissions="true" />
 

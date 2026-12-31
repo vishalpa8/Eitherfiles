@@ -44,6 +44,7 @@ fun IncomingShareDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                state.note?.let { Text(it, color = palette.inkPrimary) }
                 Text("They'll be saved in your Download folder.", color = palette.inkSecondary)
                 items.take(MAX_LISTED).forEach { item ->
                     val size = item.sizeBytes?.let { " · ${FileFormatters.formatBytes(it)}" }.orEmpty()

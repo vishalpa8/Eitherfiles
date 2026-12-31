@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PieChart
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.Icon
@@ -397,6 +399,24 @@ fun ToolsAndSettingsScreen(
                     ?: "Nothing has gone wrong",
                 subtitleMaxLines = 2,
                 onClick = { showDiagnostics = true },
+            )
+        }
+
+        item(key = "share_app") {
+            val size = remember { AppApkProvider.shareableSize(context) }
+            AetherListRow(
+                title = "Share Aether Files",
+                subtitle = if (size != null) {
+                    "Send this app (${Formatter.formatShortFileSize(context, size)}) to anyone, e.g. with Quick Share or WhatsApp"
+                } else {
+                    "This copy was installed in parts, so it can't be sent as one file"
+                },
+                subtitleMaxLines = 2,
+                leading = { Icon(Icons.Outlined.Share, null, tint = if (size != null) palette.accent else palette.inkMuted) },
+                onClick = if (size == null) null else ({
+                    runCatching { context.startActivity(AppApkProvider.shareIntent(context)) }
+                        .onFailure { viewModel.showMessage("No app to share with.") }
+                }),
             )
         }
 

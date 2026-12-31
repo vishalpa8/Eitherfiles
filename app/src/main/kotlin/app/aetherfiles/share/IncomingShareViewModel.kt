@@ -52,6 +52,8 @@ data class SharedItem(
 data class IncomingShareUiState(
     val items: List<SharedItem> = emptyList(),
     val busy: Boolean = false,
+    /** Why the file is offered for saving instead of being opened. */
+    val note: String? = null,
 ) {
     val canOpen: Boolean
         get() = items.size == 1 && ViewerRouter.classify(previewEntry(items.first())) != ViewerKind.EXTERNAL
@@ -150,9 +152,10 @@ class IncomingShareViewModel @Inject constructor(
             _events.send(IncomingShareEvent.Message("This file can't be opened here."))
             return
         }
-        val item = withContext(Dispatchers.IO) { describe(uri, intentType) }
+        val item = withContext(Dispatchers.IO) { recognised(describe(uri, intentType)) }
         if (ViewerRouter.classify(previewEntry(item)) == ViewerKind.EXTERNAL) {
-            _events.send(IncomingShareEvent.Message("Aether Files can't show \"${item.name}\"."))
+            // Generic types like application/octet-stream reach us too; such a file can still be kept.
+            _state.value = IncomingShareUiState(items = listOf(item), note = "Aether Files can't show this kind of file, but it can save it.")
             return
         }
         val entry = runSuspendCatching { copyToCache(item) }.getOrNull()
@@ -222,6 +225,25 @@ class IncomingShareViewModel @Inject constructor(
             MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.let { fileName = "$fileName.$it" }
         }
         return SharedItem(uri, null, fileName, mime, size)
+    }
+
+    /** Adds the real extension when the name and type don't say what a file is but its first bytes do. */
+    private fun recognised(item: SharedItem): SharedItem {
+        if (item.uri == null || ViewerRouter.classify(previewEntry(item)) != ViewerKind.EXTERNAL) return item
+        val header = runCatching {
+            context.contentResolver.openInputStream(item.uri)?.use { input ->
+                val buffer = ByteArray(FileSignatures.HEADER_BYTES)
+                var read = 0
+                while (read < buffer.size) {
+                    val n = input.read(buffer, read, buffer.size - read)
+                    if (n < 0) break
+                    read += n
+                }
+                buffer.copyOf(read)
+            }
+        }.getOrNull() ?: return item
+        val ext = FileSignatures.extensionOf(header) ?: return item
+        return item.copy(name = sanitize("${item.name}.$ext"))
     }
 
     private fun openInput(item: SharedItem): InputStream = when {
