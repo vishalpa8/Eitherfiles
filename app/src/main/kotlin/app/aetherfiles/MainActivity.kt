@@ -1,7 +1,9 @@
 package app.aetherfiles
 
 import android.content.Intent
+import android.os.BatteryManager
 import android.os.Bundle
+import android.os.PowerManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -52,7 +54,8 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         UpdatedReceiver.dismiss(this)
         permissionCoordinator.refresh()
-        fileIndexer.ensureFresh()
+        // A full rescan reads every folder; it waits out Battery Saver or a low battery unless there's no index yet.
+        fileIndexer.ensureFresh(if (batteryIsLow()) LOW_BATTERY_INDEX_AGE_MS else FileIndexer.DEFAULT_MAX_AGE_MS)
         // Android may refuse to restart App Lock from the background (after Force stop, say); here it always can.
         AppLockService.sync(this, appLockStore)
     }
@@ -117,5 +120,16 @@ class MainActivity : ComponentActivity() {
                 Toast.makeText(this@MainActivity, "No app available to open ${entry.name}.", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    private fun batteryIsLow(): Boolean {
+        if (getSystemService(PowerManager::class.java)?.isPowerSaveMode == true) return true
+        val battery = getSystemService(BatteryManager::class.java) ?: return false
+        return !battery.isCharging && battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) in 1..LOW_BATTERY_PERCENT
+    }
+
+    private companion object {
+        const val LOW_BATTERY_PERCENT = 20
+        const val LOW_BATTERY_INDEX_AGE_MS = 3L * 24 * 60 * 60 * 1000
     }
 }

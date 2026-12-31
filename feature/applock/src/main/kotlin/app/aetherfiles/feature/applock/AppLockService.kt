@@ -6,8 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -23,10 +25,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
 /**
@@ -46,7 +50,14 @@ class AppLockService : Service() {
     private var homePackage: String? = null
     private var lastHomeLaunchMs = 0L
     private val lastExpandMs = HashMap<String, Long>()
+    private val labels = HashMap<String, String>()
     private var notificationText: String? = null
+    private val screenChanged = Channel<Unit>(Channel.CONFLATED)
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            screenChanged.trySend(Unit)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -57,6 +68,12 @@ class AppLockService : Service() {
         homePackage = packageManager
             .resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY)
             ?.activityInfo?.packageName
+        val screenEvents = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        ContextCompat.registerReceiver(this, screenReceiver, screenEvents, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -80,6 +97,7 @@ class AppLockService : Service() {
 
     override fun onDestroy() {
         running = false
+        runCatching { unregisterReceiver(screenReceiver) }
         store.flush()
         overlay.hide()
         scope.cancel()
@@ -101,14 +119,24 @@ class AppLockService : Service() {
                 return
             }
             val inUse = power?.isInteractive != false && keyguard?.isKeyguardLocked != true
+            if (!inUse) {
+                overlay.hide()
+                store.flush()
+                lastApp = null
+                lastWatched = emptySet()
+                // Nothing to watch until the phone is unlocked again; the timeout only guards a missed broadcast.
+                withTimeoutOrNull(SCREEN_OFF_RECHECK_MS) { screenChanged.receive() }
+                lastTick = SystemClock.elapsedRealtime()
+                continue
+            }
             val now = System.currentTimeMillis()
-            val screen = if (inUse) withContext(Dispatchers.Default) { detector.read(now) } else null
-            val app = screen?.foreground
+            val screen = withContext(Dispatchers.Default) { detector.read(now) }
+            val app = screen.foreground
             if (app != lastApp) store.flush()
             val selected = store.state.value.selected
 
             // Chosen apps on screen, in front or in a picture-in-picture window; time counts in both.
-            val watched = screen?.visible.orEmpty().filterTo(HashSet()) { it in selected }
+            val watched = screen.visible.filterTo(HashSet()) { it in selected }
             for (pkg in watched) {
                 // Time counts from the second check on, so a quick glance isn't rounded up.
                 val usage = if (pkg in lastWatched) store.recordUse(pkg, delta, now) else store.usage(pkg, now)
@@ -128,11 +156,20 @@ class AppLockService : Service() {
                     )
                 },
             )
-            if (!inUse || (app != null && app != homePackage && app != overlay.blockedPackage)) overlay.hide()
+            if (app != null && app != homePackage && app != overlay.blockedPackage) overlay.hide()
             overlay.tick(now)
             lastApp = app
             lastWatched = watched
-            delay(if (inUse) POLL_MS else IDLE_POLL_MS)
+            delay(
+                when {
+                    // Counting time, or showing the countdown.
+                    watched.isNotEmpty() || overlay.blockedPackage != null -> ACTIVE_POLL_MS
+                    // A locked app could be opened any moment; catch it before much of it shows.
+                    selected.any { AppLockPolicy.isLocked(store.usage(it, now), now) } -> LOCKED_POLL_MS
+                    // Only waiting for a chosen app to open; its first moments aren't counted anyway.
+                    else -> IDLE_POLL_MS
+                },
+            )
         }
     }
 
@@ -172,9 +209,11 @@ class AppLockService : Service() {
         }
     }
 
-    private fun labelOf(packageName: String): String = runCatching {
-        packageManager.getApplicationLabel(packageManager.getApplicationInfo(packageName, 0)).toString()
-    }.getOrDefault(packageName)
+    private fun labelOf(packageName: String): String = labels.getOrPut(packageName) {
+        runCatching {
+            packageManager.getApplicationLabel(packageManager.getApplicationInfo(packageName, 0)).toString()
+        }.getOrDefault(packageName)
+    }
 
     private fun watching(count: Int): String = resources.getQuantityString(R.plurals.app_lock_watching, count, count)
 
@@ -202,8 +241,10 @@ class AppLockService : Service() {
     companion object {
         private const val NOTIFICATION_ID = 7301
         private const val CHANNEL = "app_lock"
-        private const val POLL_MS = 500L
-        private const val IDLE_POLL_MS = 2_000L
+        private const val ACTIVE_POLL_MS = 1_000L
+        private const val LOCKED_POLL_MS = 600L
+        private const val IDLE_POLL_MS = 1_500L
+        private const val SCREEN_OFF_RECHECK_MS = 5 * 60_000L
         private const val HOME_RELAUNCH_MS = 1_500L
         private const val CLOSE_AFTER_HOME_MS = 1_500L
         private const val EXPAND_RETRY_MS = 3_000L

@@ -1,6 +1,7 @@
 package app.aetherfiles.core.operations
 
 import android.content.Context
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
@@ -43,10 +44,12 @@ class TrashCleanupWorker(
 
         fun schedulePeriodic(context: Context) {
             val request = PeriodicWorkRequestBuilder<TrashCleanupWorker>(1, TimeUnit.DAYS)
+                .setConstraints(Constraints.Builder().setRequiresBatteryNotLow(true).build())
                 .build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 UNIQUE_WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                // UPDATE keeps the schedule of work enqueued by older versions and gives it the new constraints.
+                ExistingPeriodicWorkPolicy.UPDATE,
                 request,
             )
         }
