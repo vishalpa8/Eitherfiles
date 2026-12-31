@@ -58,7 +58,8 @@ class AppLockViewModel @Inject constructor(
     }
 
     val state: StateFlow<AppLockUiState> = combine(apps, store.state, access, query, clock) { apps, lock, access, query, now ->
-        val rows = apps.orEmpty().map { app -> row(app, lock, now) }
+        val ready = access.first && access.second
+        val rows = apps.orEmpty().map { app -> row(app, lock, now, ready) }
         val (chosen, others) = rows.partition { it.selected }
         AppLockUiState(
             loading = apps == null,
@@ -87,13 +88,14 @@ class AppLockViewModel @Inject constructor(
         AppLockService.sync(context, store)
     }
 
-    private fun row(app: InstalledApp, lock: AppLockState, now: Long): AppLockRow {
+    private fun row(app: InstalledApp, lock: AppLockState, now: Long, ready: Boolean): AppLockRow {
         val selected = app.packageName in lock.selected
         val usage = AppLockPolicy.current(lock.usageOf(app.packageName), now)
         val locked = selected && now < usage.lockedUntilMs
         val status = when {
             !selected -> null
             locked -> "Locked · opens in ${AppLockPolicy.describe(usage.lockedUntilMs - now)}"
+            !ready -> "Not active yet: finish the setup above"
             else -> "${AppLockPolicy.describe(AppLockPolicy.remainingUseMs(usage, now))} of use left"
         }
         return AppLockRow(app, selected, locked, status)

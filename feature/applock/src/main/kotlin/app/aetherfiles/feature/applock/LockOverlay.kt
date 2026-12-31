@@ -78,7 +78,7 @@ internal class LockOverlay(private val context: Context) {
         }
         column.addView(text("$appName is locked", 24f, Color.WHITE, bold = true))
         column.addView(
-            text("You've used it for 20 minutes. It opens again in", 15f, MUTED).apply { setPadding(0, dp(12), 0, dp(8)) },
+            text("You've used it for ${AppLockPolicy.describe(AppLockPolicy.USE_LIMIT_MS)}. It opens again in", 15f, MUTED).apply { setPadding(0, dp(12), 0, dp(8)) },
         )
         countdown = text("", 44f, Color.WHITE, bold = true).apply { typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) }
         column.addView(countdown)

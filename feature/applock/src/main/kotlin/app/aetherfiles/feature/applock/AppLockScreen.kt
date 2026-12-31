@@ -49,19 +49,26 @@ fun AppLockScreen(
         subtitle = "20 min of use, then locked for 2 hours",
         onOpenMenu = onOpenDrawer,
     ) {
-        when {
-            !state.hasUsageAccess -> item(key = "usage") {
+        // Both steps are listed from the start, under the names Samsung's Settings uses as well.
+        val steps = listOf(state.hasUsageAccess, state.canDrawOverlays).count { !it }
+        if (!state.hasUsageAccess) {
+            item(key = "usage") {
                 AetherPermissionCard(
-                    title = "Allow usage access",
-                    description = "App Lock needs to see which app is open to count its time. Turn on Aether Files in the list.",
+                    title = "Step 1 of 2: Usage access",
+                    description = "Lets App Lock see which app is open, so it can count the 20 minutes. It is not " +
+                        "about mobile data, and nothing leaves your phone. In the list, find Aether Files and switch it on " +
+                        "(Samsung calls this \"Usage data access\").",
                     primaryActionLabel = "Open settings",
                     onPrimaryAction = { AppLockPermissions.openUsageAccess(context) },
                 )
             }
-            !state.canDrawOverlays -> item(key = "overlay") {
+        }
+        if (!state.canDrawOverlays) {
+            item(key = "overlay") {
                 AetherPermissionCard(
-                    title = "Allow display over other apps",
-                    description = "App Lock shows its lock screen on top of a locked app.",
+                    title = if (steps == 2) "Step 2 of 2: Display over other apps" else "Last step: Display over other apps",
+                    description = "Lets App Lock show its lock screen over a locked app. In the list, find Aether Files " +
+                        "and switch it on (Samsung calls this \"Appear on top\").",
                     primaryActionLabel = "Open settings",
                     onPrimaryAction = { AppLockPermissions.openOverlay(context) },
                 )

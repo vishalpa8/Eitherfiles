@@ -1,5 +1,6 @@
 package app.aetherfiles.feature.applock
 
+import android.app.ActivityManager
 import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -44,6 +45,7 @@ class AppLockService : Service() {
     private lateinit var overlay: LockOverlay
     private var homePackage: String? = null
     private var lastHomeLaunchMs = 0L
+    private val lastExpandMs = HashMap<String, Long>()
     private var notificationText: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -89,6 +91,7 @@ class AppLockService : Service() {
         val keyguard = getSystemService(KeyguardManager::class.java)
         var lastTick = SystemClock.elapsedRealtime()
         var lastApp: String? = null
+        var lastWatched = emptySet<String>()
         while (scope.isActive) {
             val tick = SystemClock.elapsedRealtime()
             val delta = tick - lastTick
@@ -99,21 +102,36 @@ class AppLockService : Service() {
             }
             val inUse = power?.isInteractive != false && keyguard?.isKeyguardLocked != true
             val now = System.currentTimeMillis()
-            val app = if (inUse) withContext(Dispatchers.Default) { detector.foreground(now) } else null
+            val screen = if (inUse) withContext(Dispatchers.Default) { detector.read(now) } else null
+            val app = screen?.foreground
             if (app != lastApp) store.flush()
             val selected = store.state.value.selected
 
-            if (app != null && app in selected) {
-                // Time counts from the second check in the app on, so a quick glance isn't rounded up.
-                val usage = if (app == lastApp) store.recordUse(app, delta, now) else store.usage(app, now)
-                if (AppLockPolicy.isLocked(usage, now)) block(app, usage.lockedUntilMs, now)
-                showStatus(getString(R.string.app_lock_left, labelOf(app), AppLockPolicy.describe(AppLockPolicy.remainingUseMs(usage, now))))
-            } else {
-                if (!inUse || (app != null && app != homePackage && app != overlay.blockedPackage)) overlay.hide()
-                showStatus(watching(selected.size))
+            // Chosen apps on screen, in front or in a picture-in-picture window; time counts in both.
+            val watched = screen?.visible.orEmpty().filterTo(HashSet()) { it in selected }
+            for (pkg in watched) {
+                // Time counts from the second check on, so a quick glance isn't rounded up.
+                val usage = if (pkg in lastWatched) store.recordUse(pkg, delta, now) else store.usage(pkg, now)
+                if (!AppLockPolicy.isLocked(usage, now)) continue
+                if (pkg == app) block(pkg, usage.lockedUntilMs, now) else expandFromSmallWindow(pkg, usage.lockedUntilMs, now)
             }
+
+            val shown = app?.takeIf { it in watched } ?: watched.firstOrNull()
+            showStatus(
+                when {
+                    shown == null -> watching(selected.size)
+                    AppLockPolicy.isLocked(store.usage(shown, now), now) -> getString(R.string.app_lock_locked, labelOf(shown))
+                    else -> getString(
+                        R.string.app_lock_left,
+                        labelOf(shown),
+                        AppLockPolicy.describe(AppLockPolicy.remainingUseMs(store.usage(shown, now), now)),
+                    )
+                },
+            )
+            if (!inUse || (app != null && app != homePackage && app != overlay.blockedPackage)) overlay.hide()
             overlay.tick(now)
             lastApp = app
+            lastWatched = watched
             delay(if (inUse) POLL_MS else IDLE_POLL_MS)
         }
     }
@@ -125,8 +143,32 @@ class AppLockService : Service() {
         lastHomeLaunchMs = nowMs
         runCatching {
             startActivity(
-                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_HOME)
+                    // Not the user leaving: apps such as YouTube only shrink into a picture-in-picture
+                    // window (and keep playing there) when the user leaves them.
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION),
             )
+        }
+        scope.launch {
+            delay(CLOSE_AFTER_HOME_MS)
+            // Ends what is left of it in the background; Android refuses while it still shows a window.
+            if (packageName != homePackage && packageName != this@AppLockService.packageName) {
+                runCatching { getSystemService(ActivityManager::class.java)?.killBackgroundProcesses(packageName) }
+            }
+        }
+    }
+
+    /**
+     * A locked app still in a picture-in-picture window (it was shrunk there before the lock began) is
+     * opened full screen behind the lock notice, so the next check sends it home and the window closes.
+     */
+    private fun expandFromSmallWindow(packageName: String, lockedUntilMs: Long, nowMs: Long) {
+        if (nowMs - (lastExpandMs[packageName] ?: 0L) < EXPAND_RETRY_MS) return
+        lastExpandMs[packageName] = nowMs
+        if (!overlay.show(packageName, labelOf(packageName), lockedUntilMs, nowMs)) return
+        packageManager.getLaunchIntentForPackage(packageName)?.let { launch ->
+            runCatching { startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
         }
     }
 
@@ -163,6 +205,8 @@ class AppLockService : Service() {
         private const val POLL_MS = 500L
         private const val IDLE_POLL_MS = 2_000L
         private const val HOME_RELAUNCH_MS = 1_500L
+        private const val CLOSE_AFTER_HOME_MS = 1_500L
+        private const val EXPAND_RETRY_MS = 3_000L
 
         @Volatile
         private var running = false
