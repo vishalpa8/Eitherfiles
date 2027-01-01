@@ -12,9 +12,11 @@ data class AppRule(
 ) {
     /** Whether this rule allows more use than [before] does in any way. */
     fun isLooserThan(before: AppRule): Boolean =
-        useLimitMs > before.useLimitMs ||
-            lockMs < before.lockMs ||
-            (before.dailyLimitMs > 0L && (dailyLimitMs == 0L || dailyLimitMs > before.dailyLimitMs))
+        useLimitMs > before.useLimitMs || lockMs < before.lockMs || raisesDailyLimit(before)
+
+    /** Whether this rule allows more use a day than [before]: no daily limit any more, or a higher one. */
+    fun raisesDailyLimit(before: AppRule): Boolean =
+        before.dailyLimitMs > 0L && (dailyLimitMs == 0L || dailyLimitMs > before.dailyLimitMs)
 
     fun isValid(): Boolean = useLimitMs in AppLockPolicy.USE_LIMITS && lockMs in AppLockPolicy.LOCK_LENGTHS &&
         dailyLimitMs in AppLockPolicy.DAILY_LIMITS
@@ -63,6 +65,20 @@ object AppLockPolicy {
 
     fun isLocked(usage: AppUsage, nowMs: Long, rule: AppRule = AppRule(), days: Days = Days()): Boolean =
         nowMs < current(usage, nowMs, rule, days).lockedUntilMs
+
+    /**
+     * A round runs from its first minute of use until the lock that ends it is over, or until a break
+     * as long as the lock. Meanwhile its limits and its place on the list stay as they are, so they
+     * can't be loosened once the time is being spent.
+     */
+    fun roundRunning(usage: AppUsage, nowMs: Long, rule: AppRule = AppRule(), days: Days = Days()): Boolean {
+        val u = current(usage, nowMs, rule, days)
+        return nowMs < u.lockedUntilMs || u.usedMs > 0L
+    }
+
+    /** Today's use counts against the daily limit until midnight, so the limit can only be lowered meanwhile. */
+    fun dailyRunning(usage: AppUsage, nowMs: Long, rule: AppRule = AppRule(), days: Days = Days()): Boolean =
+        rule.dailyLimitMs > 0L && todayMs(current(usage, nowMs, rule, days), nowMs, days) > 0L
 
     /**
      * [usage] as it stands at [nowMs]: a finished lock or a break as long as a lock gives the allowance

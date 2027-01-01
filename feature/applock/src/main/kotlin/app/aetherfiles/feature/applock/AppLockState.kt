@@ -47,7 +47,7 @@ enum class ChangeResult {
     /** Strict mode is on: it takes effect after the delay, unless cancelled. */
     WAITING,
 
-    /** A running lock can't be ended early, and only offered limits are accepted. */
+    /** The app is in the middle of a round, today's daily limit can't go up, or the limits aren't among those offered. */
     REFUSED,
 }
 
@@ -61,8 +61,8 @@ object AppLockChanges {
             return s.copy(selected = s.selected + packageName, pending = cleared) to ChangeResult.APPLIED
         }
         if (packageName !in s.selected) return s to ChangeResult.APPLIED
-        // A running lock can't be switched off by removing the app; that is the point of it.
-        if (AppLockPolicy.isLocked(s.usageOf(packageName), now.wallMs, s.ruleOf(packageName), days)) return s to ChangeResult.REFUSED
+        // Removing and adding the app again would start its count over, so it stays until the round and the day's count end.
+        if (removalBlocked(s, packageName, now, days)) return s to ChangeResult.REFUSED
         if (s.strict) {
             val change = PendingChange(PendingChange.Kind.REMOVE_APP, packageName, null, now.wallMs, now.elapsedMs, now.boot)
             return s.copy(pending = s.pending.filterNot { it.packageName == packageName } + change) to ChangeResult.WAITING
@@ -72,8 +72,7 @@ object AppLockChanges {
 
     fun setRule(s: AppLockState, packageName: String, rule: AppRule, now: Moment, days: Days): Pair<AppLockState, ChangeResult> {
         if (!rule.isValid() || packageName !in s.selected) return s to ChangeResult.REFUSED
-        // A shorter lock length would cut the running lock short, so limits wait until it ends.
-        if (AppLockPolicy.isLocked(s.usageOf(packageName), now.wallMs, s.ruleOf(packageName), days)) return s to ChangeResult.REFUSED
+        if (ruleBlocked(s, packageName, rule, now, days)) return s to ChangeResult.REFUSED
         val others = s.pending.filterNot { it.kind == PendingChange.Kind.LOOSEN_RULE && it.packageName == packageName }
         if (s.strict && rule.isLooserThan(s.ruleOf(packageName))) {
             val change = PendingChange(PendingChange.Kind.LOOSEN_RULE, packageName, rule, now.wallMs, now.elapsedMs, now.boot)
@@ -96,7 +95,7 @@ object AppLockChanges {
 
     fun cancel(s: AppLockState, change: PendingChange): AppLockState = s.copy(pending = s.pending - change)
 
-    /** Applies every waiting change whose time has come; changes to a locked app still wait for its lock to end. */
+    /** Applies every waiting change whose time has come; changes to an app in the middle of a round wait for it to end. */
     fun applyDue(s: AppLockState, now: Moment, days: Days): AppLockState {
         if (s.pending.none { it.isDue(now) }) return s
         var next = s
@@ -105,13 +104,13 @@ object AppLockChanges {
             next = when (change.kind) {
                 PendingChange.Kind.REMOVE_APP -> {
                     val pkg = change.packageName
-                    if (AppLockPolicy.isLocked(next.usageOf(pkg), now.wallMs, next.ruleOf(pkg), days)) continue
+                    if (removalBlocked(next, pkg, now, days)) continue
                     removed(next, pkg)
                 }
                 PendingChange.Kind.LOOSEN_RULE -> {
                     val pkg = change.packageName
-                    if (pkg in next.selected && AppLockPolicy.isLocked(next.usageOf(pkg), now.wallMs, next.ruleOf(pkg), days)) continue
                     val rule = change.rule
+                    if (pkg in next.selected && rule != null && ruleBlocked(next, pkg, rule, now, days)) continue
                     val withRule = if (rule != null && change.packageName in next.selected) next.rules + (change.packageName to rule) else next.rules
                     next.copy(rules = withRule, pending = next.pending - change)
                 }
@@ -119,6 +118,20 @@ object AppLockChanges {
             }
         }
         return next
+    }
+
+    private fun removalBlocked(s: AppLockState, packageName: String, now: Moment, days: Days): Boolean {
+        val usage = s.usageOf(packageName)
+        val rule = s.ruleOf(packageName)
+        return AppLockPolicy.roundRunning(usage, now.wallMs, rule, days) || AppLockPolicy.dailyRunning(usage, now.wallMs, rule, days)
+    }
+
+    /** Limits stay fixed for the rest of a round; a daily limit already being used can still be lowered, not raised. */
+    private fun ruleBlocked(s: AppLockState, packageName: String, rule: AppRule, now: Moment, days: Days): Boolean {
+        val usage = s.usageOf(packageName)
+        val before = s.ruleOf(packageName)
+        return AppLockPolicy.roundRunning(usage, now.wallMs, before, days) ||
+            (AppLockPolicy.dailyRunning(usage, now.wallMs, before, days) && rule.raisesDailyLimit(before))
     }
 
     private fun removed(s: AppLockState, packageName: String) = s.copy(

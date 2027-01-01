@@ -34,6 +34,10 @@ data class AppLockRow(
     val status: String?,
     val rule: AppRule = AppRule(),
     val todayMs: Long = 0L,
+    /** In the middle of a round: its limits and its switch stay as they are until the round ends. */
+    val roundRunning: Boolean = false,
+    /** Used today against a daily limit, which can only be lowered until midnight. */
+    val dailyRunning: Boolean = false,
 )
 
 /** A strict-mode change still waiting, with what it does and when. */
@@ -88,8 +92,8 @@ class AppLockViewModel @Inject constructor(
             strict = lock.strict,
             strictOffIn = lock.strictOffPending?.let { AppLockPolicy.describe(it.remainingMs(moment)) },
             waiting = lock.pending.map { AppLockRows.describe(it, labels, moment) },
-            // Limits can't change during a lock, so the dialog closes if the app locks while it's open.
-            editing = chosen.firstOrNull { it.app.packageName == local.editing && !it.locked },
+            // Limits can't change during a round, so the dialog closes if the app is used while it's open.
+            editing = chosen.firstOrNull { it.app.packageName == local.editing && !it.roundRunning },
             message = local.message,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppLockUiState())
@@ -113,7 +117,8 @@ class AppLockViewModel @Inject constructor(
         say(
             when (result) {
                 ChangeResult.WAITING -> "Strict mode: ${labelOf(packageName)} stays limited for 1 more hour, unless you cancel"
-                ChangeResult.REFUSED -> "A running lock can't be ended early"
+                ChangeResult.REFUSED -> AppLockRows.removalBlocked(labelOf(packageName), packageName, store.state.value, System.currentTimeMillis(), store.days)
+                    ?: "${labelOf(packageName)} can't stop being limited right now"
                 ChangeResult.APPLIED -> null
             },
         )
@@ -134,7 +139,8 @@ class AppLockViewModel @Inject constructor(
         say(
             when (result) {
                 ChangeResult.WAITING -> "Strict mode: the looser limits for ${labelOf(packageName)} start in 1 hour"
-                ChangeResult.REFUSED -> "Limits can't change while ${labelOf(packageName)} is locked"
+                ChangeResult.REFUSED -> AppLockRows.limitsBlocked(labelOf(packageName), packageName, store.state.value, System.currentTimeMillis(), store.days)
+                    ?: "Today's limit for ${labelOf(packageName)} can only be lowered until midnight"
                 ChangeResult.APPLIED -> null
             },
         )
@@ -204,15 +210,38 @@ internal object AppLockRows {
             status = status?.let { "$it\n${summary(rule)}" },
             rule = rule,
             todayMs = if (selected) today else 0L,
+            roundRunning = selected && AppLockPolicy.roundRunning(usage, now, rule, days),
+            dailyRunning = selected && AppLockPolicy.dailyRunning(usage, now, rule, days),
         )
     }
 
-    /** Why a locked app's limits can't be opened, or null when they can. */
-    fun limitsBlocked(label: String, packageName: String, lock: AppLockState, now: Long, days: Days): String? {
+    /** Why an app's limits can't be opened while its round runs, or null when they can. */
+    fun limitsBlocked(label: String, packageName: String, lock: AppLockState, now: Long, days: Days): String? =
+        roundBlock(label, packageName, lock, now, days)?.let { (why, end) -> "$why. Its limits can change $end" }
+
+    /** Why an app can't be taken off the list yet, or null when it can. */
+    fun removalBlocked(label: String, packageName: String, lock: AppLockState, now: Long, days: Days): String? {
+        roundBlock(label, packageName, lock, now, days)?.let { (why, end) -> return "$why. It can be removed $end" }
+        if (packageName !in lock.selected || !AppLockPolicy.dailyRunning(lock.usageOf(packageName), now, lock.ruleOf(packageName), days)) return null
+        return "$label was used today against its daily limit, so it stays limited until midnight"
+    }
+
+    /** What holds the round in place and when it ends, e.g. "Instagram is locked" to "when it opens in 1 h". */
+    private fun roundBlock(label: String, packageName: String, lock: AppLockState, now: Long, days: Days): Pair<String, String>? {
         if (packageName !in lock.selected) return null
-        val usage = AppLockPolicy.current(lock.usageOf(packageName), now, lock.ruleOf(packageName), days)
-        if (now >= usage.lockedUntilMs) return null
-        return "$label is locked. Its limits can change when it opens in ${AppLockPolicy.describe(usage.lockedUntilMs - now)}"
+        val rule = lock.ruleOf(packageName)
+        val usage = AppLockPolicy.current(lock.usageOf(packageName), now, rule, days)
+        val opensIn = "when it opens in ${AppLockPolicy.describe(usage.lockedUntilMs - now)}"
+        return when {
+            now < usage.lockedUntilMs && usage.dailyLock -> "$label reached today's limit" to opensIn
+            now < usage.lockedUntilMs -> "$label is locked" to opensIn
+            usage.usedMs > 0L -> {
+                val left = AppLockPolicy.describe(AppLockPolicy.remainingUseMs(usage, now, rule, days))
+                val pause = AppLockPolicy.describe((rule.lockMs - (now - usage.lastUsedMs)).coerceAtLeast(0L))
+                "$label is in the middle of a round" to "when the round ends: after $left more use and the lock, or after $pause without using it"
+            }
+            else -> null
+        }
     }
 
     /** "20 min, then locked 2 h · 1 h a day". */

@@ -57,10 +57,22 @@ class AppLockRowsTest {
     }
 
     @Test
-    fun limitsOpenUnlessTheAppIsLockedAndThenSayWhen() {
-        val free = AppLockState(selected = setOf("insta"), usage = mapOf("insta" to AppUsage(5 * min, 0L, now, 5 * min, today)))
+    fun limitsOpenBetweenRoundsAndOtherwiseSayWhen() {
+        val free = AppLockState(selected = setOf("insta"), usage = mapOf("insta" to AppUsage(0L, 0L, now - 3 * 60 * min, 20 * min, today)))
         assertNull(AppLockRows.limitsBlocked("Instagram", "insta", free, now, days))
         assertNull(AppLockRows.limitsBlocked("Instagram", "insta", AppLockState(), now, days))
+
+        // 5 of 20 minutes used, the last of them 30 minutes ago: the round ends after 15 more minutes and the lock, or a 2 h break.
+        val midRound = AppLockState(selected = setOf("insta"), usage = mapOf("insta" to AppUsage(5 * min, 0L, now - 30 * min, 5 * min, today)))
+        assertEquals(
+            "Instagram is in the middle of a round. Its limits can change when the round ends: " +
+                "after 15 min more use and the lock, or after 1 h 30 min without using it",
+            AppLockRows.limitsBlocked("Instagram", "insta", midRound, now, days),
+        )
+        assertNull(AppLockRows.limitsBlocked("Instagram", "insta", midRound, now + 90 * min, days))
+        val row = AppLockRows.row(insta, midRound, now, ready = true, days)
+        assertTrue(row.roundRunning)
+        assertFalse(row.locked)
 
         val locked = AppLockState(selected = setOf("insta"), usage = mapOf("insta" to AppUsage(0L, now + 90 * min, now, 20 * min, today)))
         assertEquals(
@@ -75,7 +87,31 @@ class AppLockRowsTest {
             usage = mapOf("insta" to AppUsage(0L, midnight, now, 60 * min, today, dailyLock = true)),
             rules = mapOf("insta" to AppRule(dailyLimitMs = 60 * min)),
         )
-        assertTrue(AppLockRows.limitsBlocked("Instagram", "insta", daily, now, days)!!.endsWith("opens in 6 h"))
+        assertEquals(
+            "Instagram reached today's limit. Its limits can change when it opens in 6 h",
+            AppLockRows.limitsBlocked("Instagram", "insta", daily, now, days),
+        )
+    }
+
+    @Test
+    fun removalSaysWhenTheAppCanLeaveTheList() {
+        val midRound = AppLockState(selected = setOf("insta"), usage = mapOf("insta" to AppUsage(5 * min, 0L, now - 30 * min, 5 * min, today)))
+        assertTrue(AppLockRows.removalBlocked("Instagram", "insta", midRound, now, days)!!.startsWith("Instagram is in the middle of a round. It can be removed when"))
+
+        // Round over, but today's minutes count against the daily limit until midnight.
+        val usedToday = AppLockState(
+            selected = setOf("insta"),
+            usage = mapOf("insta" to AppUsage(0L, 0L, now - 3 * 60 * min, 20 * min, today)),
+            rules = mapOf("insta" to AppRule(dailyLimitMs = 60 * min)),
+        )
+        assertEquals(
+            "Instagram was used today against its daily limit, so it stays limited until midnight",
+            AppLockRows.removalBlocked("Instagram", "insta", usedToday, now, days),
+        )
+        assertTrue(AppLockRows.row(insta, usedToday, now, ready = true, days).dailyRunning)
+        assertNull(AppLockRows.removalBlocked("Instagram", "insta", usedToday, days.nextMidnight(now), days))
+        // Without a daily limit it can go as soon as the round is over.
+        assertNull(AppLockRows.removalBlocked("Instagram", "insta", usedToday.copy(rules = emptyMap()), now, days))
     }
 
     @Test

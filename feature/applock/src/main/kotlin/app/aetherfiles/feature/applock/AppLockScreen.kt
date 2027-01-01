@@ -21,6 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -200,20 +201,19 @@ private fun LazyListScope.appRows(rows: List<AppLockRow>, onToggle: (String, Boo
             leading = { AppIcon(row.app) },
             trailing = {
                 if (onOpen != null) {
-                    // Stays tappable while locked so the tap can explain why limits can't change yet.
+                    // Stays tappable during a round so the tap can explain why limits can't change yet.
                     AetherIconButton(
                         icon = Icons.Outlined.Tune,
-                        contentDescription = if (row.locked) "Limits for ${row.app.label}, locked for now" else "Limits for ${row.app.label}",
+                        contentDescription = if (row.roundRunning) "Limits for ${row.app.label}, fixed until this round ends" else "Limits for ${row.app.label}",
                         onClick = { onOpen(row.app.packageName) },
-                        tint = if (row.locked) palette.inkSecondary.copy(alpha = 0.38f) else palette.accent,
+                        tint = if (row.roundRunning) palette.inkSecondary.copy(alpha = 0.38f) else palette.accent,
                     )
                 }
+                // Also tappable during a round: switching off is refused with the reason and when it can be.
                 Switch(
                     checked = row.selected,
                     onCheckedChange = { onToggle(row.app.packageName, it) },
                     modifier = Modifier.semantics { contentDescription = "Limit ${row.app.label}" },
-                    // A running lock can't be switched off; it ends on its own.
-                    enabled = !row.locked,
                     colors = SwitchDefaults.colors(checkedTrackColor = palette.accent),
                 )
             },
@@ -224,9 +224,9 @@ private fun LazyListScope.appRows(rows: List<AppLockRow>, onToggle: (String, Boo
 @Composable
 private fun RuleDialog(row: AppLockRow, strict: Boolean, onDismiss: () -> Unit, onSave: (AppRule) -> Unit) {
     val palette = AetherTheme.palette
-    var use by rememberSaveable(row.app.packageName) { mutableStateOf(row.rule.useLimitMs) }
-    var lock by rememberSaveable(row.app.packageName) { mutableStateOf(row.rule.lockMs) }
-    var daily by rememberSaveable(row.app.packageName) { mutableStateOf(row.rule.dailyLimitMs) }
+    var use by rememberSaveable(row.app.packageName) { mutableLongStateOf(row.rule.useLimitMs) }
+    var lock by rememberSaveable(row.app.packageName) { mutableLongStateOf(row.rule.lockMs) }
+    var daily by rememberSaveable(row.app.packageName) { mutableLongStateOf(row.rule.dailyLimitMs) }
     val rule = AppRule(use, lock, daily)
     AetherDialog(
         onDismissRequest = onDismiss,
@@ -235,7 +235,17 @@ private fun RuleDialog(row: AppLockRow, strict: Boolean, onDismiss: () -> Unit, 
             Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.sm)) {
                 Choices("Use for", AppLockPolicy.USE_LIMITS, use) { use = it }
                 Choices("Then lock for", AppLockPolicy.LOCK_LENGTHS, lock) { lock = it }
-                Choices("At most a day", AppLockPolicy.DAILY_LIMITS, daily) { daily = it }
+                if (row.dailyRunning) {
+                    val lowerOnly = AppLockPolicy.DAILY_LIMITS.filter { it != 0L && it <= row.rule.dailyLimitMs }
+                    Choices("At most a day", lowerOnly, daily) { daily = it }
+                    Text(
+                        "${row.app.label} was used today, so its daily limit can only go down until midnight.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                } else {
+                    Choices("At most a day", AppLockPolicy.DAILY_LIMITS, daily) { daily = it }
+                }
                 if (strict && rule.isLooserThan(row.rule)) {
                     Text(
                         "Strict mode is on, so looser limits start in 1 hour.",

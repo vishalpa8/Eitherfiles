@@ -40,6 +40,61 @@ class AppLockChangesTest {
         assertEquals(ChangeResult.APPLIED, setRule(s, "insta", AppRule(lockMs = 30 * min), start.plus(30 * min)).second)
     }
 
+    // Limits during a round
+
+    /** 5 minutes of the default 20 used, just now. */
+    private fun midRound(s: AppLockState, pkg: String) =
+        s.copy(usage = s.usage + (pkg to AppLockPolicy.use(AppUsage(), 5 * min, wall, s.ruleOf(pkg), days)))
+
+    @Test
+    fun onceUseStartsLimitsAndTheSwitchStayUntilTheRoundEnds() {
+        val s = midRound(chosen("insta"), "insta")
+        assertEquals(s to ChangeResult.REFUSED, setRule(s, "insta", AppRule(useLimitMs = 60 * min), start))
+        assertEquals(s to ChangeResult.REFUSED, setRule(s, "insta", AppRule(useLimitMs = 5 * min), start))
+        assertEquals(s to ChangeResult.REFUSED, AppLockChanges.select(s, "insta", false, start, days))
+        // A break as long as the lock ends the round.
+        assertEquals(ChangeResult.REFUSED, setRule(s, "insta", AppRule(useLimitMs = 60 * min), start.plus(2 * 60 * min - 1)).second)
+        assertEquals(ChangeResult.APPLIED, setRule(s, "insta", AppRule(useLimitMs = 60 * min), start.plus(2 * 60 * min)).second)
+        assertEquals(ChangeResult.APPLIED, AppLockChanges.select(s, "insta", false, start.plus(2 * 60 * min), days).second)
+    }
+
+    @Test
+    fun usingUpTheTimeThenTheLockEndingClosesTheRound() {
+        val used = AppLockPolicy.use(AppUsage(), 20 * min, wall, AppRule(), days)
+        val s = chosen("insta").copy(usage = mapOf("insta" to used))
+        assertEquals(ChangeResult.REFUSED, setRule(s, "insta", AppRule(useLimitMs = 30 * min), start.plus(2 * 60 * min - 1)).second)
+        val (after, result) = setRule(s, "insta", AppRule(useLimitMs = 30 * min), start.plus(2 * 60 * min))
+        assertEquals(ChangeResult.APPLIED, result)
+        assertEquals(30 * min, after.ruleOf("insta").useLimitMs)
+    }
+
+    @Test
+    fun aDailyLimitAlreadyInUseCanOnlyGoDownUntilMidnight() {
+        val rule = AppRule(dailyLimitMs = 60 * min)
+        val base = chosen("insta").copy(rules = mapOf("insta" to rule))
+        val s = base.copy(usage = mapOf("insta" to AppLockPolicy.use(AppUsage(), 10 * min, wall, rule, days)))
+        val later = start.plus(2 * 60 * min)
+        assertEquals(ChangeResult.REFUSED, setRule(s, "insta", rule.copy(dailyLimitMs = 90 * min), later).second)
+        assertEquals(ChangeResult.REFUSED, setRule(s, "insta", rule.copy(dailyLimitMs = 0L), later).second)
+        assertEquals(ChangeResult.REFUSED, AppLockChanges.select(s, "insta", false, later, days).second)
+        assertEquals(ChangeResult.APPLIED, setRule(s, "insta", rule.copy(dailyLimitMs = 30 * min), later).second)
+        assertEquals(ChangeResult.APPLIED, setRule(s, "insta", rule.copy(useLimitMs = 10 * min), later).second)
+        val tomorrow = Moment(days.nextMidnight(wall), later.elapsedMs + 24 * 60 * min, boot)
+        assertEquals(ChangeResult.APPLIED, setRule(s, "insta", rule.copy(dailyLimitMs = 90 * min), tomorrow).second)
+        assertEquals(ChangeResult.APPLIED, AppLockChanges.select(s, "insta", false, tomorrow, days).second)
+    }
+
+    @Test
+    fun aDueStrictChangeWaitsForTheRoundToEnd() {
+        val waiting = setRule(chosen("insta", strict = true), "insta", AppRule(useLimitMs = 45 * min), start).first
+        val inUse = waiting.copy(usage = mapOf("insta" to AppLockPolicy.use(AppUsage(), 5 * min, wall + STRICT_DELAY_MS - min, AppRule(), days)))
+        val due = AppLockChanges.applyDue(inUse, start.plus(STRICT_DELAY_MS), days)
+        assertEquals(AppRule(), due.ruleOf("insta"))
+        assertNotNull(due.pendingFor("insta"))
+        val afterBreak = AppLockChanges.applyDue(inUse, start.plus(STRICT_DELAY_MS + 2 * 60 * min), days)
+        assertEquals(45 * min, afterBreak.ruleOf("insta").useLimitMs)
+    }
+
     @Test
     fun aDueLooserRuleWaitsForARunningLockToEnd() {
         val waiting = setRule(chosen("insta", strict = true), "insta", AppRule(lockMs = 30 * min), start).first
