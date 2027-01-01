@@ -4,7 +4,6 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
-import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
@@ -151,11 +150,21 @@ fun ToolsAndSettingsScreen(
         )
     }
 
+    val canShareApp = remember { AppApkProvider.shareableSize(context) != null }
     AetherTabPage(
         title = "Tools & Settings",
         subtitle = "Utilities and preferences",
         onOpenMenu = onOpenDrawer,
         modifier = modifier,
+        actions = {
+            // A copy installed in parts can't be sent as one file, so it has nothing to share.
+            if (canShareApp) {
+                AetherIconButton(Icons.Outlined.Share, "Share Aether Files", {
+                    runCatching { context.startActivity(AppApkProvider.shareIntent(context)) }
+                        .onFailure { viewModel.showMessage("No app to share with.") }
+                })
+            }
+        },
     ) {
         if (state.message != null) {
             item(key = "msg") {
@@ -399,24 +408,6 @@ fun ToolsAndSettingsScreen(
                     ?: "Nothing has gone wrong",
                 subtitleMaxLines = 2,
                 onClick = { showDiagnostics = true },
-            )
-        }
-
-        item(key = "share_app") {
-            val size = remember { AppApkProvider.shareableSize(context) }
-            AetherListRow(
-                title = "Share Aether Files",
-                subtitle = if (size != null) {
-                    "Send this app (${Formatter.formatShortFileSize(context, size)}) to anyone, e.g. with Quick Share or WhatsApp"
-                } else {
-                    "This copy was installed in parts, so it can't be sent as one file"
-                },
-                subtitleMaxLines = 2,
-                leading = { Icon(Icons.Outlined.Share, null, tint = if (size != null) palette.accent else palette.inkMuted) },
-                onClick = if (size == null) null else ({
-                    runCatching { context.startActivity(AppApkProvider.shareIntent(context)) }
-                        .onFailure { viewModel.showMessage("No app to share with.") }
-                }),
             )
         }
 
