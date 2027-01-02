@@ -52,7 +52,6 @@ class AppLockService : Service() {
     private var lastHomeLaunchMs = 0L
     private val lastExpandMs = HashMap<String, Long>()
     private val labels = HashMap<String, String>()
-    private var notificationText: String? = null
     private val screenChanged = Channel<Unit>(Channel.CONFLATED)
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -160,20 +159,6 @@ class AppLockService : Service() {
                 if (pkg == app) block(pkg, usage, now) else expandFromSmallWindow(pkg, usage, now)
             }
 
-            val shown = app?.takeIf { it in watched } ?: watched.firstOrNull()
-            showStatus(
-                when {
-                    shown == null -> watching(selected.size)
-                    now < store.usage(shown, now).lockedUntilMs -> getString(R.string.app_lock_locked, labelOf(shown))
-                    else -> getString(
-                        R.string.app_lock_left,
-                        labelOf(shown),
-                        AppLockPolicy.describe(
-                            AppLockPolicy.remainingUseMs(store.usage(shown, now), now, store.state.value.ruleOf(shown), store.days),
-                        ),
-                    )
-                },
-            )
             if (app != null && app != homePackage && app != overlay.blockedPackage) overlay.hide()
             overlay.tick(now)
             lastApp = app
@@ -260,12 +245,6 @@ class AppLockService : Service() {
 
     private fun watching(count: Int): String = resources.getQuantityString(R.plurals.app_lock_watching, count, count)
 
-    private fun showStatus(text: String) {
-        if (text == notificationText) return
-        notificationText = text
-        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification(text))
-    }
-
     /** Says so when App Lock stops because an access it needs was turned off, instead of stopping quietly. */
     private fun warnIfAccessLost() {
         if (store.state.value.selected.isEmpty() || AppLockPermissions.hasAll(this)) return
@@ -290,7 +269,9 @@ class AppLockService : Service() {
         .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
         .setContentTitle(getString(R.string.app_lock_title))
         .setContentText(text)
-        .setOngoing(true)
+        // Posted once and never again, so swiping it away keeps it away; the service keeps watching without it
+        // (Android 14 and later let it be dismissed, earlier versions keep it until the service stops).
+        .setOngoing(false)
         .setSilent(true)
         .setPriority(NotificationCompat.PRIORITY_MIN)
         .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
@@ -320,6 +301,8 @@ class AppLockService : Service() {
         /** Starts or stops the service to match the chosen apps and granted accesses. */
         fun sync(context: Context, store: AppLockStore) {
             if (shouldRun(context, store)) {
+                // Already watching: starting it again would put back a notification that was swiped away.
+                if (running) return
                 // Refused when the app isn't allowed to start it from the background; it starts on next open.
                 runCatching { ContextCompat.startForegroundService(context, Intent(context, AppLockService::class.java)) }
             } else if (running) {
