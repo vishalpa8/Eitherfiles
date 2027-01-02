@@ -133,7 +133,7 @@ fun AppLockScreen(
         } else {
             item(key = "strict") { StrictRow(state, viewModel::setStrict) }
             if (state.waiting.isNotEmpty()) {
-                item(key = "waiting-header") { Header("Waiting (strict mode)") }
+                item(key = "waiting-header") { Header("Waiting to start") }
                 items(state.waiting, key = { "waiting-${it.change.kind}-${it.change.packageName}" }) { waiting ->
                     AetherListRow(
                         title = waiting.title,
@@ -196,17 +196,16 @@ private fun LazyListScope.appRows(rows: List<AppLockRow>, onToggle: (String, Boo
             title = row.app.label,
             subtitle = row.status,
             subtitleMaxLines = 2,
-            // A chosen app opens its limits (or says why not while locked); any other is switched on by tapping it.
+            // A chosen app opens its limits; any other is switched on by tapping it.
             onClick = if (onOpen == null) ({ onToggle(row.app.packageName, true) }) else ({ onOpen(row.app.packageName) }),
             leading = { AppIcon(row.app) },
             trailing = {
                 if (onOpen != null) {
-                    // Stays tappable during a round so the tap can explain why limits can't change yet.
                     AetherIconButton(
                         icon = Icons.Outlined.Tune,
-                        contentDescription = if (row.roundRunning) "Limits for ${row.app.label}, fixed until this round ends" else "Limits for ${row.app.label}",
+                        contentDescription = "Limits for ${row.app.label}",
                         onClick = { onOpen(row.app.packageName) },
-                        tint = if (row.roundRunning) palette.inkSecondary.copy(alpha = 0.38f) else palette.accent,
+                        tint = palette.accent,
                     )
                 }
                 // Also tappable during a round: switching off is refused with the reason and when it can be.
@@ -235,16 +234,14 @@ private fun RuleDialog(row: AppLockRow, strict: Boolean, onDismiss: () -> Unit, 
             Column(verticalArrangement = Arrangement.spacedBy(AetherSpacing.sm)) {
                 Choices("Use for", AppLockPolicy.USE_LIMITS, use) { use = it }
                 Choices("Then lock for", AppLockPolicy.LOCK_LENGTHS, lock) { lock = it }
-                if (row.dailyRunning) {
-                    val lowerOnly = AppLockPolicy.DAILY_LIMITS.filter { it != 0L && it <= row.rule.dailyLimitMs }
-                    Choices("At most a day", lowerOnly, daily) { daily = it }
-                    Text(
-                        "${row.app.label} was used today, so its daily limit can only go down until midnight.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.inkSecondary,
-                    )
-                } else {
-                    Choices("At most a day", AppLockPolicy.DAILY_LIMITS, daily) { daily = it }
+                Choices("At most a day", AppLockPolicy.DAILY_LIMITS, daily) { daily = it }
+                val note = when {
+                    row.roundRunning -> "${row.app.label} is in the middle of a round, so new limits start when it ends."
+                    row.dailyRunning && rule.raisesDailyLimit(row.rule) -> "${row.app.label} was used today, so a higher daily limit starts after midnight."
+                    else -> null
+                }
+                if (note != null) {
+                    Text(note, style = MaterialTheme.typography.bodySmall, color = palette.inkSecondary)
                 }
                 if (strict && rule.isLooserThan(row.rule)) {
                     Text(

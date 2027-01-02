@@ -92,8 +92,7 @@ class AppLockViewModel @Inject constructor(
             strict = lock.strict,
             strictOffIn = lock.strictOffPending?.let { AppLockPolicy.describe(it.remainingMs(moment)) },
             waiting = lock.pending.map { AppLockRows.describe(it, labels, moment) },
-            // Limits can't change during a round, so the dialog closes if the app is used while it's open.
-            editing = chosen.firstOrNull { it.app.packageName == local.editing && !it.roundRunning },
+            editing = chosen.firstOrNull { it.app.packageName == local.editing },
             message = local.message,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppLockUiState())
@@ -117,6 +116,7 @@ class AppLockViewModel @Inject constructor(
         say(
             when (result) {
                 ChangeResult.WAITING -> "Strict mode: ${labelOf(packageName)} stays limited for 1 more hour, unless you cancel"
+                ChangeResult.QUEUED -> null
                 ChangeResult.REFUSED -> AppLockRows.removalBlocked(labelOf(packageName), packageName, store.state.value, System.currentTimeMillis(), store.days)
                     ?: "${labelOf(packageName)} can't stop being limited right now"
                 ChangeResult.APPLIED -> null
@@ -127,11 +127,8 @@ class AppLockViewModel @Inject constructor(
 
     fun edit(packageName: String?) = local.update { it.copy(editing = packageName) }
 
-    /** Opens an app's limits, or says why they can't change yet. */
-    fun openLimits(packageName: String) {
-        val blocked = AppLockRows.limitsBlocked(labelOf(packageName), packageName, store.state.value, System.currentTimeMillis(), store.days)
-        if (blocked != null) say(blocked) else edit(packageName)
-    }
+    /** Opens an app's limits; changes made in the middle of a round wait for it to end. */
+    fun openLimits(packageName: String) = edit(packageName)
 
     fun saveRule(packageName: String, rule: AppRule) {
         val result = store.setRule(packageName, rule)
@@ -139,8 +136,8 @@ class AppLockViewModel @Inject constructor(
         say(
             when (result) {
                 ChangeResult.WAITING -> "Strict mode: the looser limits for ${labelOf(packageName)} start in 1 hour"
-                ChangeResult.REFUSED -> AppLockRows.limitsBlocked(labelOf(packageName), packageName, store.state.value, System.currentTimeMillis(), store.days)
-                    ?: "Today's limit for ${labelOf(packageName)} can only be lowered until midnight"
+                ChangeResult.QUEUED -> AppLockRows.limitsStart(labelOf(packageName), packageName, store.state.value, System.currentTimeMillis(), store.days)
+                ChangeResult.REFUSED -> "Those limits can't be used"
                 ChangeResult.APPLIED -> null
             },
         )
@@ -215,7 +212,13 @@ internal object AppLockRows {
         )
     }
 
-    /** Why an app's limits can't be opened while its round runs, or null when they can. */
+    /** Says when limits saved in the middle of a round start, e.g. "New limits for Instagram start when the round ends: ...". */
+    fun limitsStart(label: String, packageName: String, lock: AppLockState, now: Long, days: Days): String {
+        val end = roundBlock(label, packageName, lock, now, days)?.second ?: "after midnight"
+        return "Saved. The new limits for $label start $end"
+    }
+
+    /** Why an app's limits can't change yet, or null when they can. */
     fun limitsBlocked(label: String, packageName: String, lock: AppLockState, now: Long, days: Days): String? =
         roundBlock(label, packageName, lock, now, days)?.let { (why, end) -> "$why. Its limits can change $end" }
 
@@ -254,16 +257,17 @@ internal object AppLockRows {
         val label = labels[change.packageName] ?: change.packageName
         val action = when (change.kind) {
             PendingChange.Kind.REMOVE_APP -> "Stop limiting $label"
-            PendingChange.Kind.LOOSEN_RULE -> "New limits for $label"
+            PendingChange.Kind.LOOSEN_RULE, PendingChange.Kind.AFTER_ROUND -> "New limits for $label"
             PendingChange.Kind.STRICT_OFF -> "Turn off strict mode"
         }
         val left = change.remainingMs(now)
         val whenText = when {
             left > 0L -> "In ${AppLockPolicy.describe(left)}"
+            change.kind == PendingChange.Kind.AFTER_ROUND -> "When this round ends"
             change.kind != PendingChange.Kind.STRICT_OFF -> "When its lock ends"
             else -> "Now"
         }
-        val detail = change.rule?.takeIf { change.kind == PendingChange.Kind.LOOSEN_RULE }?.let { " · ${summary(it)}" }.orEmpty()
+        val detail = change.rule?.takeIf { change.kind != PendingChange.Kind.REMOVE_APP && change.kind != PendingChange.Kind.STRICT_OFF }?.let { " · ${summary(it)}" }.orEmpty()
         return WaitingRow(change, action, whenText + detail)
     }
 }

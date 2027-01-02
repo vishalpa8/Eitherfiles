@@ -12,10 +12,12 @@ data class PendingChange(
     val requestedElapsedMs: Long,
     val boot: Int,
 ) {
-    enum class Kind { REMOVE_APP, LOOSEN_RULE, STRICT_OFF }
+    /** [AFTER_ROUND] is new limits asked for during a round: no delay of their own, they start once the round is over. */
+    enum class Kind { REMOVE_APP, LOOSEN_RULE, AFTER_ROUND, STRICT_OFF }
 
     /** Time left before it takes effect, measured on the clock that can't be changed whenever possible. */
     fun remainingMs(now: Moment): Long {
+        if (kind == Kind.AFTER_ROUND) return 0L
         val left = if (boot >= 0 && boot == now.boot) {
             requestedElapsedMs + AppLockChanges.STRICT_DELAY_MS - now.elapsedMs
         } else {
@@ -47,13 +49,17 @@ enum class ChangeResult {
     /** Strict mode is on: it takes effect after the delay, unless cancelled. */
     WAITING,
 
-    /** The app is in the middle of a round, today's daily limit can't go up, or the limits aren't among those offered. */
+    /** The limits were asked for in the middle of a round or for a daily limit in use: they are kept and start once it ends. */
+    QUEUED,
+
+    /** Removing an app in the middle of a round or a daily limit in use, or limits that aren't among those offered. */
     REFUSED,
 }
 
 /** Every change to the chosen apps, as plain functions of the state so each rule can be tested alone. */
 object AppLockChanges {
     const val STRICT_DELAY_MS = 60 * 60_000L
+    private val RULE_KINDS = setOf(PendingChange.Kind.LOOSEN_RULE, PendingChange.Kind.AFTER_ROUND)
 
     fun select(s: AppLockState, packageName: String, selected: Boolean, now: Moment, days: Days): Pair<AppLockState, ChangeResult> {
         if (selected) {
@@ -72,8 +78,17 @@ object AppLockChanges {
 
     fun setRule(s: AppLockState, packageName: String, rule: AppRule, now: Moment, days: Days): Pair<AppLockState, ChangeResult> {
         if (!rule.isValid() || packageName !in s.selected) return s to ChangeResult.REFUSED
-        if (ruleBlocked(s, packageName, rule, now, days)) return s to ChangeResult.REFUSED
-        val others = s.pending.filterNot { it.kind == PendingChange.Kind.LOOSEN_RULE && it.packageName == packageName }
+        val before = s.ruleOf(packageName)
+        val others = s.pending.filterNot { it.kind in RULE_KINDS && it.packageName == packageName }
+        // Asking for what it already has takes back a change that was waiting.
+        if (rule == before) return s.copy(pending = others) to ChangeResult.APPLIED
+        if (ruleBlocked(s, packageName, rule, now, days)) {
+            // A looser rule in strict mode also waits its hour; otherwise the new limits just wait for the round to end.
+            val looser = s.strict && rule.isLooserThan(before)
+            val kind = if (looser) PendingChange.Kind.LOOSEN_RULE else PendingChange.Kind.AFTER_ROUND
+            val change = PendingChange(kind, packageName, rule, now.wallMs, now.elapsedMs, now.boot)
+            return s.copy(pending = others + change) to (if (looser) ChangeResult.WAITING else ChangeResult.QUEUED)
+        }
         if (s.strict && rule.isLooserThan(s.ruleOf(packageName))) {
             val change = PendingChange(PendingChange.Kind.LOOSEN_RULE, packageName, rule, now.wallMs, now.elapsedMs, now.boot)
             return s.copy(pending = others + change) to ChangeResult.WAITING
@@ -114,6 +129,13 @@ object AppLockChanges {
                     val withRule = if (rule != null && change.packageName in next.selected) next.rules + (change.packageName to rule) else next.rules
                     next.copy(rules = withRule, pending = next.pending - change)
                 }
+                PendingChange.Kind.AFTER_ROUND -> {
+                    val pkg = change.packageName
+                    val rule = change.rule
+                    if (pkg in next.selected && rule != null && ruleBlocked(next, pkg, rule, now, days)) continue
+                    val withRule = if (rule != null && pkg in next.selected) next.rules + (pkg to rule) else next.rules
+                    next.copy(rules = withRule, pending = next.pending - change)
+                }
                 PendingChange.Kind.STRICT_OFF -> next.copy(strict = false, pending = next.pending - change)
             }
         }
@@ -126,7 +148,7 @@ object AppLockChanges {
         return AppLockPolicy.roundRunning(usage, now.wallMs, rule, days) || AppLockPolicy.dailyRunning(usage, now.wallMs, rule, days)
     }
 
-    /** Limits stay fixed for the rest of a round; a daily limit already being used can still be lowered, not raised. */
+    /** Limits can't change in the middle of a round, and a daily limit already being used can't go up; a change then waits. */
     private fun ruleBlocked(s: AppLockState, packageName: String, rule: AppRule, now: Moment, days: Days): Boolean {
         val usage = s.usageOf(packageName)
         val before = s.ruleOf(packageName)
@@ -174,7 +196,7 @@ internal object AppLockCodec {
         if (parts.size != 6) return@mapNotNull null
         val kind = PendingChange.Kind.entries.firstOrNull { it.name == parts[0] } ?: return@mapNotNull null
         val rule = parts[2].takeIf { it.isNotEmpty() }?.let { decodeRule(it.replace(';', ',')) ?: return@mapNotNull null }
-        if (kind == PendingChange.Kind.LOOSEN_RULE && rule == null) return@mapNotNull null
+        if ((kind == PendingChange.Kind.LOOSEN_RULE || kind == PendingChange.Kind.AFTER_ROUND) && rule == null) return@mapNotNull null
         if (kind != PendingChange.Kind.STRICT_OFF && parts[1].isEmpty()) return@mapNotNull null
         PendingChange(
             kind = kind,
