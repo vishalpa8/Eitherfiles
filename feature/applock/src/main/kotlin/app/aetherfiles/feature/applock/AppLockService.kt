@@ -92,10 +92,12 @@ class AppLockService : Service() {
         if (!started || !shouldRun(this, store)) {
             // Restarted by Android, or after the phone restarted, with an access gone in the meantime.
             if (started) warnIfAccessLost()
+            AppLockWatchdog.cancel(this)
             stopSelf()
             return START_NOT_STICKY
         }
         getSystemService(NotificationManager::class.java)?.cancel(ALERT_ID)
+        AppLockWatchdog.schedule(this)
         if (loop?.isActive != true) loop = scope.launch { watch() }
         return START_STICKY
     }
@@ -122,6 +124,7 @@ class AppLockService : Service() {
         while (scope.isActive) {
             if (!shouldRun(this, store)) {
                 warnIfAccessLost()
+                AppLockWatchdog.cancel(this)
                 stopSelf()
                 return
             }
@@ -320,6 +323,7 @@ class AppLockService : Service() {
                 // Refused when the app isn't allowed to start it from the background; it starts on next open.
                 runCatching { ContextCompat.startForegroundService(context, Intent(context, AppLockService::class.java)) }
             } else if (running) {
+                AppLockWatchdog.cancel(context)
                 // Stopping one that hasn't reached startForeground yet would crash; it stops itself instead.
                 context.stopService(Intent(context, AppLockService::class.java))
             }

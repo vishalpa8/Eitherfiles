@@ -13,8 +13,12 @@ class AppLockRestartReceiver : BroadcastReceiver() {
     lateinit var store: AppLockStore
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            AppLockService.sync(context, store)
+        when (intent.action) {
+            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED, AppLockWatchdog.ACTION -> {
+                AppLockService.sync(context, store)
+                // Keeps the watchdog going even if the service couldn't start this time; sync cancels it when there's nothing to watch.
+                if (store.state.value.selected.isNotEmpty() && AppLockPermissions.hasAll(context)) AppLockWatchdog.schedule(context)
+            }
         }
     }
 }
