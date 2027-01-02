@@ -17,7 +17,7 @@ class AppLockRestartReceiver : BroadcastReceiver() {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED, AppLockWatchdog.ACTION -> {
                 AppLockService.sync(context, store)
                 // Keeps the watchdog going even if the service couldn't start this time; sync cancels it when there's nothing to watch.
-                if (store.state.value.selected.isNotEmpty() && AppLockPermissions.hasAll(context)) AppLockWatchdog.schedule(context)
+                if (store.state.value.selected.isNotEmpty() && AppLockPermissions.hasAll(context)) AppLockWatchdog.schedule(context, if (context.getSystemService(android.os.PowerManager::class.java)?.isInteractive == false) AppLockWatchdog.ASLEEP_MS else AppLockWatchdog.AWAKE_MS)
             }
         }
     }
