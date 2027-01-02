@@ -47,7 +47,6 @@ data class AppLockUiState(
     val loading: Boolean = true,
     val hasUsageAccess: Boolean = true,
     val canDrawOverlays: Boolean = true,
-    val keepsRunning: Boolean = true,
     val query: String = "",
     val chosen: List<AppLockRow> = emptyList(),
     val others: List<AppLockRow> = emptyList(),
@@ -67,7 +66,7 @@ class AppLockViewModel @Inject constructor(
     private data class Local(val query: String = "", val editing: String? = null, val message: String? = null)
 
     private val apps = MutableStateFlow<List<InstalledApp>?>(null)
-    private val access = MutableStateFlow(Triple(true, true, true))
+    private val access = MutableStateFlow(true to true)
     private val local = MutableStateFlow(Local())
     private val clock = flow {
         while (true) {
@@ -86,7 +85,6 @@ class AppLockViewModel @Inject constructor(
             loading = apps == null,
             hasUsageAccess = access.first,
             canDrawOverlays = access.second,
-            keepsRunning = access.third,
             query = local.query,
             chosen = chosen,
             others = others.filter { local.query.isBlank() || it.app.label.contains(local.query.trim(), ignoreCase = true) },
@@ -105,7 +103,7 @@ class AppLockViewModel @Inject constructor(
 
     /** Called whenever the tab comes back into view, e.g. after granting an access in Settings. */
     fun refresh() {
-        access.value = Triple(AppLockPermissions.hasUsageAccess(context), AppLockPermissions.canDrawOverlays(context), AppLockPermissions.keepsRunning(context))
+        access.value = AppLockPermissions.hasUsageAccess(context) to AppLockPermissions.canDrawOverlays(context)
         store.applyDue()
         AppLockService.sync(context, store)
         // Apps installed or removed in the meantime.

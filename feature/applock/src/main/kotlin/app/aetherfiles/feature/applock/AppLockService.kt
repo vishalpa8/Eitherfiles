@@ -91,10 +91,12 @@ class AppLockService : Service() {
         if (!started || !shouldRun(this, store)) {
             // Restarted by Android, or after the phone restarted, with an access gone in the meantime.
             if (started) warnIfAccessLost()
+            AppLockWatchdog.cancel(this)
             stopSelf()
             return START_NOT_STICKY
         }
         getSystemService(NotificationManager::class.java)?.cancel(ALERT_ID)
+        AppLockWatchdog.schedule(this, AppLockWatchdog.AWAKE_MS)
         if (loop?.isActive != true) loop = scope.launch { watch() }
         return START_STICKY
     }
@@ -118,9 +120,11 @@ class AppLockService : Service() {
         lastReadElapsed = saved.elapsedMs.takeIf { saved.boot >= 0 && saved.boot == store.now().boot && it <= SystemClock.elapsedRealtime() }
         var wasInUse = true
         var lastApp: String? = null
+        var lastBeatMs = 0L
         while (scope.isActive) {
             if (!shouldRun(this, store)) {
                 warnIfAccessLost()
+                AppLockWatchdog.cancel(this)
                 stopSelf()
                 return
             }
@@ -128,8 +132,13 @@ class AppLockService : Service() {
             val inUse = power?.isInteractive != false && keyguard?.isKeyguardLocked != true
             if (!inUse) {
                 // What was used up to now is counted before the phone goes to sleep.
-                if (wasInUse) count(System.currentTimeMillis())
+                if (wasInUse) {
+                    count(System.currentTimeMillis())
+                    // Asleep there is less to protect and waking the phone every minute would cost battery.
+                    AppLockWatchdog.schedule(this, AppLockWatchdog.ASLEEP_MS)
+                }
                 wasInUse = false
+                lastBeatMs = 0L
                 overlay.hide()
                 store.flush()
                 lastApp = null
@@ -143,6 +152,12 @@ class AppLockService : Service() {
             if (!wasInUse && Build.VERSION.SDK_INT < Build.VERSION_CODES.P) detector.skipTo(System.currentTimeMillis())
             wasInUse = true
             val now = System.currentTimeMillis()
+            // While the screen is on, keeps pushing the alarm back; if this service is killed it stops moving and fires.
+            val beat = SystemClock.elapsedRealtime()
+            if (beat - lastBeatMs >= AppLockWatchdog.BEAT_MS) {
+                AppLockWatchdog.schedule(this, AppLockWatchdog.AWAKE_MS)
+                lastBeatMs = beat
+            }
             val screen = count(now)
             val app = screen.foreground
             if (app != lastApp) store.flush()
@@ -303,6 +318,7 @@ class AppLockService : Service() {
                 // Refused when the app isn't allowed to start it from the background; it starts on next open.
                 runCatching { ContextCompat.startForegroundService(context, Intent(context, AppLockService::class.java)) }
             } else if (running) {
+                AppLockWatchdog.cancel(context)
                 // Stopping one that hasn't reached startForeground yet would crash; it stops itself instead.
                 context.stopService(Intent(context, AppLockService::class.java))
             }
