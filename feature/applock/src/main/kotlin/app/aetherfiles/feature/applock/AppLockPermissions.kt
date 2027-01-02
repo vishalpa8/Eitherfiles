@@ -29,12 +29,23 @@ object AppLockPermissions {
 
     fun canDrawOverlays(context: Context): Boolean = Settings.canDrawOverlays(context)
 
+    /** Whether the anchor is switched on in Accessibility settings. It is optional, so [hasAll] doesn't ask for it. */
+    fun keepsRunning(context: Context): Boolean {
+        val me = android.content.ComponentName(context, AppLockAnchorService::class.java).flattenToString()
+        val enabled = Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+        return enabled.split(':').any { it.equals(me, ignoreCase = true) }
+    }
+
     fun hasAll(context: Context): Boolean = hasUsageAccess(context) && canDrawOverlays(context)
 
     /** This app's own Usage access page where Android has one, else the list of apps. */
     fun openUsageAccess(context: Context) = open(context, Settings.ACTION_USAGE_ACCESS_SETTINGS)
 
     fun openOverlay(context: Context) = open(context, Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+
+    fun openAccessibility(context: Context) {
+        runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    }
 
     private fun open(context: Context, action: String) {
         val own = Intent(action, Uri.fromParts("package", context.packageName, null))

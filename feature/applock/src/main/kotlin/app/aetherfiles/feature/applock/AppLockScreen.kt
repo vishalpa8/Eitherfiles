@@ -117,6 +117,18 @@ fun AppLockScreen(
             }
         }
 
+        // Optional, so it comes after the two required steps and only once those are done.
+        if (state.hasUsageAccess && state.canDrawOverlays && !state.keepsRunning && state.chosen.isNotEmpty()) {
+            item(key = "keep") {
+                AetherPermissionCard(
+                    title = "Optional: keep App Lock running",
+                    description = "Switch on Aether Files in Accessibility. It reads nothing on your screen: it only lets Android start App Lock again if the phone closes it, and after a restart. Force-stopping the app still switches it off.",
+                    primaryActionLabel = "Open settings",
+                    onPrimaryAction = { AppLockPermissions.openAccessibility(context) },
+                )
+            }
+        }
+
         if (state.loading) {
             item(key = "loading") { AetherLoadingState(message = "Loading apps…") }
             return@AetherTabPage

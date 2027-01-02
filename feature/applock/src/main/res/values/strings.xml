@@ -12,4 +12,5 @@
     <string name="app_lock_alerts">App Lock alerts</string>
     <string name="app_lock_off_title">App Lock is off</string>
     <string name="app_lock_off_text">An access App Lock needs was turned off, so your chosen apps aren\'t limited. Tap to turn it back on.</string>
+    <string name="app_lock_anchor_description">Keeps App Lock running. It does not read your screen or anything you type: it only lets Android start App Lock again if the phone closes it.</string>
 </resources>
